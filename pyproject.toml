@@ -1,0 +1,77 @@
+# =============================================================================
+# ice-radar — прогноз и ранжирование мест для катания на естественном льду.
+#
+# Единственный источник правды по зависимостям, консольной команде и настройкам
+# инструментов разработки. Отдельные `requirements*.txt` не ведутся: второй
+# список версий неизбежно разошёлся бы с этим файлом.
+#
+# Установка (Windows, venv проекта):
+#   .\venv\Scripts\pip.exe install -e .           # пакет и команда iceradar
+#   .\venv\Scripts\pip.exe install -e ".[dev]"    # то же + pytest, ruff, mypy
+# =============================================================================
+
+[build-system]
+# `wheel` нужен только локальным сборкам (--no-build-isolation) со старым
+# setuptools; современный setuptools собирает колесо сам.
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ice-radar"
+version = "0.1.0"
+description = "Прогноз и ранжирование мест для катания на естественном льду по погодному архиву и прогнозу"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["ice", "lake ice", "ice thickness", "weather forecast", "skating"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: Russian",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+]
+# Ядро (модели, единицы, конвейер) сторонних зависимостей не имеет: только
+# стандартная библиотека. Здесь — обвязка: конфигурация и HTTP-источники погоды.
+dependencies = [
+    "PyYAML>=6.0",      # чтение конфигурации
+    "requests>=2.28",   # HTTP-источники погоды (резерв — urllib из stdlib)
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",        # тесты
+    "ruff>=0.1",          # стиль и импорты
+    "mypy>=1.0",          # типы, строгий режим
+    "types-PyYAML>=6.0",  # заглушки типов: у PyYAML собственных нет
+]
+
+# Консольная команда; равноценный запуск — `python -m iceradar`.
+[project.scripts]
+iceradar = "iceradar.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["iceradar*"]
+
+# --- Стиль и импорты ---------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["iceradar", "tests", "tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+# --- Типы: строгий режим -----------------------------------------------------
+# Запуск без аргументов (цели перечислены в `files`) возможен, когда появится
+# пакет `iceradar` и каталог `tests`.
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["iceradar", "tests"]
+
+# --- Тесты -------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

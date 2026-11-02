@@ -1,0 +1,105 @@
+# ice-radar: конфигурация. ВСЕ величины — в СИ (°C, м, м/с, кг/м², кг/м³, Вт/(м²·К)).
+version: 1
+
+general:
+  timezone: Europe/Moscow        # зона по умолчанию (IANA) для расчётов и отчётов
+  forecast_days: 7               # горизонт прогноза, сутки
+  history_days: 120              # сколько архива тянуть назад (авто-старт и проверки)
+  model: energy                  # ядро (1.8.C); пресеты: ajne | ashton | stefan
+  step_seconds: 3600             # шаг интегрирования (1 ч)
+  log_level: info
+
+models:
+  ajne:
+    coef_temperature: 0.05             # мм/(ч·°C) — таблица Åjne (первоисточник)
+    coef_wind: 0.04474272930648768     # мм/(ч·°C·(м/с)) = 0.02 mph-коэф. / 0.447
+    coef_radiation: 0.7                # мм/ч при ясном небе
+  stefan:
+    alpha: 0.6                         # 0.5…0.8, "usually about 0.6" (Ashton 1989)
+  ashton:
+    h_ia_w_m2k: 20.0                   # 10 — штиль, 20…25 — типично, 30 — ветер
+    wind_dependent: true               # H_ia = 4.6 + 2·V (уточнение Åjne, 2014)
+  energy:                              # ядро (1.8.C) — тот же Айне, записанный в СИ
+    k_ice_w_mk: 2.24
+    k_snow_w_mk: 0.20                  # [!] опорное значение, формула k(ρ) — до сверки с источником
+    conductance_base_w_m2k: 4.2539     # производная коэффициентов Åjne (0.05 мм/(ч·°C))
+    conductance_wind_w_m2k_per_ms: 3.8066  # производная (0.04474272930648768 мм/(ч·°C·(м/с)))
+    radiative_loss_clear_sky_w_m2: 59.554   # производная (0.7 мм/ч при ясном небе)
+    max_thin_ice_m: 0.05               # область применимости эмпирики Åjne
+    effective_temperature: true        # рост по «приведённой температуре» (Åjne 2014; решение Q14)
+
+onset:
+  strategy: water_cooling        # water_cooling | air_temp_negative | fdd_threshold
+  season_start: 2024-10-15       # раньше этой даты льдообразование не ищем
+  fdd_threshold_k_day: 5.0       # порог для strategy: fdd_threshold
+  bulk_coefficient_w_m2k: 15.0   # остывание воды через поверхность (калибруемое)
+
+snow:
+  enabled: true
+  density_new_kg_m3: 100.0       # свежевыпавший снег
+  density_max_kg_m3: 400.0       # предел уплотнения
+  compaction_tau_h: 120.0        # характерное время уплотнения, ч
+  rain_snow_threshold_c: 0.5     # выше этой температуры осадки считаем дождём
+  max_depth_m: 0.05              # отсечка: > 5 см снега на льду
+  cutoff: exclude                # exclude | flag
+
+melt:
+  model: conductive              # conductive (одно уравнение с воздушным слоем, решения Q14/Q15)
+                                 # | degree_day (пресеты stefan/ashton/ajne) | none (отладка)
+  degree_factor_m_per_c_day: 0.005  # [!] для model: degree_day; оценка, калибровка — Q9
+  solar: false                   # член солнечной радиации по shortwave_radiation (FR-07, опция)
+  albedo_ice: 0.5                # [!] оценочные значения
+  albedo_snow: 0.8               # [!]
+
+data:
+  min_coverage: 0.9              # минимальная доля заполненных часов ряда
+  cache_dir: data/cache
+  request_timeout_s: 30
+  retries: 3
+
+ranking:
+  target_day: last               # last | +3d | date:2025-01-15
+  exclude_thawing: false
+  exclude_above_zero: false
+
+safety:
+  min_ice_m: 0.07
+  comfortable_ice_m: 0.10
+
+delivery:
+  out: [console]                 # console | file:PATH | email
+  file:
+    path: reports/ice-radar-{date}.md
+    format: md                   # md | csv | json
+  email:
+    enabled: false               # секреты SMTP — только через окружение ICERADAR_SMTP_*
+    subject_prefix: "[ice-radar]"
+    groups:
+      skaters: []                # список адресов подписчиков группы
+
+providers:
+  - id: moscow_vdnh
+    type: rp5                    # rp5 | open-meteo | met-no | noaa-isd | aisori | nasa-power
+    station_code: "27612"        # номер метеостанции (ВМО) — источник архива
+    settlement: "Москва (ВДНХ)"  # пункт для прогноза (rp5)
+    archive:  {latitude: 55.83135, longitude: 37.62204}
+    forecast: {latitude: 55.75583, longitude: 37.61778}
+
+locations:
+  - id: senezh
+    name: "Озеро Сенеж"
+    lat: 56.20000
+    lon: 36.95000
+    depth_m: 6.5                 # средняя глубина водоёма
+    provider: moscow_vdnh
+    timezone: Europe/Moscow
+    initial_state:
+      date: 2024-12-01           # ЛИБО ice_thickness_m, ЛИБО water_temp_c, ЛИБО auto
+      ice_thickness_m: 0.08
+    measurements: []             # полевые замеры: [{date: 2024-12-20, ice_thickness_m: 0.11}]
+    thresholds:
+      min_ice_m: 0.07
+      snow_max_m: 0.05
+    hazards: ["родники у северного берега", "течение у истока"]
+    subscribers: ["skaters"]
+    notes: "лёд проверять у истока"
