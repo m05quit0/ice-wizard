@@ -31,6 +31,7 @@ from .base import (
 
 __all__ = [
     "HOUR",
+    "PLANNED_PROVIDER_TYPES",
     "PROVIDER_REGISTRY",
     "HourlyPoint",
     "HourlySeries",
@@ -43,6 +44,7 @@ __all__ = [
     "UnknownProviderError",
     "WeatherProvider",
     "create_provider",
+    "declared_provider_types",
     "hour_key",
     "known_provider_types",
     "merge_series",
@@ -61,6 +63,20 @@ class UnknownProviderError(ValueError):
 #: Тип источника (как в конфиге) → фабрика. Инстанцирование — :func:`create_provider`.
 PROVIDER_REGISTRY: dict[str, ProviderFactory] = {}
 
+#: Типы, объявленные схемой конфигурации (1.6), но ещё не реализованные модулями источников.
+#: Пока реестр не заполнен, это позволяет ``iceradar validate`` ловить опечатку в
+#: ``providers[].type``; по мере появления ICE-25…ICE-29 список опускается.
+PLANNED_PROVIDER_TYPES: frozenset[str] = frozenset(
+    {
+        "rp5",
+        "open-meteo",
+        "met-no",
+        "noaa-isd",
+        "aisori",
+        "nasa-power",
+    }
+)
+
 
 def register_provider(type_name: str, factory: ProviderFactory) -> None:
     """Зарегистрировать источник по типу из конфига (``providers[].type``)."""
@@ -72,6 +88,11 @@ def register_provider(type_name: str, factory: ProviderFactory) -> None:
 def known_provider_types() -> tuple[str, ...]:
     """Известные типы источников — для сообщений об ошибке и команды ``locations``."""
     return tuple(sorted(PROVIDER_REGISTRY))
+
+
+def declared_provider_types() -> tuple[str, ...]:
+    """Типы, допустимые в конфиге: реализованные в реестре и объявленные схемой (1.6)."""
+    return tuple(sorted(set(PROVIDER_REGISTRY) | PLANNED_PROVIDER_TYPES))
 
 
 def create_provider(type_name: str, **params: Any) -> WeatherProvider:

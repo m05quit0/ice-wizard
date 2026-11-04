@@ -1,0 +1,1231 @@
+"""Конфигурация ice-radar: загрузка, проверка и наследование порогов (FR-01…FR-05, 1.6).
+
+Конфигурация — один YAML-файл в UTF-8 (по умолчанию ``config.yaml``), все величины —
+в СИ. Схема описана явно: неизвестный ключ — ошибка (защита от опечаток). Поэтому
+загруженный файл либо превращается в типизированный :class:`Config`, либо заканчивается
+:class:`ConfigError` с путём до места ошибки (``locations[1].depth_m``); команды
+``iceradar validate`` и ``iceradar locations`` возвращают в этом случае код 2 (FR-05).
+
+Наследование «глобальное → локальное» (ICE-34): пороги пригодности задаются в корне
+(``safety``, ``snow``) и переопределяются в локации ключами ``thresholds.min_ice_m``,
+``thresholds.comfortable_ice_m`` и ``thresholds.snow_max_m``; итог хранится в
+:class:`Thresholds` локации, а отсечка снега для неё — :meth:`Config.snow_for`. Сборка модели
+по разделам ``general.model``, ``models.<имя>`` и ``melt`` — :meth:`Config.model`.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from datetime import date, datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, NoReturn, cast, get_type_hints
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+
+from .models import MODEL_PARAMS, MODEL_REGISTRY, IceModel, create_model
+from .providers import declared_provider_types
+from .units import SECONDS_PER_HOUR
+
+#: Версия схемы конфигурации (ключ ``version``).
+CONFIG_VERSION = 1
+
+#: Разделы верхнего уровня (1.6); неизвестный ключ — ошибка (FR-01).
+TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "version",
+        "general",
+        "models",
+        "onset",
+        "snow",
+        "melt",
+        "data",
+        "ranking",
+        "safety",
+        "delivery",
+        "providers",
+        "locations",
+    }
+)
+
+#: Разделы, без которых файл ничего не описывает: источники данных и водоёмы (FR-02, FR-03).
+REQUIRED_KEYS: frozenset[str] = frozenset({"providers", "locations"})
+
+#: Параметры ``models.energy``, которые пользователь задаёт в разделе ``melt`` (1.8.D).
+#: В ``models.energy`` они не принимаются: у альбедо и солнечного члена одно место.
+MELT_OWNED_PARAMS: frozenset[str] = frozenset({"solar", "albedo_ice", "albedo_snow"})
+
+#: Синонимы ключей ``models.<имя>``: написание из примера 1.6 → поле датакласса параметров.
+#: Коэффициенты Åjne в 1.6 записаны без единиц (``coef_wind``), а поля кода несут единицу
+#: в имени (правило 1.4) — принимаются оба написания, внутри хранится каноническое.
+MODEL_PARAM_ALIASES: dict[str, dict[str, str]] = {
+    "ajne": {
+        "coef_temperature": "coef_temperature_mm_per_h_c",
+        "coef_wind": "coef_wind_mm_per_h_c_ms",
+        "coef_radiation": "coef_radiation_mm_per_h",
+    },
+}
+
+_LOG_LEVELS: frozenset[str] = frozenset({"debug", "info", "warning", "error", "critical"})
+_TZ_FORMAT = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
+_RANKING_TARGET = re.compile(r"^(?:last|\+\d+d|date:\d{4}-\d{2}-\d{2})$")
+
+
+class ConfigError(ValueError):
+    """Конфигурация не соответствует схеме 1.6 — код возврата 2 (FR-05)."""
+
+
+def _fail(where: str, message: str) -> NoReturn:
+    """Сообщить об ошибке конфигурации, указав путь до места (``locations[1].depth_m``)."""
+    raise ConfigError(f"{where}: {message}")
+
+
+def _describe(value: object) -> str:
+    """Короткое описание значения для сообщения об ошибке."""
+    if value is None:
+        return "пусто (null)"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (int, float, str)):
+        return repr(value)
+    if isinstance(value, Mapping):
+        return "словарь"
+    if isinstance(value, Sequence):
+        return "список"
+    return type(value).__name__
+
+
+def _mapping(value: object, where: str) -> Mapping[str, Any]:
+    """Проверить, что значение — раздел YAML (словарь со строковыми ключами)."""
+    if not isinstance(value, Mapping):
+        _fail(where, f"ожидался раздел (словарь YAML), получено {_describe(value)}")
+    for key in value:
+        if not isinstance(key, str):
+            _fail(where, f"ключ {key!r} не является строкой")
+    return cast("Mapping[str, Any]", value)
+
+
+def _section(root: Mapping[str, Any], key: str, where: str) -> Mapping[str, Any]:
+    """Взять опциональный раздел; отсутствие — пустой словарь (действуют умолчания)."""
+    if key not in root or root[key] is None:
+        return {}
+    return _mapping(root[key], f"{where}.{key}" if where else key)
+
+
+def _sequence(value: object, where: str) -> Sequence[Any]:
+    """Проверить, что значение — список YAML (не строка и не словарь)."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        _fail(where, f"ожидался список, получено {_describe(value)}")
+    return value
+
+
+def _check_keys(section: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
+    """Запретить неизвестные ключи: опечатка должна быть видна, а не проигнорирована."""
+    unknown = sorted(set(section) - allowed)
+    if unknown:
+        names = ", ".join(repr(item) for item in unknown)
+        known = ", ".join(sorted(allowed))
+        _fail(where, f"неизвестный ключ {names}; допустимы: {known}")
+
+
+# --- Чтение полей с проверкой -------------------------------------------------
+
+
+def _check_bounds(
+    value: float,
+    where: str,
+    minimum: float | None,
+    exclusive_min: float | None,
+    maximum: float | None,
+) -> None:
+    """Проверить диапазон величины: ``minimum``/``maximum`` включительно (FR-05)."""
+    if exclusive_min is not None and value <= exclusive_min:
+        _fail(where, f"{value:g} должно быть больше {exclusive_min:g}")
+    if minimum is not None and value < minimum:
+        _fail(where, f"{value:g} меньше допустимого {minimum:g}")
+    if maximum is not None and value > maximum:
+        _fail(where, f"{value:g} больше допустимого {maximum:g}")
+
+
+def _number_field(
+    section: Mapping[str, Any],
+    key: str,
+    where: str,
+    default: float = 0.0,
+    *,
+    required: bool = False,
+    minimum: float | None = None,
+    exclusive_min: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    """Прочитать число с проверкой типа и диапазона (FR-05)."""
+    if key not in section or section[key] is None:
+        if required:
+            _fail(where, f"обязательное поле {key!r} отсутствует")
+        return default
+    spot = f"{where}.{key}"
+    raw = section[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        _fail(spot, f"ожидалось число, получено {_describe(raw)}")
+    value = float(raw)
+    _check_bounds(value, spot, minimum, exclusive_min, maximum)
+    return value
+
+
+def _int_field(
+    section: Mapping[str, Any],
+    key: str,
+    where: str,
+    default: int = 0,
+    *,
+    required: bool = False,
+    minimum: int | None = None,
+) -> int:
+    """Прочитать целое число: дробные значения и строки — ошибка."""
+    value = _number_field(
+        section,
+        key,
+        where,
+        float(default),
+        required=required,
+        minimum=None if minimum is None else float(minimum),
+    )
+    if value != int(value):
+        _fail(f"{where}.{key}", f"ожидалось целое число, получено {value:g}")
+    return int(value)
+
+
+def _str_field(
+    section: Mapping[str, Any],
+    key: str,
+    where: str,
+    default: str = "",
+    *,
+    required: bool = False,
+    allowed: frozenset[str] | None = None,
+) -> str:
+    """Прочитать непустую строку; ``allowed`` ограничивает набор допустимых значений."""
+    if key not in section or section[key] is None:
+        if required:
+            _fail(where, f"обязательное поле {key!r} отсутствует")
+        return default
+    spot = f"{where}.{key}"
+    raw = section[key]
+    if not isinstance(raw, str):
+        _fail(spot, f"ожидалась строка, получено {_describe(raw)}")
+    text = raw.strip()
+    if not text:
+        _fail(spot, "пустая строка")
+    if allowed is not None and text not in allowed:
+        known = ", ".join(sorted(allowed))
+        _fail(spot, f"неизвестное значение {text!r}; допустимы: {known}")
+    return text
+
+
+def _bool_field(section: Mapping[str, Any], key: str, where: str, default: bool = False) -> bool:
+    """Прочитать флаг: принимаются только ``true``/``false`` YAML, числа — нет."""
+    if key not in section or section[key] is None:
+        return default
+    raw = section[key]
+    if not isinstance(raw, bool):
+        _fail(f"{where}.{key}", f"ожидался true или false, получено {_describe(raw)}")
+    return raw
+
+
+def _date_field(
+    section: Mapping[str, Any],
+    key: str,
+    where: str,
+    default: date | None = None,
+    *,
+    required: bool = False,
+) -> date:
+    """Прочитать дату: YAML ``2024-10-15`` разбирается как дата, строка — как ISO-8601."""
+    if key not in section or section[key] is None:
+        if required or default is None:
+            _fail(where, f"обязательная дата {key!r} отсутствует")
+        return default
+    spot = f"{where}.{key}"
+    raw = section[key]
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return date.fromisoformat(raw.strip())
+        except ValueError:
+            _fail(spot, f"ожидалась дата ISO-8601 (ГГГГ-ММ-ДД), получено {raw!r}")
+    _fail(spot, f"ожидалась дата ISO-8601 (ГГГГ-ММ-ДД), получено {_describe(raw)}")
+
+
+def _str_list(section: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
+    """Прочитать список непустых строк (адреса, группы подписчиков, hazards)."""
+    if key not in section or section[key] is None:
+        return ()
+    spot = f"{where}.{key}"
+    return tuple(
+        _str_field({key: item}, key, spot, required=True) for item in _sequence(section[key], spot)
+    )
+
+
+@lru_cache(maxsize=1)
+def tz_database_available() -> bool:
+    """Есть ли в окружении база зон IANA (``tzdata``): на Windows её может и не быть."""
+    try:
+        ZoneInfo("UTC")
+    except ZoneInfoNotFoundError:
+        return False
+    return True
+
+
+def validate_timezone(name: str, where: str) -> str:
+    """Проверить зону IANA: строго при доступной базе, иначе — хотя бы по формату (FR-06)."""
+    text = name.strip()
+    if not text:
+        _fail(where, "пустая временная зона")
+    try:
+        ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError):
+        if tz_database_available():
+            _fail(where, f"неизвестная зона IANA {text!r} (пример: Europe/Moscow)")
+        if not _TZ_FORMAT.match(text):
+            _fail(where, f"строка {text!r} не похожа на зону IANA (пример: Europe/Moscow)")
+    return text
+
+
+# --- Разделы конфигурации (1.6) -----------------------------------------------
+
+
+@dataclass(frozen=True)
+class GeneralConfig:
+    """Раздел ``general``: пояс по умолчанию, горизонты, модель, шаг, лог."""
+
+    timezone: str = "UTC"
+    forecast_days: int = 7
+    history_days: int = 120
+    model: str = "energy"
+    step_seconds: float = SECONDS_PER_HOUR
+    log_level: str = "info"
+
+
+_GENERAL_KEYS: frozenset[str] = frozenset(
+    {
+        "timezone",
+        "forecast_days",
+        "history_days",
+        "model",
+        "step_seconds",
+        "log_level",
+    }
+)
+
+
+def _parse_general(root: Mapping[str, Any]) -> GeneralConfig:
+    """Разобрать ``general``; отсутствие раздела — все значения по умолчанию (1.6)."""
+    where = "general"
+    section = _section(root, where, "")
+    _check_keys(section, _GENERAL_KEYS, where)
+    step_seconds = _number_field(
+        section, "step_seconds", where, SECONDS_PER_HOUR, exclusive_min=0.0
+    )
+    if step_seconds % SECONDS_PER_HOUR != 0.0:
+        _fail(
+            f"{where}.step_seconds",
+            f"шаг должен быть кратен часу ({SECONDS_PER_HOUR:g} с):"
+            " ряд провайдеров часовой (FR-06)",
+        )
+    timezone = validate_timezone(_str_field(section, "timezone", where, "UTC"), f"{where}.timezone")
+    return GeneralConfig(
+        timezone=timezone,
+        forecast_days=_int_field(section, "forecast_days", where, 7, minimum=0),
+        history_days=_int_field(section, "history_days", where, 120, minimum=0),
+        model=_str_field(section, "model", where, "energy", allowed=frozenset(MODEL_REGISTRY)),
+        step_seconds=step_seconds,
+        log_level=_str_field(section, "log_level", where, "info", allowed=_LOG_LEVELS),
+    )
+
+
+#: Стратегии начала льдообразования (1.8.B): от температуры воды, от мороза, от FDD.
+ONSET_STRATEGIES: frozenset[str] = frozenset(
+    {
+        "water_cooling",
+        "air_temp_negative",
+        "fdd_threshold",
+    }
+)
+
+_ONSET_KEYS: frozenset[str] = frozenset(
+    {
+        "strategy",
+        "season_start",
+        "fdd_threshold_k_day",
+        "bulk_coefficient_w_m2k",
+    }
+)
+
+
+@dataclass(frozen=True)
+class OnsetConfig:
+    """Раздел ``onset``: стратегия старта сезона и её пороги (1.8.B)."""
+
+    strategy: str = "water_cooling"
+    season_start: date | None = None
+    fdd_threshold_k_day: float = 5.0
+    bulk_coefficient_w_m2k: float = 15.0
+
+
+def _parse_onset(root: Mapping[str, Any]) -> OnsetConfig | None:
+    """Разобрать ``onset``; раздел необязателен, но без ``season_start`` бессмыслен."""
+    if root.get("onset") is None:
+        return None
+    where = "onset"
+    section = _section(root, where, "")
+    _check_keys(section, _ONSET_KEYS, where)
+    return OnsetConfig(
+        strategy=_str_field(section, "strategy", where, "water_cooling", allowed=ONSET_STRATEGIES),
+        season_start=_date_field(section, "season_start", where, required=True),
+        fdd_threshold_k_day=_number_field(section, "fdd_threshold_k_day", where, 5.0, minimum=0.0),
+        bulk_coefficient_w_m2k=_number_field(
+            section, "bulk_coefficient_w_m2k", where, 15.0, exclusive_min=0.0
+        ),
+    )
+
+
+#: Поведение при снеге глубже порога (1.8.E): исключать локацию из рейтинга или помечать.
+SNOW_CUTOFFS: frozenset[str] = frozenset({"exclude", "flag"})
+
+_SNOW_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "density_new_kg_m3",
+        "density_max_kg_m3",
+        "compaction_tau_h",
+        "rain_snow_threshold_c",
+        "max_depth_m",
+        "cutoff",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SnowConfig:
+    """Раздел ``snow``: плотности, уплотнение, порог «дождь/снег», отсечка (1.8.E)."""
+
+    enabled: bool = True
+    density_new_kg_m3: float = 100.0
+    density_max_kg_m3: float = 400.0
+    compaction_tau_h: float = 120.0
+    rain_snow_threshold_c: float = 0.5
+    max_depth_m: float = 0.05
+    cutoff: str = "exclude"
+
+
+def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
+    """Разобрать ``snow``; проверяется и согласованность плотностей (FR-05)."""
+    where = "snow"
+    section = _section(root, where, "")
+    _check_keys(section, _SNOW_KEYS, where)
+    density_new = _number_field(section, "density_new_kg_m3", where, 100.0, exclusive_min=0.0)
+    density_max = _number_field(section, "density_max_kg_m3", where, 400.0, exclusive_min=0.0)
+    if density_new > density_max:
+        _fail(
+            f"{where}.density_new_kg_m3",
+            f"свежий снег ({density_new:g} кг/м³) не может быть плотнее предела"
+            f" уплотнения ({density_max:g} кг/м³)",
+        )
+    return SnowConfig(
+        enabled=_bool_field(section, "enabled", where, True),
+        density_new_kg_m3=density_new,
+        density_max_kg_m3=density_max,
+        compaction_tau_h=_number_field(
+            section, "compaction_tau_h", where, 120.0, exclusive_min=0.0
+        ),
+        rain_snow_threshold_c=_number_field(
+            section, "rain_snow_threshold_c", where, 0.5, minimum=-10.0, maximum=10.0
+        ),
+        max_depth_m=_number_field(section, "max_depth_m", where, 0.05, exclusive_min=0.0),
+        cutoff=_str_field(section, "cutoff", where, "exclude", allowed=SNOW_CUTOFFS),
+    )
+
+
+#: Виды таяния (1.8.D, решения Q14/Q15): одно уравнение с воздушным слоем, градусо-дни, отладка.
+MELT_MODELS: frozenset[str] = frozenset({"conductive", "degree_day", "none"})
+
+_MELT_KEYS: frozenset[str] = frozenset(
+    {
+        "model",
+        "degree_factor_m_per_c_day",
+        "solar",
+        "albedo_ice",
+        "albedo_snow",
+    }
+)
+
+
+@dataclass(frozen=True)
+class MeltConfig:
+    """Раздел ``melt``: вид таяния, солнечный член и альбедо (1.8.D)."""
+
+    model: str = "conductive"
+    degree_factor_m_per_c_day: float = 0.005
+    solar: bool = False
+    albedo_ice: float = 0.5
+    albedo_snow: float = 0.8
+
+
+def _parse_melt(root: Mapping[str, Any]) -> MeltConfig:
+    """Разобрать ``melt``; ``solar`` и альбедо — те же величины, что ждёт ядро ``energy``."""
+    where = "melt"
+    section = _section(root, where, "")
+    _check_keys(section, _MELT_KEYS, where)
+    return MeltConfig(
+        model=_str_field(section, "model", where, "conductive", allowed=MELT_MODELS),
+        degree_factor_m_per_c_day=_number_field(
+            section, "degree_factor_m_per_c_day", where, 0.005, minimum=0.0
+        ),
+        solar=_bool_field(section, "solar", where, False),
+        albedo_ice=_number_field(section, "albedo_ice", where, 0.5, minimum=0.0, maximum=1.0),
+        albedo_snow=_number_field(section, "albedo_snow", where, 0.8, minimum=0.0, maximum=1.0),
+    )
+
+
+_DATA_KEYS: frozenset[str] = frozenset(
+    {
+        "min_coverage",
+        "cache_dir",
+        "request_timeout_s",
+        "retries",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DataConfig:
+    """Раздел ``data``: покрытие данными, кэш, таймауты и повторы (FR-11)."""
+
+    min_coverage: float = 0.9
+    cache_dir: str = "data/cache"
+    request_timeout_s: float = 30.0
+    retries: int = 3
+
+
+def _parse_data(root: Mapping[str, Any]) -> DataConfig:
+    """Разобрать ``data``: доля заполненных часов — 0…1 (FR-11)."""
+    where = "data"
+    section = _section(root, where, "")
+    _check_keys(section, _DATA_KEYS, where)
+    return DataConfig(
+        min_coverage=_number_field(section, "min_coverage", where, 0.9, minimum=0.0, maximum=1.0),
+        cache_dir=_str_field(section, "cache_dir", where, "data/cache"),
+        request_timeout_s=_number_field(
+            section, "request_timeout_s", where, 30.0, exclusive_min=0.0
+        ),
+        retries=_int_field(section, "retries", where, 3, minimum=0),
+    )
+
+
+_RANKING_KEYS: frozenset[str] = frozenset({"target_day", "exclude_thawing", "exclude_above_zero"})
+
+
+@dataclass(frozen=True)
+class RankingConfig:
+    """Раздел ``ranking``: целевой момент и жёсткие фильтры рейтинга (1.4.E, FR-25)."""
+
+    target_day: str = "last"
+    exclude_thawing: bool = False
+    exclude_above_zero: bool = False
+
+
+def _parse_ranking(root: Mapping[str, Any]) -> RankingConfig:
+    """Разобрать ``ranking``: ``target_day`` — ``last``, ``+Nd`` или ``date:ГГГГ-ММ-ДД``."""
+    where = "ranking"
+    section = _section(root, where, "")
+    _check_keys(section, _RANKING_KEYS, where)
+    target_day = _str_field(section, "target_day", where, "last")
+    if not _RANKING_TARGET.match(target_day):
+        _fail(
+            f"{where}.target_day",
+            f"формат {target_day!r} не поддержан; ожидается last, +Nd или date:ГГГГ-ММ-ДД",
+        )
+    return RankingConfig(
+        target_day=target_day,
+        exclude_thawing=_bool_field(section, "exclude_thawing", where, False),
+        exclude_above_zero=_bool_field(section, "exclude_above_zero", where, False),
+    )
+
+
+_SAFETY_KEYS: frozenset[str] = frozenset({"min_ice_m", "comfortable_ice_m"})
+
+
+@dataclass(frozen=True)
+class SafetyConfig:
+    """Раздел ``safety``: пороги толщины льда для предупреждений (FR-39)."""
+
+    min_ice_m: float = 0.07
+    comfortable_ice_m: float = 0.10
+
+
+def _parse_safety(root: Mapping[str, Any]) -> SafetyConfig:
+    """Разобрать ``safety``: удобная толщина не может быть меньше безопасной (FR-05)."""
+    where = "safety"
+    section = _section(root, where, "")
+    _check_keys(section, _SAFETY_KEYS, where)
+    min_ice_m = _number_field(section, "min_ice_m", where, 0.07, exclusive_min=0.0)
+    comfortable_ice_m = _number_field(section, "comfortable_ice_m", where, 0.10, exclusive_min=0.0)
+    if comfortable_ice_m < min_ice_m:
+        _fail(
+            f"{where}.comfortable_ice_m",
+            f"удобная толщина {comfortable_ice_m:g} м меньше безопасной {min_ice_m:g} м",
+        )
+    return SafetyConfig(min_ice_m=min_ice_m, comfortable_ice_m=comfortable_ice_m)
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """Пороги локации после наследования «глобальное → локальное» (ICE-34)."""
+
+    min_ice_m: float
+    comfortable_ice_m: float
+    snow_max_m: float
+
+
+#: Ключи порогов, которые локация может переопределить (1.6, ICE-34).
+THRESHOLD_KEYS: frozenset[str] = frozenset({"min_ice_m", "comfortable_ice_m", "snow_max_m"})
+
+
+def _parse_threshold_overrides(section: Mapping[str, Any], where: str) -> dict[str, float]:
+    """Прочитать ``thresholds`` локации: только те ключи, что заданы явно (ICE-34)."""
+    if section.get("thresholds") is None:
+        return {}
+    spot = f"{where}.thresholds"
+    raw = _mapping(section["thresholds"], spot)
+    _check_keys(raw, THRESHOLD_KEYS, spot)
+    values: dict[str, float] = {}
+    for key in sorted(THRESHOLD_KEYS & set(raw)):
+        values[key] = _number_field(raw, key, spot, exclusive_min=0.0)
+    return values
+
+
+def _resolve_thresholds(
+    safety: SafetyConfig, snow: SnowConfig, overrides: Mapping[str, float], where: str
+) -> Thresholds:
+    """Слить пороги «глобальное → локальное» и проверить согласованность (ICE-34, FR-05)."""
+    min_ice_m = overrides.get("min_ice_m", safety.min_ice_m)
+    comfortable_ice_m = overrides.get("comfortable_ice_m", safety.comfortable_ice_m)
+    snow_max_m = overrides.get("snow_max_m", snow.max_depth_m)
+    if comfortable_ice_m < min_ice_m:
+        _fail(
+            f"{where}.thresholds.comfortable_ice_m",
+            f"удобная толщина {comfortable_ice_m:g} м меньше безопасной {min_ice_m:g} м",
+        )
+    return Thresholds(
+        min_ice_m=min_ice_m, comfortable_ice_m=comfortable_ice_m, snow_max_m=snow_max_m
+    )
+
+
+#: Форматы файла отчёта (FR-30).
+REPORT_FORMATS: frozenset[str] = frozenset({"md", "csv", "json"})
+
+_FILE_KEYS: frozenset[str] = frozenset({"path", "format"})
+_EMAIL_KEYS: frozenset[str] = frozenset({"enabled", "subject_prefix", "groups"})
+_DELIVERY_KEYS: frozenset[str] = frozenset({"out", "file", "email"})
+
+
+@dataclass(frozen=True)
+class FileDelivery:
+    """Вывод в файл: путь с подстановкой ``{date}`` и формат (FR-30)."""
+
+    path: str = "reports/ice-radar-{date}.md"
+    format: str = "md"
+
+
+@dataclass(frozen=True)
+class EmailDelivery:
+    """Вывод письмом: группы подписчиков; секреты SMTP — только через окружение (FR-31)."""
+
+    enabled: bool = False
+    subject_prefix: str = "[ice-radar]"
+    groups: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def subscribers(self, group: str) -> tuple[str, ...]:
+        """Адреса группы; неизвестная группа — пустой список."""
+        return self.groups.get(group, ())
+
+
+@dataclass(frozen=True)
+class DeliveryConfig:
+    """Раздел ``delivery``: способы вывода — консоль, файл, письмо (FR-29…FR-31)."""
+
+    out: tuple[str, ...] = ("console",)
+    file: FileDelivery = field(default_factory=FileDelivery)
+    email: EmailDelivery = field(default_factory=EmailDelivery)
+
+
+def _parse_out(section: Mapping[str, Any], where: str) -> tuple[str, ...]:
+    """Прочитать ``delivery.out``: ``console``, ``file:PATH`` или ``email`` (FR-29)."""
+    if section.get("out") is None:
+        return ("console",)
+    spot = f"{where}.out"
+    items: list[str] = []
+    for raw in _sequence(section["out"], spot):
+        if not isinstance(raw, str) or not raw.strip():
+            _fail(spot, f"ожидалась непустая строка, получено {_describe(raw)}")
+        item = raw.strip()
+        if item != "console" and item != "email" and not item.startswith("file:"):
+            _fail(spot, f"неизвестный способ вывода {item!r}: console, file:PATH или email")
+        if item.startswith("file:") and not item[len("file:") :].strip():
+            _fail(spot, "после file: нужен путь")
+        items.append(item)
+    if not items:
+        _fail(spot, "список способов вывода пуст")
+    return tuple(items)
+
+
+def _parse_delivery(root: Mapping[str, Any]) -> DeliveryConfig:
+    """Разобрать ``delivery``; письмо в ``out`` требует ``email.enabled: true`` (FR-31)."""
+    where = "delivery"
+    section = _section(root, where, "")
+    _check_keys(section, _DELIVERY_KEYS, where)
+
+    file_section = _section(section, "file", where)
+    _check_keys(file_section, _FILE_KEYS, f"{where}.file")
+    file_delivery = FileDelivery(
+        path=_str_field(file_section, "path", f"{where}.file", "reports/ice-radar-{date}.md"),
+        format=_str_field(file_section, "format", f"{where}.file", "md", allowed=REPORT_FORMATS),
+    )
+
+    email_section = _section(section, "email", where)
+    _check_keys(email_section, _EMAIL_KEYS, f"{where}.email")
+    groups_raw = email_section.get("groups")
+    groups: dict[str, tuple[str, ...]] = {}
+    if groups_raw is not None:
+        groups_spot = f"{where}.email.groups"
+        for group, addresses in _mapping(groups_raw, groups_spot).items():
+            groups[group] = _str_list({group: addresses}, group, groups_spot)
+    email = EmailDelivery(
+        enabled=_bool_field(email_section, "enabled", f"{where}.email", False),
+        subject_prefix=_str_field(email_section, "subject_prefix", f"{where}.email", "[ice-radar]"),
+        groups=groups,
+    )
+
+    out = _parse_out(section, where)
+    if "email" in out and not email.enabled:
+        _fail(
+            f"{where}.out",
+            "вывод email указан, но email.enabled выключен (FR-31)",
+        )
+    return DeliveryConfig(out=out, file=file_delivery, email=email)
+
+
+# --- Провайдеры (FR-03) -------------------------------------------------------
+
+_ENDPOINT_KEYS: frozenset[str] = frozenset({"latitude", "longitude", "code"})
+PROVIDER_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "type",
+        "station_code",
+        "settlement",
+        "archive",
+        "forecast",
+        "options",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ProviderEndpoint:
+    """Точка запроса: координаты и/или код точки; архив и прогноз задаются раздельно (FR-03)."""
+
+    latitude: float | None = None
+    longitude: float | None = None
+    code: str | None = None
+
+    def __str__(self) -> str:
+        """Короткое описание точки: ``55.83135/37.62204`` или ``27612``."""
+        parts: list[str] = []
+        if self.latitude is not None and self.longitude is not None:
+            parts.append(f"{self.latitude:.5f}/{self.longitude:.5f}")
+        if self.code:
+            parts.append(self.code)
+        return ", ".join(parts)
+
+
+def _parse_endpoint(raw: object, where: str) -> ProviderEndpoint:
+    """Разобрать точку провайдера: координаты вместе либо код точки."""
+    section = _mapping(raw, where)
+    if {"lat", "lon"} & set(section):
+        _fail(where, "у точки провайдера координаты называются latitude/longitude (не lat/lon)")
+    _check_keys(section, _ENDPOINT_KEYS, where)
+    latitude = (
+        None
+        if section.get("latitude") is None
+        else _number_field(section, "latitude", where, minimum=-90.0, maximum=90.0)
+    )
+    longitude = (
+        None
+        if section.get("longitude") is None
+        else _number_field(section, "longitude", where, minimum=-180.0, maximum=180.0)
+    )
+    if (latitude is None) != (longitude is None):
+        _fail(where, "latitude и longitude задаются только вместе")
+    code = None if section.get("code") is None else _str_field(section, "code", where)
+    if latitude is None and code is None:
+        _fail(where, "точка пуста: нужны latitude/longitude или code")
+    return ProviderEndpoint(latitude=latitude, longitude=longitude, code=code)
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """Источник данных (FR-03): тип из реестра, код станции, точки архива и прогноза."""
+
+    id: str
+    type: str
+    station_code: str
+    archive: ProviderEndpoint
+    forecast: ProviderEndpoint
+    settlement: str | None = None
+    options: Mapping[str, Any] = field(default_factory=dict)
+
+
+def _parse_provider(raw: object, where: str, declared_types: frozenset[str]) -> ProviderConfig:
+    """Разобрать запись ``providers[]``; тип проверяется по реестру источников (FR-03)."""
+    section = _mapping(raw, where)
+    _check_keys(section, PROVIDER_KEYS, where)
+    provider_type = _str_field(section, "type", where, required=True)
+    if provider_type not in declared_types:
+        known = ", ".join(sorted(declared_types))
+        _fail(f"{where}.type", f"неизвестный тип источника {provider_type!r}; известны: {known}")
+    for key in ("archive", "forecast"):
+        if section.get(key) is None:
+            _fail(where, f"обязательная точка {key!r} отсутствует (FR-03)")
+    options_raw = section.get("options")
+    return ProviderConfig(
+        id=_str_field(section, "id", where, required=True),
+        type=provider_type,
+        station_code=_str_field(section, "station_code", where, required=True),
+        archive=_parse_endpoint(section["archive"], f"{where}.archive"),
+        forecast=_parse_endpoint(section["forecast"], f"{where}.forecast"),
+        settlement=(
+            None if section.get("settlement") is None else _str_field(section, "settlement", where)
+        ),
+        options={} if options_raw is None else dict(_mapping(options_raw, f"{where}.options")),
+    )
+
+
+# --- Локации (FR-02) ----------------------------------------------------------
+
+#: Варианты ``initial_state`` (ровно один из них): авто, замер толщины, температура воды.
+INITIAL_STATE_KINDS: frozenset[str] = frozenset({"auto", "ice_thickness", "water_temp"})
+
+_INITIAL_STATE_KEYS: frozenset[str] = frozenset({"date", "ice_thickness_m", "water_temp_c"})
+_MEASUREMENT_KEYS: frozenset[str] = frozenset({"date", "ice_thickness_m"})
+
+LOCATION_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "name",
+        "lat",
+        "lon",
+        "depth_m",
+        "provider",
+        "timezone",
+        "initial_state",
+        "measurements",
+        "thresholds",
+        "hazards",
+        "subscribers",
+        "notes",
+    }
+)
+
+
+@dataclass(frozen=True)
+class InitialState:
+    """Стартовое состояние локации: ``auto``, замер толщины или температура воды (1.6)."""
+
+    kind: str = "auto"
+    date: date | None = None
+    ice_thickness_m: float | None = None
+    water_temp_c: float | None = None
+
+    @property
+    def explicit(self) -> bool:
+        """Задано ли состояние явно (не ``auto``)."""
+        return self.kind != "auto"
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """Полевой замер толщины льда ``{date, ice_thickness_m}`` (1.6, FR-02)."""
+
+    date: date
+    ice_thickness_m: float
+
+
+def _parse_initial_state(raw: object, where: str) -> InitialState:
+    """Разобрать ``initial_state``: варианты взаимно исключают друг друга (1.6, FR-02)."""
+    if raw is None:
+        return InitialState()
+    if isinstance(raw, str):
+        text = _str_field(
+            {"initial_state": raw}, "initial_state", where, allowed=INITIAL_STATE_KINDS
+        )
+        if text != "auto":
+            _fail(where, f"строкой можно задать только 'auto', получено {text!r}")
+        return InitialState()
+    section = _mapping(raw, where)
+    _check_keys(section, _INITIAL_STATE_KEYS, where)
+    has_ice = section.get("ice_thickness_m") is not None
+    has_water = section.get("water_temp_c") is not None
+    if has_ice and has_water:
+        _fail(where, "ice_thickness_m и water_temp_c взаимно исключают друг друга (1.6)")
+    if not has_ice and not has_water:
+        _fail(where, "нужен один из вариантов: ice_thickness_m или water_temp_c")
+    return InitialState(
+        kind="ice_thickness" if has_ice else "water_temp",
+        date=_date_field(section, "date", where, required=True),
+        ice_thickness_m=(
+            None
+            if not has_ice
+            else _number_field(section, "ice_thickness_m", where, exclusive_min=0.0, maximum=3.0)
+        ),
+        water_temp_c=(
+            None
+            if not has_water
+            else _number_field(section, "water_temp_c", where, minimum=-5.0, maximum=40.0)
+        ),
+    )
+
+
+def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measurement, ...]:
+    """Разобрать полевые замеры: каждый — ``{date, ice_thickness_m}`` (1.6)."""
+    if section.get("measurements") is None:
+        return ()
+    spot = f"{where}.measurements"
+    items: list[Measurement] = []
+    for index, raw in enumerate(_sequence(section["measurements"], spot)):
+        item_where = f"{spot}[{index}]"
+        item = _mapping(raw, item_where)
+        _check_keys(item, _MEASUREMENT_KEYS, item_where)
+        items.append(
+            Measurement(
+                date=_date_field(item, "date", item_where, required=True),
+                ice_thickness_m=_number_field(
+                    item, "ice_thickness_m", item_where, required=True, exclusive_min=0.0
+                ),
+            )
+        )
+    return tuple(items)
+
+
+@dataclass(frozen=True)
+class LocationConfig:
+    """Водоём (FR-02): положение, глубина, провайдер, старт сезона и локальные пороги."""
+
+    id: str
+    name: str
+    lat: float
+    lon: float
+    depth_m: float
+    provider: str
+    timezone: str
+    initial_state: InitialState
+    thresholds: Thresholds
+    measurements: tuple[Measurement, ...] = ()
+    hazards: tuple[str, ...] = ()
+    subscribers: tuple[str, ...] = ()
+    notes: str | None = None
+
+    def latest_measurement(self, before: date) -> Measurement | None:
+        """Последний полевой замер строго до даты ``before`` (1.6: толщина «от замера»)."""
+        earlier = [item for item in self.measurements if item.date < before]
+        return max(earlier, key=lambda item: item.date, default=None)
+
+
+def _parse_location(
+    raw: object,
+    where: str,
+    general: GeneralConfig,
+    provider_ids: frozenset[str],
+    safety: SafetyConfig,
+    snow: SnowConfig,
+) -> LocationConfig:
+    """Разобрать ``locations[]``: диапазоны, ссылка на провайдера и локальные пороги (FR-02)."""
+    section = _mapping(raw, where)
+    _check_keys(section, LOCATION_KEYS, where)
+    provider_id = _str_field(section, "provider", where, required=True)
+    if provider_id not in provider_ids:
+        known = ", ".join(sorted(provider_ids))
+        _fail(
+            f"{where}.provider",
+            f"провайдер {provider_id!r} не описан в разделе providers; известны: {known}",
+        )
+    return LocationConfig(
+        id=_str_field(section, "id", where, required=True),
+        name=_str_field(section, "name", where, required=True),
+        lat=_number_field(section, "lat", where, required=True, minimum=-90.0, maximum=90.0),
+        lon=_number_field(section, "lon", where, required=True, minimum=-180.0, maximum=180.0),
+        depth_m=_number_field(section, "depth_m", where, required=True, exclusive_min=0.0),
+        provider=provider_id,
+        timezone=(
+            general.timezone
+            if section.get("timezone") is None
+            else validate_timezone(_str_field(section, "timezone", where), f"{where}.timezone")
+        ),
+        initial_state=_parse_initial_state(section.get("initial_state"), f"{where}.initial_state"),
+        thresholds=_resolve_thresholds(
+            safety, snow, _parse_threshold_overrides(section, where), where
+        ),
+        measurements=_parse_measurements(section, where),
+        hazards=_str_list(section, "hazards", where),
+        subscribers=_str_list(section, "subscribers", where),
+        notes=None if section.get("notes") is None else _str_field(section, "notes", where),
+    )
+
+
+# --- Итоговый конфиг ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Config:
+    """Разобранная конфигурация: разделы 1.6 в СИ, пороги локаций уже унаследованы (ICE-34)."""
+
+    general: GeneralConfig
+    models: Mapping[str, Mapping[str, Any]]
+    onset: OnsetConfig | None
+    snow: SnowConfig
+    melt: MeltConfig
+    data: DataConfig
+    ranking: RankingConfig
+    safety: SafetyConfig
+    delivery: DeliveryConfig
+    providers: tuple[ProviderConfig, ...]
+    locations: tuple[LocationConfig, ...]
+    version: int = CONFIG_VERSION
+    source: str = "config.yaml"
+
+    def provider(self, provider_id: str) -> ProviderConfig:
+        """Провайдер по ``id``; неизвестный — ошибка конфигурации (ссылка уже проверена)."""
+        for item in self.providers:
+            if item.id == provider_id:
+                return item
+        _fail("providers", f"провайдер {provider_id!r} не найден")
+
+    def location(self, location_id: str) -> LocationConfig:
+        """Локация по ``id``; неизвестная — ошибка конфигурации."""
+        for item in self.locations:
+            if item.id == location_id:
+                return item
+        _fail("locations", f"локация {location_id!r} не найдена")
+
+    def provider_for(self, location: LocationConfig) -> ProviderConfig:
+        """Провайдер локации (ссылка ``locations[].provider`` → ``providers[].id``)."""
+        return self.provider(location.provider)
+
+    def snow_for(self, location: LocationConfig) -> SnowConfig:
+        """Снег для локации: ``thresholds.snow_max_m`` переопределяет отсечку (ICE-34)."""
+        return replace(self.snow, max_depth_m=location.thresholds.snow_max_m)
+
+    def model(self) -> IceModel:
+        """Собрать модель: ``general.model`` + ``models.<имя>`` + ``melt`` (1.8.C, 1.8.D)."""
+        name = self.general.model
+        values = dict(self.models.get(name, {}))
+        if name == "energy":
+            values.update(
+                solar=self.melt.solar,
+                albedo_ice=self.melt.albedo_ice,
+                albedo_snow=self.melt.albedo_snow,
+            )
+        return create_model(name, MODEL_PARAMS[name](**values))
+
+
+# --- Разбор конфигурации ------------------------------------------------------
+
+
+def _params_fields(name: str) -> frozenset[str]:
+    """Имена параметров модели: поля датакласса ``MODEL_PARAMS[name]`` (``EnergyParams``)."""
+    return frozenset(field_.name for field_ in fields(MODEL_PARAMS[name]))
+
+
+def _check_param_value(name: str, key: str, value: object, where: str) -> None:
+    """Проверить тип параметра модели по аннотации её датакласса (FR-04)."""
+    expected = get_type_hints(MODEL_PARAMS[name])[key]
+    spot = f"{where}.{key}"
+    if expected is bool:
+        if not isinstance(value, bool):
+            _fail(spot, f"ожидался true или false, получено {_describe(value)}")
+    elif expected in (float, int):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _fail(spot, f"ожидалось число, получено {_describe(value)}")
+    elif expected is str:
+        if not isinstance(value, str):
+            _fail(spot, f"ожидалась строка, получено {_describe(value)}")
+    elif value is None:
+        _fail(spot, "пусто (null)")
+
+
+def _parse_models(root: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Разобрать ``models``: имена моделей из реестра, ключи — из полей параметров (FR-04)."""
+    where = "models"
+    section = _section(root, where, "")
+    _check_keys(section, frozenset(MODEL_REGISTRY), where)
+    parsed: dict[str, dict[str, Any]] = {}
+    for name in sorted(section):
+        spot = f"{where}.{name}"
+        aliases = MODEL_PARAM_ALIASES.get(name, {})
+        values: dict[str, Any] = {}
+        for key, value in _mapping(section[name], spot).items():
+            field_name = aliases.get(key, key)
+            if field_name in values:
+                _fail(f"{spot}.{key}", f"параметр уже задан выше как {field_name!r}")
+            values[field_name] = value
+        allowed = _params_fields(name)
+        if name == "energy":
+            misplaced = sorted(MELT_OWNED_PARAMS & set(values))
+            if misplaced:
+                _fail(
+                    spot,
+                    f"параметры {', '.join(misplaced)} задаются в разделе melt (1.8.D)",
+                )
+            allowed = allowed - MELT_OWNED_PARAMS
+        _check_keys(values, allowed, spot)
+        for key, value in values.items():
+            _check_param_value(name, key, value, spot)
+        parsed[name] = values
+    return parsed
+
+
+def _parse_providers(root: Mapping[str, Any]) -> tuple[ProviderConfig, ...]:
+    """Разобрать ``providers``: непустой список с уникальными ``id`` (FR-03, FR-05)."""
+    where = "providers"
+    declared = frozenset(declared_provider_types())
+    items = _sequence(root[where], where)
+    if not items:
+        _fail(where, "список источников данных пуст")
+    parsed: list[ProviderConfig] = []
+    seen: dict[str, int] = {}
+    for index, raw in enumerate(items):
+        provider = _parse_provider(raw, f"{where}[{index}]", declared)
+        if provider.id in seen:
+            _fail(
+                f"{where}[{index}].id",
+                f"дубликат id {provider.id!r} (первый — providers[{seen[provider.id]}])",
+            )
+        seen[provider.id] = index
+        parsed.append(provider)
+    return tuple(parsed)
+
+
+def _parse_locations(
+    root: Mapping[str, Any],
+    general: GeneralConfig,
+    providers: tuple[ProviderConfig, ...],
+    safety: SafetyConfig,
+    snow: SnowConfig,
+) -> tuple[LocationConfig, ...]:
+    """Разобрать ``locations``: непустой список, уникальные ``id``, ссылки на провайдеров."""
+    where = "locations"
+    items = _sequence(root[where], where)
+    if not items:
+        _fail(where, "список водоёмов пуст")
+    provider_ids = frozenset(item.id for item in providers)
+    parsed: list[LocationConfig] = []
+    seen: dict[str, int] = {}
+    for index, raw in enumerate(items):
+        location = _parse_location(raw, f"{where}[{index}]", general, provider_ids, safety, snow)
+        if location.id in seen:
+            _fail(
+                f"{where}[{index}].id",
+                f"дубликат id {location.id!r} (первый — locations[{seen[location.id]}])",
+            )
+        seen[location.id] = index
+        parsed.append(location)
+    return tuple(parsed)
+
+
+def parse_config(data: object, *, source: str = "конфиг") -> Config:
+    """Проверить разобранный YAML (словарь) и собрать :class:`Config` (FR-05).
+
+    Отдельная точка входа нужна тестам и вызывающему коду, у которого YAML уже
+    разобран: проверка не читает файлы и не знает про диск (P2).
+    """
+    root = _mapping(data, source)
+    _check_keys(root, TOP_LEVEL_KEYS, source)
+    missing = sorted(REQUIRED_KEYS - set(root))
+    if missing:
+        _fail(source, f"обязательные разделы отсутствуют: {', '.join(missing)}")
+    version = _int_field(root, "version", source, CONFIG_VERSION, minimum=1)
+    if version != CONFIG_VERSION:
+        _fail(
+            f"{source}.version",
+            f"версия схемы {version} не поддержана; ожидается {CONFIG_VERSION}",
+        )
+    general = _parse_general(root)
+    safety = _parse_safety(root)
+    snow = _parse_snow(root)
+    providers = _parse_providers(root)
+    return Config(
+        general=general,
+        models=_parse_models(root),
+        onset=_parse_onset(root),
+        snow=snow,
+        melt=_parse_melt(root),
+        data=_parse_data(root),
+        ranking=_parse_ranking(root),
+        safety=safety,
+        delivery=_parse_delivery(root),
+        providers=providers,
+        locations=_parse_locations(root, general, providers, safety, snow),
+        version=version,
+        source=source,
+    )
+
+
+def load_config(path: str | Path = "config.yaml") -> Config:
+    """Прочитать конфигурацию из файла (UTF-8 YAML) и проверить её (FR-01, FR-05)."""
+    file = Path(path)
+    try:
+        text = file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(
+            f"{file}: не удалось прочитать конфигурацию: {exc.strerror or exc}"
+        ) from exc
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{file}: ошибка синтаксиса YAML: {exc}") from exc
+    if data is None:
+        raise ConfigError(f"{file}: файл конфигурации пуст")
+    return parse_config(data, source=str(file))
+
+
+__all__ = [
+    "CONFIG_VERSION",
+    "Config",
+    "ConfigError",
+    "DataConfig",
+    "DeliveryConfig",
+    "EmailDelivery",
+    "FileDelivery",
+    "GeneralConfig",
+    "InitialState",
+    "LocationConfig",
+    "Measurement",
+    "MeltConfig",
+    "OnsetConfig",
+    "ProviderConfig",
+    "ProviderEndpoint",
+    "RankingConfig",
+    "SafetyConfig",
+    "SnowConfig",
+    "Thresholds",
+    "load_config",
+    "parse_config",
+    "tz_database_available",
+    "validate_timezone",
+]

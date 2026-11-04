@@ -8,22 +8,29 @@
 
 from __future__ import annotations
 
-from .ajne import AjneModel
-from .ashton import AshtonModel
+from typing import Any, cast
+
+from .ajne import AjneModel, AjneParams
+from .ashton import AshtonModel, AshtonParams
 from .base import Forcing, IceModel, IceState, StepResult
-from .energy import EnergyModel
-from .stefan import StefanModel
+from .energy import EnergyModel, EnergyParams
+from .stefan import StefanModel, StefanParams
 
 __all__ = [
+    "MODEL_PARAMS",
     "MODEL_REGISTRY",
     "AjneModel",
+    "AjneParams",
     "AshtonModel",
+    "AshtonParams",
     "EnergyModel",
+    "EnergyParams",
     "Forcing",
     "IceModel",
     "IceState",
     "StepResult",
     "StefanModel",
+    "StefanParams",
     "create_model",
 ]
 
@@ -40,12 +47,23 @@ MODEL_REGISTRY: dict[str, type[IceModel]] = {
     "stefan": StefanModel,
 }
 
+#: Имя модели → датакласс её параметров: по нему конфигурация проверяет ключи ``models.<имя>``.
+MODEL_PARAMS: dict[str, type[Any]] = {
+    "energy": EnergyParams,
+    "ajne": AjneParams,
+    "ashton": AshtonParams,
+    "stefan": StefanParams,
+}
 
-def create_model(name: str) -> IceModel:
-    """Создать модель по имени с параметрами по умолчанию (первоисточник)."""
+
+def create_model(name: str, params: object | None = None) -> IceModel:
+    """Создать модель по имени; ``params`` — готовые параметры (раздел ``models.<имя>``)."""
     try:
         model_cls = MODEL_REGISTRY[name]
     except KeyError as exc:
         known = ", ".join(sorted(MODEL_REGISTRY))
         raise UnknownModelError(f"неизвестная модель {name!r}; доступны: {known}") from exc
-    return model_cls()
+    if params is None:
+        return model_cls()
+    build = cast("Any", model_cls)
+    return cast("IceModel", build(params))

@@ -1,0 +1,561 @@
+"""Проверки конфигурации: валидный файл, битые конфиги по классу ошибки, наследование порогов.
+
+Схема — 1.6: обязательные разделы ``providers``/``locations``, диапазоны (широта, глубина,
+покрытие), ссылки ``locations[].provider`` → ``providers[].id``, дубликаты ``id``, взаимная
+исключительность вариантов ``initial_state``, неизвестный ключ = ошибка (FR-01…FR-05).
+Наследование «глобальное → локальное» (ICE-34): пороги ``safety``/``snow`` переопределяются
+ключом ``thresholds`` локации. Команды ``validate``/``locations`` возвращают код 2 на ошибке.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from iceradar.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
+from iceradar.config import Config, ConfigError, load_config, parse_config, tz_database_available
+from iceradar.models import EnergyModel, StefanModel
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
+
+
+def _example() -> dict[str, Any]:
+    """Пример конфига как словарь: из него собираются варианты «с одной поломкой»."""
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def _parse(data: dict[str, Any]) -> Config:
+    """Разобрать конфиг из словаря (путь до ошибок помечается как ``тест``)."""
+    return parse_config(data, source="тест")
+
+
+def _rejects(data: dict[str, Any], expected: str) -> None:
+    """Ожидать :class:`ConfigError`, в тексте которой встречается ``expected``."""
+    with pytest.raises(ConfigError) as error:
+        _parse(data)
+    assert expected in str(error.value)
+
+
+# --- Валидный конфиг ----------------------------------------------------------
+
+
+def test_example_config_parses() -> None:
+    """Пример конфига (1.6) разбирается без ошибок и даёт ожидаемые значения."""
+    config = _parse(_example())
+    assert config.version == 1
+    assert config.general.model == "energy"
+    assert config.general.timezone == "Europe/Moscow"
+    assert config.general.forecast_days == 7
+    assert config.onset is not None
+    assert config.onset.strategy == "water_cooling"
+    assert config.snow.cutoff == "exclude"
+    assert config.melt.model == "conductive"
+    assert config.data.min_coverage == pytest.approx(0.9)
+    assert config.ranking.target_day == "last"
+    assert config.delivery.out == ("console",)
+    assert config.delivery.email.enabled is False
+
+
+def test_example_file_loads_from_disk() -> None:
+    """Чтение файла: путь попадает в ``source``, вложенные разделы разобраны."""
+    config = load_config(EXAMPLE)
+    assert config.source.endswith("config.example.yaml")
+    provider = config.provider("moscow_vdnh")
+    assert provider.type == "rp5"
+    assert provider.station_code == "27612"
+    assert provider.archive.latitude == pytest.approx(55.83135)
+    assert provider.forecast.longitude == pytest.approx(37.61778)
+    assert provider.settlement == "Москва (ВДНХ)"
+    location = config.location("senezh")
+    assert location.name == "Озеро Сенеж"
+    assert location.depth_m == pytest.approx(6.5)
+    assert location.provider == "moscow_vdnh"
+    assert location.initial_state.kind == "ice_thickness"
+    assert location.initial_state.date is not None
+    assert location.initial_state.date.isoformat() == "2024-12-01"
+    assert location.initial_state.ice_thickness_m == pytest.approx(0.08)
+    assert location.hazards == ("родники у северного берега", "течение у истока")
+
+
+# --- Неизвестные ключи и обязательные поля ------------------------------------
+
+
+def test_unknown_top_level_key_is_error() -> None:
+    """Опечатка в разделе верхнего уровня — ошибка (FR-01)."""
+    data = _example()
+    data["deliv ery"] = {}
+    _rejects(data, "неизвестный ключ")
+
+
+def test_unknown_location_key_is_error() -> None:
+    """Неизвестный ключ внутри локации указывает путь ``locations[0].цвет`` (FR-01)."""
+    data = _example()
+    data["locations"][0]["цвет"] = "зелёный"
+    with pytest.raises(ConfigError) as error:
+        _parse(data)
+    assert "locations[0]" in str(error.value)
+    assert "цвет" in str(error.value)
+
+
+def test_unknown_provider_endpoint_key_hints_coordinates() -> None:
+    """В точке провайдера координаты называются latitude/longitude, а не lat/lon (FR-03)."""
+    data = _example()
+    data["providers"][0]["archive"] = {"lat": 55.83, "lon": 37.62}
+    _rejects(data, "latitude/longitude")
+
+
+def test_missing_required_sections() -> None:
+    """Без ``providers`` и ``locations`` конфиг не описывает ничего (FR-02, FR-03)."""
+    data = _example()
+    del data["locations"]
+    _rejects(data, "обязательные разделы отсутствуют")
+
+
+def test_missing_location_field() -> None:
+    """Отсутствие обязательного поля локации — ошибка с именем поля (FR-02)."""
+    data = _example()
+    del data["locations"][0]["name"]
+    _rejects(data, "'name'")
+
+
+def test_empty_locations_list_is_error() -> None:
+    """Пустой список водоёмов — ошибка (FR-02)."""
+    data = _example()
+    data["locations"] = []
+    _rejects(data, "список водоёмов пуст")
+
+
+def test_unsupported_schema_version() -> None:
+    """Другая версия схемы не поддержана (1.6)."""
+    data = _example()
+    data["version"] = 2
+    _rejects(data, "версия схемы 2 не поддержана")
+
+
+# --- Ссылки и дубликаты -------------------------------------------------------
+
+
+def test_duplicate_provider_id() -> None:
+    """Дубликат ``providers[].id`` — ошибка (FR-05)."""
+    data = _example()
+    data["providers"].append(dict(data["providers"][0]))
+    _rejects(data, "дубликат id")
+
+
+def test_duplicate_location_id() -> None:
+    """Дубликат ``locations[].id`` — ошибка (FR-05)."""
+    data = _example()
+    data["locations"].append(dict(data["locations"][0]))
+    _rejects(data, "дубликат id")
+
+
+def test_unknown_provider_reference() -> None:
+    """``locations[].provider`` обязан ссылаться на ``providers[].id`` (FR-05)."""
+    data = _example()
+    data["locations"][0]["provider"] = "не_описан"
+    _rejects(data, "не описан в разделе providers")
+
+
+def test_unknown_provider_type() -> None:
+    """Тип источника вне объявленных схемой — ошибка (1.6)."""
+    data = _example()
+    data["providers"][0]["type"] = "rp5x"
+    _rejects(data, "неизвестный тип источника")
+
+
+# --- Диапазоны и типы (FR-05) -------------------------------------------------
+
+
+def test_coordinate_and_depth_ranges() -> None:
+    """Широта −90…90, глубина больше нуля (FR-05)."""
+    data = _example()
+    data["locations"][0]["depth_m"] = 0.0
+    _rejects(data, "должно быть больше 0")
+    data = _example()
+    data["locations"][0]["lat"] = 91.0
+    _rejects(data, "больше допустимого 90")
+
+
+def test_min_coverage_range() -> None:
+    """Покрытие данными — доля 0…1 (FR-11)."""
+    data = _example()
+    data["data"]["min_coverage"] = 1.5
+    _rejects(data, "больше допустимого 1")
+
+
+def test_step_seconds_must_be_whole_hours() -> None:
+    """Ряд провайдеров часовой, поэтому шаг интегрирования кратен часу (FR-06)."""
+    data = _example()
+    data["general"]["step_seconds"] = 1800
+    _rejects(data, "кратен часу")
+
+
+def test_ranking_target_day_format() -> None:
+    """``ranking.target_day`` — ``last``, ``+Nd`` или ``date:ГГГГ-ММ-ДД``."""
+    data = _example()
+    data["ranking"]["target_day"] = "+3d"
+    assert _parse(data).ranking.target_day == "+3d"
+    data["ranking"]["target_day"] = "3d"
+    _rejects(data, "формат")
+
+
+def test_melt_albedo_range() -> None:
+    """Альбедо — доля 0…1 (1.8.D)."""
+    data = _example()
+    data["melt"]["albedo_snow"] = 1.5
+    _rejects(data, "больше допустимого 1")
+
+
+def test_snow_densities_are_consistent() -> None:
+    """Свежий снег не может быть плотнее предела уплотнения (1.8.E, FR-05)."""
+    data = _example()
+    data["snow"]["density_new_kg_m3"] = 500.0
+    _rejects(data, "плотнее предела")
+
+
+def test_boolean_and_number_types() -> None:
+    """Флаги — только true/false, длины — не строки (защита от опечаток)."""
+    data = _example()
+    data["snow"]["enabled"] = "yes"
+    _rejects(data, "ожидался true или false")
+    data = _example()
+    data["locations"][0]["depth_m"] = "6.5"
+    _rejects(data, "ожидалось число")
+
+
+def test_timezone_format() -> None:
+    """Строка, не похожая на зону IANA, отвергается даже без базы зон (FR-06)."""
+    data = _example()
+    data["general"]["timezone"] = "не зона"
+    _rejects(data, "не похожа на зону IANA")
+
+
+@pytest.mark.skipif(not tz_database_available(), reason="нет базы зон IANA (tzdata)")
+def test_unknown_timezone_is_error_with_database() -> None:
+    """При доступной базе зон неизвестная зона — ошибка."""
+    data = _example()
+    data["general"]["timezone"] = "Nowhere/Nowhere"
+    _rejects(data, "неизвестная зона IANA")
+
+
+def test_location_inherits_general_timezone() -> None:
+    """Без ``timezone`` локация берёт пояс из ``general`` (1.6)."""
+    data = _example()
+    del data["locations"][0]["timezone"]
+    assert _parse(data).locations[0].timezone == "Europe/Moscow"
+
+
+# --- initial_state (1.6, FR-02) ----------------------------------------------
+
+
+def test_initial_state_variants_are_exclusive() -> None:
+    """``ice_thickness_m`` и ``water_temp_c`` вместе — ошибка (1.6)."""
+    data = _example()
+    data["locations"][0]["initial_state"] = {
+        "date": "2024-12-01",
+        "ice_thickness_m": 0.08,
+        "water_temp_c": 1.5,
+    }
+    _rejects(data, "взаимно исключают")
+
+
+def test_initial_state_needs_one_variant() -> None:
+    """Без значения (только ``date``) состояние не задано (1.6)."""
+    data = _example()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01"}
+    _rejects(data, "нужен один из вариантов")
+
+
+def test_initial_state_auto_and_water_temp() -> None:
+    """``auto`` — строка; старт «от температуры воды» — с датой и температурой (1.6)."""
+    data = _example()
+    data["locations"][0]["initial_state"] = "auto"
+    assert _parse(data).locations[0].initial_state.kind == "auto"
+    assert _parse(data).locations[0].initial_state.explicit is False
+    data["locations"][0]["initial_state"] = {"date": "2024-11-20", "water_temp_c": 0.8}
+    state = _parse(data).locations[0].initial_state
+    assert state.kind == "water_temp"
+    assert state.water_temp_c == pytest.approx(0.8)
+    assert state.ice_thickness_m is None
+
+
+def test_initial_state_unknown_key() -> None:
+    """Опечатка внутри ``initial_state`` видна (неизвестный ключ = ошибка)."""
+    data = _example()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "ice_m": 0.08}
+    _rejects(data, "неизвестный ключ")
+
+
+def test_measurements_and_latest_lookup() -> None:
+    """Из полевых замеров берётся последний строго до даты старта (1.6)."""
+    from datetime import date
+
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "ice_thickness_m": 0.11},
+        {"date": "2024-12-05", "ice_thickness_m": 0.09},
+        {"date": "2025-01-05", "ice_thickness_m": 0.15},
+    ]
+    location = _parse(data).locations[0]
+    latest = location.latest_measurement(date(2025, 1, 1))
+    assert latest is not None
+    assert latest.date.isoformat() == "2024-12-20"
+    assert latest.ice_thickness_m == pytest.approx(0.11)
+    assert location.latest_measurement(date(2024, 12, 1)) is None
+
+
+def test_measurement_requires_thickness() -> None:
+    """Замер без толщины или с нулём — ошибка (1.6)."""
+    data = _example()
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20"}]
+    _rejects(data, "'ice_thickness_m'")
+    data = _example()
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "ice_thickness_m": 0.0}]
+    _rejects(data, "должно быть больше 0")
+
+
+# --- Наследование порогов «глобальное → локальное» (ICE-34) --------------------
+
+
+def test_thresholds_inherit_global_values() -> None:
+    """Без ``thresholds`` локация берёт пороги из ``safety`` и ``snow`` (1.6)."""
+    data = _example()
+    del data["locations"][0]["thresholds"]
+    config = _parse(data)
+    location = config.locations[0]
+    assert location.thresholds.min_ice_m == pytest.approx(config.safety.min_ice_m)
+    assert location.thresholds.comfortable_ice_m == pytest.approx(config.safety.comfortable_ice_m)
+    assert location.thresholds.snow_max_m == pytest.approx(config.snow.max_depth_m)
+
+
+def test_thresholds_local_overrides_global() -> None:
+    """Локальные пороги переопределяют глобальные, но не меняют их (ICE-34)."""
+    data = _example()
+    data["locations"][0]["thresholds"] = {
+        "min_ice_m": 0.09,
+        "comfortable_ice_m": 0.12,
+        "snow_max_m": 0.03,
+    }
+    config = _parse(data)
+    location = config.locations[0]
+    assert location.thresholds.min_ice_m == pytest.approx(0.09)
+    assert location.thresholds.comfortable_ice_m == pytest.approx(0.12)
+    assert location.thresholds.snow_max_m == pytest.approx(0.03)
+    assert config.safety.min_ice_m == pytest.approx(0.07)
+    assert config.snow.max_depth_m == pytest.approx(0.05)
+    assert config.snow_for(location).max_depth_m == pytest.approx(0.03)
+
+
+def test_thresholds_partial_override_keeps_global_rest() -> None:
+    """Переопределяется только заданный ключ, остальные остаются глобальными (ICE-34)."""
+    data = _example()
+    data["locations"][0]["thresholds"] = {"snow_max_m": 0.02}
+    thresholds = _parse(data).locations[0].thresholds
+    assert thresholds.snow_max_m == pytest.approx(0.02)
+    assert thresholds.min_ice_m == pytest.approx(0.07)
+    assert thresholds.comfortable_ice_m == pytest.approx(0.10)
+
+
+def test_thresholds_consistency_after_inheritance() -> None:
+    """Согласованность проверяется после наследования, с путём до локации (FR-05)."""
+    data = _example()
+    data["locations"][0]["thresholds"] = {"min_ice_m": 0.15, "comfortable_ice_m": 0.12}
+    with pytest.raises(ConfigError) as error:
+        _parse(data)
+    assert "locations[0].thresholds.comfortable_ice_m" in str(error.value)
+    assert "меньше безопасной" in str(error.value)
+
+
+def test_global_safety_consistency() -> None:
+    """Глобальные пороги ``safety`` тоже согласованы (FR-05)."""
+    data = _example()
+    data["safety"] = {"min_ice_m": 0.12, "comfortable_ice_m": 0.08}
+    _rejects(data, "safety.comfortable_ice_m")
+
+
+def test_unknown_threshold_key() -> None:
+    """В ``thresholds`` допустимы только три ключа (1.6)."""
+    data = _example()
+    data["locations"][0]["thresholds"] = {"min_ice_depth": 0.07}
+    _rejects(data, "неизвестный ключ")
+
+
+# --- Раздел models (FR-04) ----------------------------------------------------
+
+
+def test_unknown_model_name_and_param() -> None:
+    """Имя модели — из реестра, ключи — из полей её параметров (FR-04)."""
+    data = _example()
+    data["models"]["zzz"] = {}
+    _rejects(data, "неизвестный ключ")
+    data = _example()
+    data["models"]["energy"]["k_ice"] = 2.24
+    _rejects(data, "models.energy")
+
+
+def test_melt_owns_solar_and_albedo() -> None:
+    """``solar`` и альбедо задаются в ``melt``, иначе ошибка с подсказкой (1.8.D)."""
+    data = _example()
+    data["models"]["energy"]["solar"] = True
+    _rejects(data, "задаются в разделе melt")
+
+
+def test_model_param_type_check() -> None:
+    """Тип параметра модели сверяется с аннотацией датакласса (FR-04)."""
+    data = _example()
+    data["models"]["energy"]["max_thin_ice_m"] = "тонкий"
+    _rejects(data, "ожидалось число")
+
+
+def test_ajne_coefficient_alias_names() -> None:
+    """Коэффициенты Åjne принимаются и в написании 1.6, внутри — с единицами (1.4)."""
+    data = _example()
+    values = _parse(data).models["ajne"]
+    assert values["coef_wind_mm_per_h_c_ms"] == pytest.approx(0.04474272930648768)
+    assert "coef_wind" not in values
+
+
+def test_config_model_uses_models_and_melt() -> None:
+    """Модель собирается из ``general.model``, ``models.<имя>`` и ``melt`` (1.8.C/1.8.D)."""
+    data = _example()
+    data["models"]["energy"] = {"max_thin_ice_m": 0.02}
+    data["melt"]["solar"] = True
+    data["melt"]["albedo_ice"] = 0.4
+    model = _parse(data).model()
+    assert isinstance(model, EnergyModel)
+    assert model.params.max_thin_ice_m == pytest.approx(0.02)
+    assert model.params.solar is True
+    assert model.params.albedo_ice == pytest.approx(0.4)
+
+
+def test_preset_model_from_config() -> None:
+    """Пресет выбирается строкой ``general.model`` и получает свои параметры (1.8.C)."""
+    data = _example()
+    data["general"]["model"] = "stefan"
+    data["models"]["stefan"] = {"alpha": 0.7}
+    model = _parse(data).model()
+    assert isinstance(model, StefanModel)
+    assert model.params.alpha == pytest.approx(0.7)
+
+
+# --- Раздел delivery (FR-29…FR-31) --------------------------------------------
+
+
+def test_delivery_email_requires_enabled_flag() -> None:
+    """``out: [email]`` без ``email.enabled: true`` — ошибка (FR-31)."""
+    data = _example()
+    data["delivery"]["out"] = ["email"]
+    _rejects(data, "email.enabled выключен")
+    data = _example()
+    data["delivery"]["out"] = ["console", "email"]
+    data["delivery"]["email"]["enabled"] = True
+    data["delivery"]["email"]["groups"] = {"skaters": ["skater@example.org"]}
+    config = _parse(data)
+    assert config.delivery.out == ("console", "email")
+    assert config.delivery.email.subscribers("skaters") == ("skater@example.org",)
+    assert config.delivery.email.subscribers("никого") == ()
+
+
+def test_delivery_file_format_and_out() -> None:
+    """Формат файла — md/csv/json, способ вывода — из объявленного набора (FR-30)."""
+    data = _example()
+    data["delivery"]["file"]["format"] = "pdf"
+    _rejects(data, "неизвестное значение")
+    data = _example()
+    data["delivery"]["out"] = ["telegram"]
+    _rejects(data, "неизвестный способ вывода")
+
+
+# --- Файл как источник: ошибки чтения и синтаксиса ----------------------------
+
+
+def test_missing_file_is_config_error(tmp_path: Path) -> None:
+    """Отсутствующий файл — ошибка конфигурации, а не исключение ввода-вывода (FR-05)."""
+    with pytest.raises(ConfigError) as error:
+        load_config(tmp_path / "нет-такого.yaml")
+    assert "не удалось прочитать" in str(error.value)
+
+
+def test_broken_yaml_syntax_is_config_error(tmp_path: Path) -> None:
+    """Синтаксис YAML проверяется: битый файл даёт понятное сообщение (FR-05)."""
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("locations: [\n  - id: senezh\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as error:
+        load_config(broken)
+    assert "ошибка синтаксиса YAML" in str(error.value)
+
+
+def test_empty_file_is_config_error(tmp_path: Path) -> None:
+    """Пустой файл не описывает ничего (FR-01)."""
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("", encoding="utf-8")
+    _rejects_file(empty, "файл конфигурации пуст")
+
+
+def test_non_mapping_root_is_config_error() -> None:
+    """Список вместо словаря в корне — ошибка схемы (1.6)."""
+    with pytest.raises(ConfigError) as error:
+        parse_config(["location"], source="тест")
+    assert "ожидался раздел" in str(error.value)
+
+
+def _rejects_file(path: Path, expected: str) -> None:
+    """Ожидать :class:`ConfigError` при чтении файла с данным текстом ошибки."""
+    with pytest.raises(ConfigError) as error:
+        load_config(path)
+    assert expected in str(error.value)
+
+
+# --- Команды validate и locations (FR-05, FR-35) ------------------------------
+
+
+def test_cli_validate_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
+    """``iceradar validate`` на примере конфига: код 0 и сводка (FR-05)."""
+    code = main(["validate", "--config", str(EXAMPLE)])
+    captured = capsys.readouterr()
+    assert code == EXIT_OK
+    assert "конфигурация корректна" in captured.out
+    assert "провайдеров: 1; локаций: 1" in captured.out
+    assert captured.err == ""
+
+
+def test_cli_validate_exits_two_on_broken_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ошибка конфига — код возврата 2 и сообщение с путём до места (FR-05)."""
+    broken = tmp_path / "config.yaml"
+    broken.write_text("locations: []\nproviders: []\n", encoding="utf-8")
+    code = main(["validate", "--config", str(broken)])
+    captured = capsys.readouterr()
+    assert code == EXIT_CONFIG_ERROR
+    assert "ошибка конфигурации" in captured.err
+    assert "список источников данных пуст" in captured.err
+
+
+def test_cli_locations_prints_locations_and_providers(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``iceradar locations`` печатает водоёмы, провайдеров и пороги (FR-35)."""
+    code = main(["locations", "--config", str(EXAMPLE)])
+    captured = capsys.readouterr()
+    assert code == EXIT_OK
+    assert "senezh — Озеро Сенеж" in captured.out
+    assert "moscow_vdnh (rp5, станция 27612)" in captured.out
+    assert "55.83135/37.62204" in captured.out
+    assert "замер 2024-12-01: 0.08 м" in captured.out
+    assert "пороги: лёд 0.07 м" in captured.out
+    assert captured.err == ""
+
+
+def test_cli_locations_exits_two_on_broken_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``iceradar locations`` на битом конфиге — тоже код 2 (FR-35)."""
+    broken = tmp_path / "config.yaml"
+    broken.write_text("providers: []\nlocations: []\n", encoding="utf-8")
+    assert main(["locations", "--config", str(broken)]) == EXIT_CONFIG_ERROR
+    assert "ошибка конфигурации" in capsys.readouterr().err
