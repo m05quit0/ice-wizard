@@ -37,6 +37,10 @@ classifiers = [
 dependencies = [
     "PyYAML>=6.0",      # чтение конфигурации
     "requests>=2.28",   # HTTP-источники погоды (резерв — urllib из stdlib)
+    # База зон IANA для zoneinfo: в Windows своей нет, без неё не разбираются имена
+    # поясов вроде Europe/Moscow (конфигурация тогда проверяет только формат,
+    # а источникам для перевода местного времени в UTC нужна сама зона).
+    "tzdata>=2023.3; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

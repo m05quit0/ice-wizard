@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
 from typing import Any
 
@@ -28,11 +29,14 @@ from .base import (
     merge_series,
     to_utc,
 )
+from .http import Fetcher
 
 __all__ = [
+    "BUILTIN_PROVIDER_MODULES",
     "HOUR",
     "PLANNED_PROVIDER_TYPES",
     "PROVIDER_REGISTRY",
+    "Fetcher",
     "HourlyPoint",
     "HourlySeries",
     "NoDataError",
@@ -63,12 +67,12 @@ class UnknownProviderError(ValueError):
 #: Тип источника (как в конфиге) → фабрика. Инстанцирование — :func:`create_provider`.
 PROVIDER_REGISTRY: dict[str, ProviderFactory] = {}
 
-#: Типы, объявленные схемой конфигурации (1.6), но ещё не реализованные модулями источников.
-#: Пока реестр не заполнен, это позволяет ``iceradar validate`` ловить опечатку в
-#: ``providers[].type``; по мере появления ICE-25…ICE-29 список опускается.
+#: Типы, объявленные схемой конфигурации (1.6), но ещё не реализованные модулями
+#: источников. Пока реестр не заполнен, это позволяет ``iceradar validate`` ловить
+#: опечатку в ``providers[].type``; по мере появления модулей источников список
+#: опускается (``rp5`` из него уже исключён: модуль написан).
 PLANNED_PROVIDER_TYPES: frozenset[str] = frozenset(
     {
-        "rp5",
         "open-meteo",
         "met-no",
         "noaa-isd",
@@ -105,3 +109,16 @@ def create_provider(type_name: str, **params: Any) -> WeatherProvider:
             f"неизвестный тип провайдера {type_name!r}; доступны: {known}"
         ) from exc
     return factory(**params)
+
+
+#: Модули встроенных источников: каждый при импорте регистрирует себя в реестре.
+BUILTIN_PROVIDER_MODULES: tuple[str, ...] = ("rp5",)
+
+
+def _register_builtin_providers() -> None:
+    """Подключить встроенные источники: их модули сами пишут себя в реестр (NFR-10)."""
+    for module in BUILTIN_PROVIDER_MODULES:
+        importlib.import_module(f".{module}", __package__)
+
+
+_register_builtin_providers()

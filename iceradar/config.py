@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 
 from .models import MODEL_PARAMS, MODEL_REGISTRY, IceModel, create_model
-from .providers import declared_provider_types
+from .providers import WeatherProvider, create_provider, declared_provider_types
 from .units import SECONDS_PER_HOUR
 
 #: Версия схемы конфигурации (ключ ``version``).
@@ -736,6 +736,28 @@ PROVIDER_KEYS: frozenset[str] = frozenset(
     }
 )
 
+#: Имена, которые источник получает из самой записи ``providers[]``: занимать их в
+#: свободном словаре ``options`` нельзя — иначе неясно, какое значение победило.
+#: ``timezone`` здесь нет: ``options.timezone`` осознанно переопределяет общий пояс
+#: станции (``general.timezone``).
+PROVIDER_PARAM_NAMES: frozenset[str] = frozenset(
+    {
+        "id",
+        "type",
+        "station_code",
+        "settlement",
+        "archive",
+        "forecast",
+        "archive_latitude",
+        "archive_longitude",
+        "archive_code",
+        "forecast_latitude",
+        "forecast_longitude",
+        "forecast_code",
+        "options",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ProviderEndpoint:
@@ -804,6 +826,14 @@ def _parse_provider(raw: object, where: str, declared_types: frozenset[str]) -> 
         if section.get(key) is None:
             _fail(where, f"обязательная точка {key!r} отсутствует (FR-03)")
     options_raw = section.get("options")
+    options = {} if options_raw is None else dict(_mapping(options_raw, f"{where}.options"))
+    reserved = sorted(set(options) & PROVIDER_PARAM_NAMES)
+    if reserved:
+        _fail(
+            f"{where}.options.{reserved[0]}",
+            "имя занято записью источника (id/type/station_code/settlement/archive/forecast "
+            "и координаты точек): свободный параметр переименуйте",
+        )
     return ProviderConfig(
         id=_str_field(section, "id", where, required=True),
         type=provider_type,
@@ -813,7 +843,7 @@ def _parse_provider(raw: object, where: str, declared_types: frozenset[str]) -> 
         settlement=(
             None if section.get("settlement") is None else _str_field(section, "settlement", where)
         ),
-        options={} if options_raw is None else dict(_mapping(options_raw, f"{where}.options")),
+        options=options,
     )
 
 
@@ -1026,6 +1056,29 @@ class Config:
     def provider_for(self, location: LocationConfig) -> ProviderConfig:
         """Провайдер локации (ссылка ``locations[].provider`` → ``providers[].id``)."""
         return self.provider(location.provider)
+
+    def build_provider(self, provider: ProviderConfig) -> WeatherProvider:
+        """Создать источник по записи конфига: реестр по ``type`` плюс свободные ``options``.
+
+        Общие поля записи передаются всегда, свободные ``options`` источника — как есть
+        (``options.timezone`` переопределяет общий пояс станции). Источник берёт из
+        параметров нужные и остальные игнорирует, поэтому новый источник не требует
+        правок здесь (NFR-10); неизвестный тип — :class:`~iceradar.providers.UnknownProviderError`.
+        """
+        params: dict[str, Any] = {
+            "id": provider.id,
+            "station_code": provider.station_code,
+            "settlement": provider.settlement,
+            "archive_latitude": provider.archive.latitude,
+            "archive_longitude": provider.archive.longitude,
+            "archive_code": provider.archive.code,
+            "forecast_latitude": provider.forecast.latitude,
+            "forecast_longitude": provider.forecast.longitude,
+            "forecast_code": provider.forecast.code,
+            "timezone": self.general.timezone,
+        }
+        params.update(provider.options)
+        return create_provider(provider.type, **params)
 
     def snow_for(self, location: LocationConfig) -> SnowConfig:
         """Снег для локации: ``thresholds.snow_max_m`` переопределяет отсечку (ICE-34)."""
