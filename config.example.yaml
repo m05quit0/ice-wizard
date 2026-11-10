@@ -90,6 +90,15 @@ providers:
     #   timezone: Europe/Moscow     # пояс станции: в таблице rp5 время местное (иначе general.timezone)
     #   timezone_offset_hours: 3    # запасной фиксированный сдвиг, если базы зон IANA нет (Windows без tzdata)
 
+  # Вариант координатного источника (open-meteo): номер станции не используется — точка задаётся
+  # координатами archive/forecast, а координаты в самом запросе их перекрывают (FR-03).
+  # - id: senezh_open_meteo
+  #   type: open-meteo
+  #   station_code: "27612"        # обязательное поле схемы 1.6; этим источником не используется
+  #   settlement: null             # подпись пункта для отчёта (необязательно)
+  #   archive:  {latitude: 56.20000, longitude: 36.95000}
+  #   forecast: {latitude: 56.20000, longitude: 36.95000}
+
 locations:
   - id: senezh
     name: "Озеро Сенеж"
