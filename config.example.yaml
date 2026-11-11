@@ -102,6 +102,20 @@ providers:
   #   archive:  {latitude: 56.20000, longitude: 36.95000}
   #   forecast: {latitude: 56.20000, longitude: 36.95000}
 
+  # Вариант прогноза MET Norway: только прогноз (архив — сервис Frost, по заявке), поэтому
+  # запись годится как второй, взаимозаменяемый источник прогноза (FR-03) и как источник,
+  # данные которого разрешено рассылать (CC BY 4.0/NLOD, п. 3 выводов по источникам).
+  # - id: senezh_met_no
+  #   type: met-no
+  #   station_code: "27612"        # обязательное поле схемы 1.6; этим источником не используется
+  #   settlement: null
+  #   archive:  {latitude: 56.20000, longitude: 36.95000}   # схема 1.6 требует обе точки,
+  #   forecast: {latitude: 56.20000, longitude: 36.95000}   # но использует источник только forecast
+  #   options:
+  #     # MET Norway требует User-Agent с контактом (e-mail или ссылка); без него источник
+  #     # не соберётся, чтобы не получить молчаливую блокировку. Задайте свой контакт.
+  #     user_agent: "ice-radar/0.1 (ice forecast; contact@example.org)"
+
 locations:
   - id: senezh
     name: "Озеро Сенеж"
