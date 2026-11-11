@@ -476,6 +476,51 @@ def test_model_with_melt_wraps_preset() -> None:
     assert wrapped.melt.params.degree_factor_m_per_c_day == pytest.approx(0.007)
 
 
+def test_snow_params_from_config() -> None:
+    """``snow_params()`` отдаёт параметры раздела ``snow`` для модуля снега (1.8.E)."""
+    data = _example()
+    data["snow"]["density_new_kg_m3"] = 120.0
+    data["snow"]["max_depth_m"] = 0.04
+    data["snow"]["cutoff"] = "flag"
+    config = _parse(data)
+    params = config.snow_params(config.locations[0])
+    assert params.enabled is True
+    assert params.density_new_kg_m3 == pytest.approx(120.0)
+    assert params.density_max_kg_m3 == pytest.approx(400.0)
+    assert params.compaction_tau_h == pytest.approx(120.0)
+    assert params.rain_snow_threshold_c == pytest.approx(0.5)
+    assert config.snow.params().max_depth_m == pytest.approx(0.04)
+    assert params.max_depth_m == pytest.approx(0.05)  # у локации своя отсечка (ICE-34)
+    assert params.cutoff == "flag"
+
+
+def test_snow_params_take_cutoff_from_location() -> None:
+    """Отсечка снега у локации своя: ``thresholds.snow_max_m`` доходит до модуля (ICE-34)."""
+    data = _example()
+    data["locations"][0]["thresholds"] = {"snow_max_m": 0.03}
+    config = _parse(data)
+    assert config.snow.max_depth_m == pytest.approx(0.05)
+    assert config.snow_params(config.locations[0]).max_depth_m == pytest.approx(0.03)
+
+
+def test_snow_conductivity_comes_from_energy_section() -> None:
+    """``k_snow_w_mk`` живёт в ``models.energy`` и доходит до модуля снега (1.8.E п.3)."""
+    default = _parse(_example())
+    assert default.snow_params(default.locations[0]).k_snow_w_mk == pytest.approx(0.20)
+    data = _example()
+    data["models"]["energy"]["k_snow_w_mk"] = 0.3
+    config = _parse(data)
+    assert config.snow_params(config.locations[0]).k_snow_w_mk == pytest.approx(0.3)
+
+
+def test_snow_enabled_flag_reaches_params() -> None:
+    """``snow.enabled: false`` приходит в параметры: снег не ведётся вовсе (1.8.E)."""
+    data = _example()
+    data["snow"]["enabled"] = False
+    config = _parse(data)
+    assert config.snow_params(config.locations[0]).enabled is False
+
+
 def test_model_with_melt_keeps_core_numbers() -> None:
     """Обёртка ядра не меняет расчёт: ``energy+conductive`` — то же ядро (решения Q14/Q15)."""
     wrapped = _parse(_example()).model(with_melt=True)

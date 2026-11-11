@@ -12,7 +12,7 @@ from typing import Any, cast
 
 from .ajne import AjneModel, AjneParams
 from .ashton import AshtonModel, AshtonParams
-from .base import Forcing, IceModel, IceState, StepResult
+from .base import Forcing, IceModel, IceState, PrecipType, StepResult
 from .energy import EnergyModel, EnergyParams
 from .stefan import StefanModel, StefanParams
 
@@ -28,6 +28,7 @@ __all__ = [
     "Forcing",
     "IceModel",
     "IceState",
+    "PrecipType",
     "StepResult",
     "StefanModel",
     "StefanParams",

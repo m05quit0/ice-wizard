@@ -1,0 +1,272 @@
+"""Снег на льду: масса слоя, плотность, уплотнение, теплоизоляция и таяние (1.8.E).
+
+Снег ведётся **массой** слоя (кг/м²), а толщина — производная величина:
+``h_snow = m_snow / ρ`` (FR-19). Поэтому уплотнение меняет толщину, а не массу, и
+масса сохраняется (FR-22). Каждый час модуль делает две вещи:
+
+1. **До шага модели** — накапливает выпавший снег и «старит» слой: плотность
+   ``ρ(t) = ρ_new + (ρ_max − ρ_new)·(1 − e^{−t_age/τ})``, толщина считается по ней,
+   а теплоизоляция ``R_snow = h_snow / k_snow(ρ)`` попадает в состояние, откуда её
+   берёт цепь модели (``IceState.r_snow_m2k_w``, FR-21). Теплопроводность
+   ``k_snow = k_snow_w_mk · (ρ/300)`` — линейное приближение, помеченное ``[!]``
+   (не сверено с формулой Штурма/Ена); её опорное значение приходит из конфига
+   (``models.energy.k_snow_w_mk``), вместе с остальными коэффициентами цепи.
+2. **После шага модели** — если поток направлен вниз (таяние), снег тает **первым**
+   (1.8.E п.5): в талую воду уходит снег, а лёд утоньшает только остаток энергии.
+
+Снег живёт только на льду: над открытой водой он не копится, а лёд, стаявший до
+нуля, уносит слой с собой. Данные о снеге — осадки с типом (``Forcing.precip_type``)
+плюс температура (FR-20): если типа нет или он не разделён («смешанные», «неизвестно»),
+масса берётся по порогу ``snow.rain_snow_threshold_c`` и помечается флагом
+``snow_uncertain`` (P7: пропуск температуры массу не домысливает). Измеренная высота
+покрова (``Forcing.snow_depth_m``, у rp5 — колонка ``sss``) сравнивается с моделью:
+расхождение более чем вдвое — флаг ``snow_mismatch`` (1.8.E п.6). Отсечка
+``snow.max_depth_m`` вычисляется по ряду состояний —
+:meth:`iceradar.state.StateSeries.snow_blocked` (FR-23).
+
+Модуль не ходит в сеть и не читает файлы (P2): на вход идут готовые
+:class:`~iceradar.models.base.Forcing`.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from .models.base import Forcing, PrecipType
+from .models.energy import K_SNOW_W_MK_DEFAULT
+from .units import RHO_ICE_KG_M3, SECONDS_PER_HOUR
+
+__all__ = [
+    "DEFAULT_COMPACTION_TAU_H",
+    "DEFAULT_DENSITY_MAX_KG_M3",
+    "DEFAULT_DENSITY_NEW_KG_M3",
+    "DEFAULT_MAX_DEPTH_M",
+    "DEFAULT_RAIN_SNOW_THRESHOLD_C",
+    "SNOW_CUTOFFS",
+    "SNOW_DENSITY_REFERENCE_KG_M3",
+    "SNOW_MISMATCH_FACTOR",
+    "SNOW_MISMATCH_FLOOR_M",
+    "SnowColumn",
+    "SnowCover",
+    "SnowParams",
+    "SnowStep",
+]
+
+# --- Значения по умолчанию (раздел ``snow`` конфига, 1.6) ---------------------
+DEFAULT_DENSITY_NEW_KG_M3: float = 100.0
+"""Плотность свежевыпавшего снега, кг/м³."""
+
+DEFAULT_DENSITY_MAX_KG_M3: float = 400.0
+"""Предел уплотнения: старше этого плотность не растёт, кг/м³."""
+
+DEFAULT_COMPACTION_TAU_H: float = 120.0
+"""Характерное время уплотнения ``τ``, ч (пять суток)."""
+
+DEFAULT_RAIN_SNOW_THRESHOLD_C: float = 0.5
+"""Выше этой температуры осадки без типа считаются дождём, °C."""
+
+DEFAULT_MAX_DEPTH_M: float = 0.05
+"""Отсечка по глубине снега: глубже — ``snow_blocked``, м (FR-23)."""
+
+#: Поведение при снеге глубже отсечки (1.8.E): исключать локацию из рейтинга или только помечать.
+SNOW_CUTOFFS: frozenset[str] = frozenset({"exclude", "flag"})
+
+SNOW_DENSITY_REFERENCE_KG_M3: float = 300.0
+"""Плотность, при которой ``k_snow`` равен опорному значению, кг/м³ (1.8.E п.3)."""
+
+SNOW_MISMATCH_FACTOR: float = 2.0
+"""Во сколько раз модель может разойтись с наблюдением, прежде чем поднять флаг (1.8.E п.6)."""
+
+SNOW_MISMATCH_FLOOR_M: float = 0.005
+"""Толщина, ниже которой модель и наблюдение считаются совпавшими (точность наблюдения), м."""
+
+
+@dataclass(frozen=True)
+class SnowParams:
+    """Параметры снега: раздел ``snow`` конфига плюс ``k_snow`` ядра (1.8.E)."""
+
+    enabled: bool = True
+    density_new_kg_m3: float = DEFAULT_DENSITY_NEW_KG_M3
+    density_max_kg_m3: float = DEFAULT_DENSITY_MAX_KG_M3
+    compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
+    rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
+    max_depth_m: float = DEFAULT_MAX_DEPTH_M
+    cutoff: str = "exclude"
+    k_snow_w_mk: float = K_SNOW_W_MK_DEFAULT
+    """Опорная теплопроводность снега при :data:`SNOW_DENSITY_REFERENCE_KG_M3`, Вт/(м·К).
+
+    .. note::
+       ``[!]`` Значение и линейный вид зависимости ``k(ρ)`` — приближение;
+       калибруется по наблюдениям вместе с ``h_bulk`` и ``k_melt`` (Q9).
+    """
+
+
+@dataclass(frozen=True)
+class SnowColumn:
+    """Состояние снежного слоя: масса (кг/м²) и возраст слоя (с)."""
+
+    m_snow_kg_m2: float = 0.0
+    age_s: float = 0.0
+
+    @property
+    def is_empty(self) -> bool:
+        """Слоя нет: снега без льда не бывает, пустой слой не даёт ни массы, ни сопротивления."""
+        return self.m_snow_kg_m2 <= 0.0
+
+
+@dataclass(frozen=True)
+class SnowStep:
+    """Итог одной операции над слоем за час (накопление или таяние)."""
+
+    column: SnowColumn
+    """Слой после операции."""
+
+    dh_ice_m: float = 0.0
+    """Изменение толщины льда после правила «сначала снег»: часть потока съел снег (1.8.E п.5)."""
+
+    melted_kg_m2: float = 0.0
+    """Сколько снега ушло в талую воду за час, кг/м²."""
+
+    uncertain: bool = False
+    """Масса снега получена эвристикой «осадки + температура» вместо типа осадков (FR-20)."""
+
+
+class SnowCover:
+    """Однослойная модель снега на льду: масса, плотность, теплоизоляция, таяние (1.8.E)."""
+
+    name = "snow"
+
+    def __init__(self, params: SnowParams | None = None) -> None:
+        self.params = params or SnowParams()
+
+    # --- плотность, толщина, теплоизоляция (1.8.E п.2–4) ----------------------
+
+    def density_kg_m3(self, age_s: float) -> float:
+        """Плотность слоя возраста ``age_s``: ``ρ_new + (ρ_max − ρ_new)·(1 − e^{−t/τ})``.
+
+        Уплотнение — «старение»: слой сам тяжелеет, масса при этом сохраняется
+        (FR-22), поэтому толщина падает.
+        """
+        tau_h = self.params.compaction_tau_h
+        if tau_h <= 0.0:
+            raise ValueError(f"compaction_tau_h должно быть положительным, получено {tau_h}")
+        tau_s = tau_h * SECONDS_PER_HOUR
+        spread = self.params.density_max_kg_m3 - self.params.density_new_kg_m3
+        return self.params.density_new_kg_m3 + spread * (
+            1.0 - math.exp(-max(0.0, float(age_s)) / tau_s)
+        )
+
+    def h_snow_m(self, column: SnowColumn) -> float:
+        """Толщина слоя ``h = m/ρ``, м (производная величина, FR-19)."""
+        if column.is_empty:
+            return 0.0
+        return column.m_snow_kg_m2 / self.density_kg_m3(column.age_s)
+
+    def k_snow_w_mk(self, column: SnowColumn) -> float:
+        """``k_snow = k_snow_w_mk · (ρ / 300)`` — линейное приближение (1.8.E п.3, ``[!]``)."""
+        if self.params.k_snow_w_mk <= 0.0:
+            raise ValueError("k_snow_w_mk должно быть положительным")
+        density = self.density_kg_m3(column.age_s)
+        return self.params.k_snow_w_mk * density / SNOW_DENSITY_REFERENCE_KG_M3
+
+    def r_snow_m2k_w(self, column: SnowColumn) -> float:
+        """Теплоизоляция слоя ``R_snow = h_snow / k_snow``, м²·К/Вт (FR-21); пустого — ``0``.
+
+        Ориентир 1.8.E п.4: 5 см снега при ``k`` = 0.2 дают ``R`` ≈ 0.25 м²·К/Вт —
+        столько же, сколько 0.56 м льда (``0.56/2.24``), то есть рост почти встаёт.
+        """
+        h_snow = self.h_snow_m(column)
+        if h_snow <= 0.0:
+            return 0.0
+        return h_snow / self.k_snow_w_mk(column)
+
+    # --- накопление и уплотнение (1.8.E п.1–2, FR-19…FR-22) -------------------
+
+    def fresh_snow_kg_m2(self, forcing: Forcing) -> tuple[float, bool]:
+        """Масса снега за час и признак «взято по эвристике» (FR-20).
+
+        Приоритет — прямые данные: ``snowfall_kg_m2`` (водный эквивалент твёрдых
+        осадков) или тип «снег». Если источник не разделил осадки (смешанные,
+        неизвестные, тип не объявлен), вид часа решает температура: ниже порога
+        ``snow.rain_snow_threshold_c`` осадки считаются снегом, но масса помечается
+        неуверенной. Пропуск температуры массу не домысливает (P7).
+        """
+        snowfall = forcing.snowfall_kg_m2
+        if snowfall is not None:
+            return max(0.0, float(snowfall)), False
+        precip = forcing.precip_kg_m2
+        if precip is None or precip <= 0.0:
+            return 0.0, False
+        kind = forcing.precip_type
+        if kind == PrecipType.SNOW:
+            return float(precip), False
+        if kind == PrecipType.RAIN or kind == PrecipType.NONE:
+            return 0.0, False
+        if forcing.temp_c is None:
+            return 0.0, False
+        if float(forcing.temp_c) < self.params.rain_snow_threshold_c:
+            return float(precip), True
+        return 0.0, False
+
+    def accumulate(self, column: SnowColumn, forcing: Forcing, dt_s: float) -> SnowStep:
+        """Накопление и старение слоя за час: масса растёт, толщина — по плотности.
+
+        Свежий снег приходит с нулевым возрастом, поэтому возраст слоя — среднее,
+        взвешенное по массе (однослойная модель 1.8.E): непрерывный снегопад не
+        сбрасывает уплотнение, а лишь замедляет его.
+        """
+        fresh, uncertain = self.fresh_snow_kg_m2(forcing)
+        total = column.m_snow_kg_m2 + fresh
+        if total <= 0.0:
+            return SnowStep(column=SnowColumn(), uncertain=uncertain)
+        age_s = column.age_s + dt_s
+        mixed_age_s = column.m_snow_kg_m2 * age_s / total
+        return SnowStep(
+            column=SnowColumn(m_snow_kg_m2=total, age_s=mixed_age_s), uncertain=uncertain
+        )
+
+    # --- таяние: сначала снег, потом лёд (1.8.E п.5, 1.8.D) -------------------
+
+    def melt(self, column: SnowColumn, dh_ice_m: float) -> SnowStep:
+        """Отдать часть таяния снегу: лёд получает только остаток энергии.
+
+        Энергия часа выражена в водном эквиваленте (``−Δh_ice · ρ_ice``, кг/м²) и
+        сначала съедает снег; если снега не хватило — остаток утоньшает лёд, если
+        хватило — лёд в этот час не меняется вовсе («снег тает первым», 1.8.E п.5).
+        """
+        if column.is_empty or dh_ice_m >= 0.0:
+            return SnowStep(column=column, dh_ice_m=dh_ice_m)
+        demand_kg_m2 = -float(dh_ice_m) * RHO_ICE_KG_M3
+        melted_kg_m2 = min(demand_kg_m2, column.m_snow_kg_m2)
+        rest_kg_m2 = column.m_snow_kg_m2 - melted_kg_m2
+        if rest_kg_m2 <= 0.0:
+            rest = SnowColumn()
+        else:
+            rest = SnowColumn(m_snow_kg_m2=rest_kg_m2, age_s=column.age_s)
+        return SnowStep(
+            column=rest,
+            dh_ice_m=dh_ice_m + melted_kg_m2 / RHO_ICE_KG_M3,
+            melted_kg_m2=melted_kg_m2,
+        )
+
+    # --- контроль по наблюдениям и отсечка (1.8.E п.6–7, FR-23) ---------------
+
+    def observed_mismatch(self, column: SnowColumn, observed_snow_depth_m: float | None) -> bool:
+        """Разошлась ли модель с измеренной высотой покрова более чем вдвое (1.8.E п.6).
+
+        Пропуск наблюдения — не расхождение (P7), а оба слоя ниже точности
+        наблюдения (:data:`SNOW_MISMATCH_FLOOR_M`) считаются совпавшими.
+        """
+        if observed_snow_depth_m is None:
+            return False
+        modelled = self.h_snow_m(column)
+        observed = max(0.0, float(observed_snow_depth_m))
+        big, small = max(modelled, observed), min(modelled, observed)
+        if big <= SNOW_MISMATCH_FLOOR_M:
+            return False
+        return big > SNOW_MISMATCH_FACTOR * small
+
+    def blocked(self, column: SnowColumn) -> bool:
+        """Глубже отсечки ``snow.max_depth_m`` — локация помечается ``snow_blocked`` (FR-23)."""
+        return self.h_snow_m(column) > self.params.max_depth_m

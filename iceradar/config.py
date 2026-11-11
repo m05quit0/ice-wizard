@@ -12,7 +12,8 @@
 :class:`Thresholds` локации, а отсечка снега для неё — :meth:`Config.snow_for`. Сборка модели
 по разделам ``general.model``, ``models.<имя>`` и ``melt`` — :meth:`Config.model`
 (``with_melt=True`` добавляет ветвь таяния 1.8.D), параметры старта сезона —
-:meth:`OnsetConfig.params` для :mod:`iceradar.onset`.
+:meth:`OnsetConfig.params` для :mod:`iceradar.onset`, параметры снега локации —
+:meth:`Config.snow_params` для :mod:`iceradar.snow` (``SnowConfig.params``, 1.8.E).
 """
 
 from __future__ import annotations
@@ -30,8 +31,18 @@ import yaml
 
 from .melt import MELT_MODELS, MeltParams, wrap_with_melt
 from .models import MODEL_PARAMS, MODEL_REGISTRY, IceModel, create_model
+from .models.energy import K_SNOW_W_MK_DEFAULT
 from .onset import ONSET_STRATEGIES, OnsetParams
 from .providers import WeatherProvider, create_provider, declared_provider_types
+from .snow import (
+    DEFAULT_COMPACTION_TAU_H,
+    DEFAULT_DENSITY_MAX_KG_M3,
+    DEFAULT_DENSITY_NEW_KG_M3,
+    DEFAULT_MAX_DEPTH_M,
+    DEFAULT_RAIN_SNOW_THRESHOLD_C,
+    SNOW_CUTOFFS,
+    SnowParams,
+)
 from .units import SECONDS_PER_HOUR
 
 #: Версия схемы конфигурации (ключ ``version``).
@@ -412,9 +423,6 @@ def _parse_onset(root: Mapping[str, Any]) -> OnsetConfig | None:
     )
 
 
-#: Поведение при снеге глубже порога (1.8.E): исключать локацию из рейтинга или помечать.
-SNOW_CUTOFFS: frozenset[str] = frozenset({"exclude", "flag"})
-
 _SNOW_KEYS: frozenset[str] = frozenset(
     {
         "enabled",
@@ -430,15 +438,36 @@ _SNOW_KEYS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class SnowConfig:
-    """Раздел ``snow``: плотности, уплотнение, порог «дождь/снег», отсечка (1.8.E)."""
+    """Раздел ``snow``: плотности, уплотнение, порог «дождь/снег», отсечка (1.8.E).
+
+    Значения по умолчанию берутся из :mod:`iceradar.snow` — у физики снега и у
+    схемы конфигурации один источник чисел (как у ``melt`` и ``onset``).
+    """
 
     enabled: bool = True
-    density_new_kg_m3: float = 100.0
-    density_max_kg_m3: float = 400.0
-    compaction_tau_h: float = 120.0
-    rain_snow_threshold_c: float = 0.5
-    max_depth_m: float = 0.05
+    density_new_kg_m3: float = DEFAULT_DENSITY_NEW_KG_M3
+    density_max_kg_m3: float = DEFAULT_DENSITY_MAX_KG_M3
+    compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
+    rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
+    max_depth_m: float = DEFAULT_MAX_DEPTH_M
     cutoff: str = "exclude"
+
+    def params(self, *, k_snow_w_mk: float = K_SNOW_W_MK_DEFAULT) -> SnowParams:
+        """Параметры снега для :mod:`iceradar.snow` (1.8.E).
+
+        ``k_snow_w_mk`` приходит из ``models.energy``: это опорная теплопроводность
+        снега при 300 кг/м³, из которой считается ``k(ρ)`` для цепи модели.
+        """
+        return SnowParams(
+            enabled=self.enabled,
+            density_new_kg_m3=self.density_new_kg_m3,
+            density_max_kg_m3=self.density_max_kg_m3,
+            compaction_tau_h=self.compaction_tau_h,
+            rain_snow_threshold_c=self.rain_snow_threshold_c,
+            max_depth_m=self.max_depth_m,
+            cutoff=self.cutoff,
+            k_snow_w_mk=k_snow_w_mk,
+        )
 
 
 def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
@@ -446,8 +475,12 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
     where = "snow"
     section = _section(root, where, "")
     _check_keys(section, _SNOW_KEYS, where)
-    density_new = _number_field(section, "density_new_kg_m3", where, 100.0, exclusive_min=0.0)
-    density_max = _number_field(section, "density_max_kg_m3", where, 400.0, exclusive_min=0.0)
+    density_new = _number_field(
+        section, "density_new_kg_m3", where, DEFAULT_DENSITY_NEW_KG_M3, exclusive_min=0.0
+    )
+    density_max = _number_field(
+        section, "density_max_kg_m3", where, DEFAULT_DENSITY_MAX_KG_M3, exclusive_min=0.0
+    )
     if density_new > density_max:
         _fail(
             f"{where}.density_new_kg_m3",
@@ -459,14 +492,22 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
         density_new_kg_m3=density_new,
         density_max_kg_m3=density_max,
         compaction_tau_h=_number_field(
-            section, "compaction_tau_h", where, 120.0, exclusive_min=0.0
+            section, "compaction_tau_h", where, DEFAULT_COMPACTION_TAU_H, exclusive_min=0.0
         ),
         rain_snow_threshold_c=_number_field(
-            section, "rain_snow_threshold_c", where, 0.5, minimum=-10.0, maximum=10.0
+            section,
+            "rain_snow_threshold_c",
+            where,
+            DEFAULT_RAIN_SNOW_THRESHOLD_C,
+            minimum=-10.0,
+            maximum=10.0,
         ),
-        max_depth_m=_number_field(section, "max_depth_m", where, 0.05, exclusive_min=0.0),
+        max_depth_m=_number_field(
+            section, "max_depth_m", where, DEFAULT_MAX_DEPTH_M, exclusive_min=0.0
+        ),
         cutoff=_str_field(section, "cutoff", where, "exclude", allowed=SNOW_CUTOFFS),
     )
+
 
 
 #: Раздел ``melt`` (1.8.D): виды таяния приходят из :mod:`iceradar.melt`.
@@ -1108,6 +1149,17 @@ class Config:
     def snow_for(self, location: LocationConfig) -> SnowConfig:
         """Снег для локации: ``thresholds.snow_max_m`` переопределяет отсечку (ICE-34)."""
         return replace(self.snow, max_depth_m=location.thresholds.snow_max_m)
+
+    def snow_params(self, location: LocationConfig) -> SnowParams:
+        """Параметры снега локации для :mod:`iceradar.snow` (1.8.E).
+
+        Берётся раздел ``snow`` с отсечкой локации (:meth:`snow_for`), а опорная
+        теплопроводность — из ``models.energy.k_snow_w_mk``: ``k_snow(ρ)``
+        участвует в той же цепи, что ``k_ice``, поэтому её значение живёт рядом с
+        параметрами ядра (1.8.E п.3).
+        """
+        k_snow = float(self.models.get("energy", {}).get("k_snow_w_mk", K_SNOW_W_MK_DEFAULT))
+        return self.snow_for(location).params(k_snow_w_mk=k_snow)
 
     def melt_params(self) -> MeltParams:
         """Параметры таяния из раздела ``melt`` (1.8.D)."""

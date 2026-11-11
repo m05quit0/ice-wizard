@@ -97,6 +97,25 @@ def test_precipitation_flag_uses_type_and_mass() -> None:
     assert not HourlyPoint(time_utc=START).precipitation_flag
 
 
+def test_forcing_carries_snow_data() -> None:
+    """В ядро уходят данные снега: тип осадков и высота покрова (FR-19…FR-22)."""
+    point = HourlyPoint(
+        time_utc=START,
+        temp_c=-3.0,
+        precip_kg_m2=1.2,
+        precip_type=PrecipType.SNOW,
+        snowfall_kg_m2=1.2,
+        snow_depth_m=0.14,
+    )
+    forcing = point.to_forcing()
+    assert forcing.precip_type is PrecipType.SNOW
+    assert forcing.snowfall_kg_m2 == pytest.approx(1.2)
+    assert forcing.snow_depth_m == pytest.approx(0.14)
+    missing = HourlyPoint(time_utc=START, temp_c=-3.0).to_forcing()
+    assert missing.precip_type is None
+    assert missing.snow_depth_m is None
+
+
 def test_series_is_sorted_and_items_become_utc() -> None:
     """Ряд сортируется по времени независимо от порядка точек у источника."""
     points = [

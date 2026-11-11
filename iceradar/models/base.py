@@ -12,9 +12,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Protocol, runtime_checkable
 
 from ..units import RHO_L_J_M3
+
+
+class PrecipType(str, Enum):
+    """Тип осадков часа (FR-07).
+
+    Живёт в ядре, а не в слое данных: это часть контракта входа ядра
+    (:class:`Forcing`, FR-12), а не формат конкретного источника. Источники
+    приводят свои подписи к этим значениям и складывают вид часа из нескольких
+    сводок сами (:func:`iceradar.providers.base.combine_precip_types`).
+    """
+
+    NONE = "none"
+    RAIN = "rain"
+    SNOW = "snow"
+    MIXED = "mixed"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -23,6 +40,8 @@ class Forcing:
 
     Пропуск измерения — ``None``, а не ноль (P7). Ключевое поле для расчёта —
     ``temp_c``; при ``None`` шаг модели помечается как пропуск (``StepResult.gap``).
+    ``precip_type``, ``snowfall_kg_m2`` и ``snow_depth_m`` — данные для модели
+    снега (FR-19…FR-22): сама модель роста их не читает.
     """
 
     temp_c: float | None
@@ -31,6 +50,12 @@ class Forcing:
     shortwave_w_m2: float | None = None
     snowfall_kg_m2: float | None = None
     precip_kg_m2: float | None = None
+    precip_type: PrecipType | None = None
+    """Тип осадков часа; ``None`` — источник его не сообщил (FR-20)."""
+
+    snow_depth_m: float | None = None
+    """Измеренная высота снежного покрова (у rp5 — колонка ``sss``), м (FR-20)."""
+
 
     def wind_or_calm(self) -> float:
         """Ветер для расчёта: пропуск трактуется как штиль (консервативно — меньше рост)."""

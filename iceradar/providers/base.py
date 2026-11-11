@@ -21,6 +21,7 @@ from enum import Enum
 from typing import Protocol, runtime_checkable
 
 from ..models.base import Forcing
+from ..models.base import PrecipType as PrecipType
 
 #: Шаг внутреннего ряда — один час (FR-06).
 HOUR = timedelta(hours=1)
@@ -43,14 +44,9 @@ class NoDataError(ProviderError):
     """Источник ответил, но данных за запрошенный период нет."""
 
 
-class PrecipType(str, Enum):
-    """Тип осадков (FR-07)."""
-
-    NONE = "none"
-    RAIN = "rain"
-    SNOW = "snow"
-    MIXED = "mixed"
-    UNKNOWN = "unknown"
+#: :class:`PrecipType` определён в ядре (:mod:`iceradar.models.base`) — это часть контракта
+#: входа ядра, а не формат источника; здесь он переиспользуется, и сюда же вынесено правило
+#: объединения видов осадков часа, общее для архивных источников.
 
 
 def combine_precip_types(kinds: Iterable[PrecipType]) -> PrecipType:
@@ -165,8 +161,10 @@ class HourlyPoint:
     def to_forcing(self) -> Forcing:
         """Преобразовать час ряда в :class:`~iceradar.models.base.Forcing` для ядра (FR-12).
 
-        В ядро идёт только то, что нужно модели роста/таяния; тип осадков и высота
-        снежного покрова остаются в ряду — их использует модель снега (FR-19…FR-22).
+        В ядро идёт только то, что нужно моделям: метеовеличины часа и всё, что
+        относится к снегу, — тип осадков (``precip_type``) и измеренная высота
+        покрова (``snow_depth_m``, у rp5 — ``sss``), из которых модель снега считает
+        массу слоя (FR-19…FR-22).
         """
         return Forcing(
             temp_c=self.temp_c,
@@ -175,6 +173,8 @@ class HourlyPoint:
             shortwave_w_m2=self.shortwave_w_m2,
             snowfall_kg_m2=self.snowfall_kg_m2,
             precip_kg_m2=self.precip_kg_m2,
+            precip_type=self.precip_type,
+            snow_depth_m=self.snow_depth_m,
         )
 
 
