@@ -10,7 +10,9 @@
 (``safety``, ``snow``) и переопределяются в локации ключами ``thresholds.min_ice_m``,
 ``thresholds.comfortable_ice_m`` и ``thresholds.snow_max_m``; итог хранится в
 :class:`Thresholds` локации, а отсечка снега для неё — :meth:`Config.snow_for`. Сборка модели
-по разделам ``general.model``, ``models.<имя>`` и ``melt`` — :meth:`Config.model`.
+по разделам ``general.model``, ``models.<имя>`` и ``melt`` — :meth:`Config.model`
+(``with_melt=True`` добавляет ветвь таяния 1.8.D), параметры старта сезона —
+:meth:`OnsetConfig.params` для :mod:`iceradar.onset`.
 """
 
 from __future__ import annotations
@@ -26,7 +28,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
+from .melt import MELT_MODELS, MeltParams, wrap_with_melt
 from .models import MODEL_PARAMS, MODEL_REGISTRY, IceModel, create_model
+from .onset import ONSET_STRATEGIES, OnsetParams
 from .providers import WeatherProvider, create_provider, declared_provider_types
 from .units import SECONDS_PER_HOUR
 
@@ -349,21 +353,15 @@ def _parse_general(root: Mapping[str, Any]) -> GeneralConfig:
     )
 
 
-#: Стратегии начала льдообразования (1.8.B): от температуры воды, от мороза, от FDD.
-ONSET_STRATEGIES: frozenset[str] = frozenset(
-    {
-        "water_cooling",
-        "air_temp_negative",
-        "fdd_threshold",
-    }
-)
-
+#: Раздел ``onset`` (1.8.B): стратегии приходят из :mod:`iceradar.onset`.
 _ONSET_KEYS: frozenset[str] = frozenset(
     {
         "strategy",
         "season_start",
         "fdd_threshold_k_day",
         "bulk_coefficient_w_m2k",
+        "air_temp_threshold_c",
+        "water_temp_start_c",
     }
 )
 
@@ -376,6 +374,19 @@ class OnsetConfig:
     season_start: date | None = None
     fdd_threshold_k_day: float = 5.0
     bulk_coefficient_w_m2k: float = 15.0
+    air_temp_threshold_c: float = 0.0
+    water_temp_start_c: float = 4.0
+
+    def params(self) -> OnsetParams:
+        """Параметры поиска начала льдообразования для :mod:`iceradar.onset`."""
+        return OnsetParams(
+            strategy=self.strategy,
+            season_start=self.season_start,
+            fdd_threshold_k_day=self.fdd_threshold_k_day,
+            bulk_coefficient_w_m2k=self.bulk_coefficient_w_m2k,
+            air_temp_threshold_c=self.air_temp_threshold_c,
+            water_temp_start_c=self.water_temp_start_c,
+        )
 
 
 def _parse_onset(root: Mapping[str, Any]) -> OnsetConfig | None:
@@ -391,6 +402,12 @@ def _parse_onset(root: Mapping[str, Any]) -> OnsetConfig | None:
         fdd_threshold_k_day=_number_field(section, "fdd_threshold_k_day", where, 5.0, minimum=0.0),
         bulk_coefficient_w_m2k=_number_field(
             section, "bulk_coefficient_w_m2k", where, 15.0, exclusive_min=0.0
+        ),
+        air_temp_threshold_c=_number_field(
+            section, "air_temp_threshold_c", where, 0.0, minimum=-20.0, maximum=10.0
+        ),
+        water_temp_start_c=_number_field(
+            section, "water_temp_start_c", where, 4.0, minimum=0.0, maximum=30.0
         ),
     )
 
@@ -452,9 +469,7 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
     )
 
 
-#: Виды таяния (1.8.D, решения Q14/Q15): одно уравнение с воздушным слоем, градусо-дни, отладка.
-MELT_MODELS: frozenset[str] = frozenset({"conductive", "degree_day", "none"})
-
+#: Раздел ``melt`` (1.8.D): виды таяния приходят из :mod:`iceradar.melt`.
 _MELT_KEYS: frozenset[str] = frozenset(
     {
         "model",
@@ -475,6 +490,16 @@ class MeltConfig:
     solar: bool = False
     albedo_ice: float = 0.5
     albedo_snow: float = 0.8
+
+    def params(self) -> MeltParams:
+        """Параметры таяния для :mod:`iceradar.melt` (1.8.D)."""
+        return MeltParams(
+            model=self.model,
+            degree_factor_m_per_c_day=self.degree_factor_m_per_c_day,
+            solar=self.solar,
+            albedo_ice=self.albedo_ice,
+            albedo_snow=self.albedo_snow,
+        )
 
 
 def _parse_melt(root: Mapping[str, Any]) -> MeltConfig:
@@ -1084,8 +1109,20 @@ class Config:
         """Снег для локации: ``thresholds.snow_max_m`` переопределяет отсечку (ICE-34)."""
         return replace(self.snow, max_depth_m=location.thresholds.snow_max_m)
 
-    def model(self) -> IceModel:
-        """Собрать модель: ``general.model`` + ``models.<имя>`` + ``melt`` (1.8.C, 1.8.D)."""
+    def melt_params(self) -> MeltParams:
+        """Параметры таяния из раздела ``melt`` (1.8.D)."""
+        return self.melt.params()
+
+    def model(self, *, with_melt: bool = False) -> IceModel:
+        """Собрать модель: ``general.model`` + ``models.<имя>`` (+ ``melt``, 1.8.D).
+
+        Без ``with_melt`` возвращается выбранная модель роста: ядру ``energy``
+        ветвь таяния не нужна (обе ветви — одно уравнение), пресеты работают как
+        табличные формулы. С ``with_melt`` модель оборачивается в
+        :class:`~iceradar.melt.MeltAwareModel`: пресеты получают таяние 1.8.D, а
+        ядро не меняется численно. Наличие ``melt.model: none`` видно по имени
+        модели (``energy+none``) — повод для предупреждения в отчёте.
+        """
         name = self.general.model
         values = dict(self.models.get(name, {}))
         if name == "energy":
@@ -1094,7 +1131,10 @@ class Config:
                 albedo_ice=self.melt.albedo_ice,
                 albedo_snow=self.melt.albedo_snow,
             )
-        return create_model(name, MODEL_PARAMS[name](**values))
+        base = create_model(name, MODEL_PARAMS[name](**values))
+        if not with_melt:
+            return base
+        return wrap_with_melt(base, self.melt.params())
 
 
 # --- Разбор конфигурации ------------------------------------------------------
@@ -1259,6 +1299,8 @@ def load_config(path: str | Path = "config.yaml") -> Config:
 
 __all__ = [
     "CONFIG_VERSION",
+    "MELT_MODELS",
+    "ONSET_STRATEGIES",
     "Config",
     "ConfigError",
     "DataConfig",

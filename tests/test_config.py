@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import pytest
 import yaml
 from iceradar.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
 from iceradar.config import Config, ConfigError, load_config, parse_config, tz_database_available
+from iceradar.melt import MeltAwareModel
 from iceradar.models import EnergyModel, StefanModel
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
@@ -417,6 +419,69 @@ def test_ajne_coefficient_alias_names() -> None:
     values = _parse(data).models["ajne"]
     assert values["coef_wind_mm_per_h_c_ms"] == pytest.approx(0.04474272930648768)
     assert "coef_wind" not in values
+
+
+# --- Старт сезона и таяние: новые ключи и сборка модели (ICE-37, ICE-39) ------
+
+
+def test_onset_params_defaults_and_overrides() -> None:
+    """``onset``: пороги стратегий разбираются и превращаются в ``OnsetParams`` (1.8.B)."""
+    config = _parse(_example())
+    assert config.onset is not None
+    assert config.onset.air_temp_threshold_c == pytest.approx(0.0)
+    assert config.onset.water_temp_start_c == pytest.approx(4.0)
+    data = _example()
+    data["onset"]["strategy"] = "fdd_threshold"
+    data["onset"]["air_temp_threshold_c"] = -1.0
+    data["onset"]["water_temp_start_c"] = 6.5
+    overridden = _parse(data)
+    assert overridden.onset is not None
+    params = overridden.onset.params()
+    assert params.strategy == "fdd_threshold"
+    assert params.season_start == date(2024, 10, 15)
+    assert params.air_temp_threshold_c == pytest.approx(-1.0)
+    assert params.water_temp_start_c == pytest.approx(6.5)
+    assert params.fdd_threshold_k_day == pytest.approx(5.0)
+
+
+def test_onset_water_temp_range() -> None:
+    """Температура воды вне 0…30 °C — ошибка с путём до ключа (FR-04)."""
+    data = _example()
+    data["onset"]["water_temp_start_c"] = 40.0
+    _rejects(data, "onset.water_temp_start_c")
+
+
+def test_melt_params_from_config() -> None:
+    """``melt_params()`` отдаёт параметры раздела ``melt`` для модуля таяния (1.8.D)."""
+    data = _example()
+    data["melt"]["model"] = "degree_day"
+    data["melt"]["degree_factor_m_per_c_day"] = 0.007
+    params = _parse(data).melt_params()
+    assert params.model == "degree_day"
+    assert params.degree_factor_m_per_c_day == pytest.approx(0.007)
+    assert params.solar is False
+
+
+def test_model_with_melt_wraps_preset() -> None:
+    """``model(with_melt=True)``: пресет получает ветвь таяния, метка — в имени модели."""
+    data = _example()
+    data["general"]["model"] = "stefan"
+    data["melt"]["model"] = "degree_day"
+    data["melt"]["degree_factor_m_per_c_day"] = 0.007
+    config = _parse(data)
+    assert isinstance(config.model(), StefanModel)
+    wrapped = config.model(with_melt=True)
+    assert isinstance(wrapped, MeltAwareModel)
+    assert wrapped.name == "stefan+degree_day"
+    assert wrapped.melt.params.degree_factor_m_per_c_day == pytest.approx(0.007)
+
+
+def test_model_with_melt_keeps_core_numbers() -> None:
+    """Обёртка ядра не меняет расчёт: ``energy+conductive`` — то же ядро (решения Q14/Q15)."""
+    wrapped = _parse(_example()).model(with_melt=True)
+    assert isinstance(wrapped, MeltAwareModel)
+    assert wrapped.name == "energy+conductive"
+    assert isinstance(wrapped.base, EnergyModel)
 
 
 def test_config_model_uses_models_and_melt() -> None:

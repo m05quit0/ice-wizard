@@ -5,6 +5,10 @@
 подменяются нулём (P7): час без температуры помечается ``gap`` и не меняет
 состояние. Модуль не знает про сеть и файлы (P2) — на вход идут готовые
 :class:`~iceradar.models.base.Forcing`.
+
+Таяние подключается необязательным аргументом ``melt`` (1.8.D): пресетам
+``ajne``/``ashton``/``stefan`` его добавляет :mod:`iceradar.melt`, а ядру
+``energy`` оно не нужно — там обе ветви суть одно уравнение.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from .melt import MeltParams, wrap_with_melt
 from .models import IceModel, create_model
 from .models.base import Forcing, IceState
 from .units import SECONDS_PER_HOUR, m_to_mm
@@ -111,16 +116,21 @@ def integrate(
     model: IceModel | str = "energy",
     init_state: IceState | None = None,
     step_seconds: float = SECONDS_PER_HOUR,
+    melt: MeltParams | None = None,
 ) -> StateSeries:
     """Проинтегрировать часовой ряд: :class:`Forcing` → :class:`StateSeries`.
 
     ``model`` — имя из реестра или готовая модель; ``init_state`` — состояние на
-    начало ряда; ``step_seconds`` — длительность шага (по умолчанию 1 ч).
+    начало ряда; ``step_seconds`` — длительность шага (по умолчанию 1 ч);
+    ``melt`` — параметры таяния (1.8.D). Без ``melt`` модель работает как есть:
+    ядро ``energy`` тает само, а пресеты — нет (см. :mod:`iceradar.melt`).
 
     Пропуски не меняют состояние и лишь уменьшают :attr:`StateSeries.coverage`.
     Таяние до нуля обнуляет снег на льду (снега без льда не бывает).
     """
-    active = _resolve_model(model)
+    active: IceModel = _resolve_model(model)
+    if melt is not None:
+        active = wrap_with_melt(active, melt)
     state = init_state or IceState()
     points: list[StatePoint] = []
     for index, hour in enumerate(forcing):

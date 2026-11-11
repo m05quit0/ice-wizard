@@ -33,6 +33,8 @@ onset:
   season_start: 2024-10-15       # раньше этой даты льдообразование не ищем
   fdd_threshold_k_day: 5.0       # порог для strategy: fdd_threshold
   bulk_coefficient_w_m2k: 15.0   # остывание воды через поверхность (калибруемое)
+  air_temp_threshold_c: 0.0      # порог суточной средней для strategy: air_temp_negative
+  water_temp_start_c: 4.0        # [!] T_w на season_start для initial_state: auto
 
 snow:
   enabled: true
