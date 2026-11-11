@@ -86,6 +86,9 @@ from .base import (
     ProviderPoint,
     SeriesError,
     SeriesKind,
+    #: Правило объединения видов осадков часа живёт рядом с :class:`PrecipType`: оно общее
+    #: для архивных источников (rp5 и NOAA ISD), а не особенность одного из них.
+    combine_precip_types,
     hour_key,
     to_utc,
 )
@@ -381,22 +384,6 @@ def _classify_phrase(text: str) -> PrecipType:
         # Осадки были, но вида «дождь/снег» у них нет: домысливать нельзя (P7).
         return PrecipType.UNKNOWN
     return PrecipType.NONE
-
-
-def combine_precip_types(kinds: Iterable[PrecipType]) -> PrecipType:
-    """Вид осадков по нескольким подписям: дождь и снег вместе — смешанные осадки."""
-    seen = {kind for kind in kinds if kind is not PrecipType.NONE}
-    if not seen:
-        return PrecipType.NONE
-    rain_and_snow = seen & {PrecipType.RAIN, PrecipType.SNOW}
-    if PrecipType.MIXED in seen or rain_and_snow == {PrecipType.RAIN, PrecipType.SNOW}:
-        # Смешанные осадки рядом с дождём или снегом остаются смешанными, а вот град
-        # рядом с ними вида не образует: это уже «осадки неизвестного вида» (P7).
-        other = seen - {PrecipType.MIXED, PrecipType.RAIN, PrecipType.SNOW}
-        return PrecipType.UNKNOWN if other else PrecipType.MIXED
-    if len(seen) == 1:
-        return seen.pop()
-    return PrecipType.UNKNOWN
 
 
 def parse_day_header(text: str, *, year: int | None = None) -> date:

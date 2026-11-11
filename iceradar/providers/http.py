@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Protocol
 
 import requests
@@ -112,6 +112,49 @@ class Fetcher:
         headers: Mapping[str, str] | None = None,
     ) -> requests.Response:
         """Выполнить запрос с повторами; сбой сети и отказы сервера — :class:`ProviderError`."""
+        response = self._attempt(
+            method, url, params=params, data=data, headers=headers, missing=frozenset()
+        )
+        assert response is not None  # при пустом наборе «отсутствий» ветки None нет
+        return response
+
+    def optional_text(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        encoding: str | None = None,
+        missing: Iterable[int] = (404,),
+    ) -> str | None:
+        """Выполнить запрос и вернуть тело строкой; «ресурса нет» — ``None`` (FR-35).
+
+        Нужно источникам, у которых отсутствие ресурса — не сбой, а состояние: у NOAA ISD
+        файл станции за год выкладывается с задержкой (за текущий год его может не быть
+        вовсе), поэтому 404 — «данных за этот год нет», а не ошибка обращения. Прочие коды
+        ведут себя как у :meth:`request`: 4xx поднимается сразу, 5xx и 429 повторяются.
+        """
+        response = self._attempt(
+            method, url, params=params, headers=headers, missing=frozenset(missing)
+        )
+        if response is None:
+            return None
+        if encoding is not None:
+            response.encoding = encoding
+        return response.text
+
+    def _attempt(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, str] | None,
+        headers: Mapping[str, str] | None,
+        missing: frozenset[int],
+        data: Mapping[str, str] | None = None,
+    ) -> requests.Response | None:
+        """Попытки запроса: ответ, ``None`` для кодов из ``missing``, иначе ошибка (FR-35)."""
         request_headers: dict[str, str] = {"User-Agent": self.user_agent}
         if headers:
             request_headers.update(headers)
@@ -131,6 +174,8 @@ class Fetcher:
             else:
                 if response.status_code < 400:
                     return response
+                if response.status_code in missing:
+                    return None
                 problem = _problem(response, url)
                 if response.status_code != 429 and response.status_code < 500:
                     raise problem

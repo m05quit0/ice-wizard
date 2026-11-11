@@ -53,6 +53,28 @@ class PrecipType(str, Enum):
     UNKNOWN = "unknown"
 
 
+def combine_precip_types(kinds: Iterable[PrecipType]) -> PrecipType:
+    """Вид осадков по нескольким подписям: дождь и снег вместе — смешанные осадки.
+
+    Правило общее для архивных источников (rp5 и NOAA ISD): за час в архиве бывает несколько
+    сводок станции, и вид часа складывается из их видов — «дождь» рядом со «снегом» даёт
+    смешанные осадки, «осадков не было» ничего не добавляет, а рядом с известным видом
+    оказывается неназванный (град) — вид часа становится неизвестным (P7).
+    """
+    seen = {kind for kind in kinds if kind is not PrecipType.NONE}
+    if not seen:
+        return PrecipType.NONE
+    rain_and_snow = seen & {PrecipType.RAIN, PrecipType.SNOW}
+    if PrecipType.MIXED in seen or rain_and_snow == {PrecipType.RAIN, PrecipType.SNOW}:
+        # Смешанные осадки рядом с дождём или снегом остаются смешанными, а вот град
+        # рядом с ними вида не образует: это уже «осадки неизвестного вида» (P7).
+        other = seen - {PrecipType.MIXED, PrecipType.RAIN, PrecipType.SNOW}
+        return PrecipType.UNKNOWN if other else PrecipType.MIXED
+    if len(seen) == 1:
+        return seen.pop()
+    return PrecipType.UNKNOWN
+
+
 class SeriesKind(str, Enum):
     """Происхождение ряда: архив наблюдений, прогноз или склейка (FR-10)."""
 

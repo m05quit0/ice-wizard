@@ -190,3 +190,45 @@ def test_non_ascii_user_agent_is_rejected() -> None:
     """Кириллица в ``User-Agent`` — ошибка настройки, а не обрыв запроса внутри ``http.client``."""
     with pytest.raises(ValueError, match="User-Agent"):
         Fetcher(user_agent="ice-radar/0.1 (прогноз льда)")
+
+
+def test_optional_text_returns_none_for_missing_resource() -> None:
+    """Ресурса нет (404) — ``None`` и без повторов: у NOAA ISD так выглядит «год ещё не выложен»."""
+    session = _ScriptedSession([_response(404, "нет файла")])
+    fetcher, pauses = _fetcher(session)
+    assert fetcher.optional_text("GET", URL) is None
+    assert len(session.calls) == 1
+    assert pauses == []
+
+
+def test_optional_text_returns_body_when_present() -> None:
+    """Есть ресурс — отдаётся тело, запрос идёт с общим ``User-Agent`` (FR-35)."""
+    session = _ScriptedSession([_response(body="сроки")])
+    fetcher, _ = _fetcher(session)
+    assert fetcher.optional_text("GET", URL) == "сроки"
+    assert _headers(session.calls[0])["User-Agent"] == DEFAULT_USER_AGENT
+
+
+def test_optional_text_reports_server_error() -> None:
+    """Отказ сервера остаётся ошибкой: повторяется и поднимается как ошибка источника (FR-35)."""
+    session = _ScriptedSession([_response(500, "источник перегружен")])
+    fetcher, _ = _fetcher(session, retries=2)
+    with pytest.raises(ProviderError, match="HTTP 500"):
+        fetcher.optional_text("GET", URL)
+    assert len(session.calls) == 2
+
+
+def test_optional_text_reports_other_client_errors() -> None:
+    """403 — не «файла нет»: повторять бессмысленно, но и молчать об отказе нельзя (FR-35)."""
+    session = _ScriptedSession([_response(403, "нет доступа")])
+    fetcher, _ = _fetcher(session)
+    with pytest.raises(ProviderError, match="HTTP 403"):
+        fetcher.optional_text("GET", URL)
+    assert len(session.calls) == 1
+
+
+def test_optional_text_missing_statuses_are_configurable() -> None:
+    """Какие коды считать «ресурса нет» — решает вызывающий источник, а не клиент (FR-35)."""
+    session = _ScriptedSession([_response(410, "удалено")])
+    fetcher, _ = _fetcher(session)
+    assert fetcher.optional_text("GET", URL, missing=(404, 410)) is None

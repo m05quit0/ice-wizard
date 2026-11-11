@@ -33,6 +33,10 @@ from iceradar.providers import (
     create_provider,
     declared_provider_types,
 )
+
+#: Правило объединения видов осадков часа — общее для архивных источников, живёт рядом с
+#: :class:`~iceradar.providers.base.PrecipType` (его использует и noaa-isd).
+from iceradar.providers.base import combine_precip_types
 from iceradar.providers.http import Fetcher
 from iceradar.providers.rp5 import (
     PROVIDER_TYPE,
@@ -40,7 +44,6 @@ from iceradar.providers.rp5 import (
     Rp5Observation,
     Rp5Provider,
     aggregate_hourly,
-    combine_precip_types,
     forecast_to_points,
     parse_archive_table,
     parse_cloud_fraction,

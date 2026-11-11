@@ -70,11 +70,10 @@ PROVIDER_REGISTRY: dict[str, ProviderFactory] = {}
 #: Типы, объявленные схемой конфигурации (1.6), но ещё не реализованные модулями
 #: источников. Пока реестр не заполнен, это позволяет ``iceradar validate`` ловить
 #: опечатку в ``providers[].type``; по мере появления модулей источников список
-#: опускается (``rp5``, ``open-meteo`` и ``met-no`` из него уже исключены: модули
-#: написаны).
+#: опускается (``rp5``, ``open-meteo``, ``met-no`` и ``noaa-isd`` из него уже исключены:
+#: модули написаны).
 PLANNED_PROVIDER_TYPES: frozenset[str] = frozenset(
     {
-        "noaa-isd",
         "aisori",
         "nasa-power",
     }
@@ -111,7 +110,7 @@ def create_provider(type_name: str, **params: Any) -> WeatherProvider:
 
 
 #: Модули встроенных источников: каждый при импорте регистрирует себя в реестре.
-BUILTIN_PROVIDER_MODULES: tuple[str, ...] = ("rp5", "open_meteo", "met_no")
+BUILTIN_PROVIDER_MODULES: tuple[str, ...] = ("rp5", "open_meteo", "met_no", "noaa_isd")
 
 
 def _register_builtin_providers() -> None:
