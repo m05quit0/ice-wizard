@@ -1,4 +1,4 @@
-"""Источник rp5.ru: архив наблюдений метеостанции (FR-06, FR-07, FR-10, FR-37).
+"""Источник rp5.ru: архив наблюдений станции и прогноз по пункту (FR-06, FR-07, FR-10, FR-37).
 
 Способ получения архива установлен эмпирически 2026-11-05 (риск R-1). Кнопка
 «Выбрать в файл GZ (архив)» обращается к ``https://rp5.ru/responses/reFileSynop.php``
@@ -28,9 +28,42 @@
 типе «снег» масса снега (``snowfall_kg_m2``) равна этой сумме, а при смешанных
 осадках не делится и остаётся пустой (пропорцию домысливать нельзя, P7).
 
-Прогноз rp5 — отдельная задача (ICE-26: страница пункта), поэтому
-:meth:`Rp5Provider.fetch_forecast` сообщает о нереализованности, а прогноз берётся
-у взаимозаменяемого источника (``met-no``/``open-meteo``, FR-03).
+Прогноз берётся со **страницы пункта** (ICE-26, FR-06):
+
+    GET https://rp5.ru/Погода_в_<Пункт>      # ``options.rp5_page`` или название пункта
+    GET https://rp5.ru/town.php?id=<Номер>   # номер пункта (``options.town_id``)
+
+Страница берётся по номеру пункта (``options.town_id``: rp5 сам приводит его к названию,
+номер виден в ссылке «XML» на странице пункта — проверено 2026-11-10: ``town.php?id=5483``
+открывает «Москва (ВДНХ)», ``id=3688`` — «Калининград»), по имени страницы
+(``options.rp5_page`` = ``Погода_в_Москве_(ВДНХ)``) либо, за неимением их, из названия
+пункта (``settlement``). Название страницы rp5 составляет в предложном падеже, поэтому
+подстановка из названия срабатывает лишь тогда, когда пункт записан так, как он назван на
+rp5.ru: падеж источник не угадывает (P7), и название с другим падежом отдаёт пустую
+страницу без таблицы. ``settlement`` при этом остаётся названием пункта для отчёта (FR-37)
+и для сопоставления точки запроса (FR-03).
+
+В ответе две таблицы прогноза с одним составом величин: подробная
+``forecastTable_1_3`` (сначала сроки через час, дальше через 3 часа, около 6 суток)
+и обзорная ``forecastTable`` (сроки через 6 часов). Читается подробная: её сетка
+покрывает обзорную (проверено на Калининграде — 20/02/08/14 и Южно-Сахалинске —
+05/11/17/23: все сроки обзорной таблицы есть в подробной), поэтому ряд не склеивается
+из двух сеток и пропусков на стыке не возникает.
+
+Время таблицы прогноза — **местное время пункта** (зона станции, см. ``timezone``),
+величины — в единицах русского интерфейса; ячейка держит варианты отображения
+(``t_0`` °C / ``t_1`` °F, ``wv_0`` м/с, ``p_3`` гПа, ``cc_0`` проценты, ``pr_0`` мм),
+из которых берутся метрические. Облачность и осадки rp5 печатает подсказками:
+облачность — по ярусам, и берётся наибольший ярус как **нижняя оценка** общей
+облачности (она не меньше любого яруса; градацию «пасмурная погода» в проценты
+источник не переводит, поэтому она в ряд не идёт); осадки — водным эквивалентом
+(``«Слабый снег с дождём (0.3 см снега и 0.2 мм воды за 1 час)»``: снег переводится
+в воду по соотношению справки rp5 1:10), «Явления погоды отсутствуют» → 0.0, пустая
+подсказка → пропуск, а не ноль (P7).
+
+Окно прогноза — от текущего часа (``clock``: в тестах подменяется) до ``hours``;
+таблица даёт около 6 суток, поэтому более широкое окно обрезается по её последнему
+сроку, а отсутствие часов в окне — :class:`NoDataError`.
 """
 
 from __future__ import annotations
@@ -40,6 +73,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import register_provider
@@ -94,17 +128,98 @@ MONTH_PREFIXES: tuple[tuple[str, int], ...] = (
 #: Колонки, без которых таблица не описывает то, что нужно ядру (FR-07).
 REQUIRED_COLUMNS: tuple[str, ...] = ("T", "Ff", "N", "WW", "RRR", "sss")
 
-#: Слова вида осадков в подписях rp5 (``WW``/``W1``/``W2``).
+#: Основы слов вида осадков в подписях rp5 (``WW``/``W1``/``W2`` — именительный падеж,
+#: подсказки прогноза — любая форма: «дождь», «дождём», «снега»).
 SNOW_WORDS: tuple[str, ...] = ("снег", "крупа")
-RAIN_WORDS: tuple[str, ...] = ("дождь", "ливень", "морось", "гроз")
+RAIN_WORDS: tuple[str, ...] = ("дожд", "ливн", "морос", "гроз")
 
 #: Разделители диапазонов в подписях облачности (обычный дефис, короткое и длинное тире).
 DASHES = "-\u2013\u2014"
+
+#: Страница пункта: подробная таблица прогноза приходит в ответе на GET.
+FORECAST_URL = "https://rp5.ru/"
+
+#: Страница пункта по номеру (``options.town_id``): rp5 сам приводит номер к названию пункта.
+TOWN_URL = "https://rp5.ru/town.php"
+
+#: Имя параметра записи: имя страницы пункта rp5 целиком (``options.rp5_page``).
+RP5_PAGE_OPTION = "rp5_page"
+
+#: Начало названия страницы пункта: ``Погода_в_Москве_(ВДНХ)`` — так, как названо на rp5.ru.
+FORECAST_PAGE_PREFIX = "Погода_в_"
+
+#: Подробная таблица прогноза: сроки сначала через час, дальше через 3 часа (около 6 суток).
+FORECAST_TABLE_ANCHOR = 'id="forecastTable_1_3"'
+
+#: Обзорная таблица прогноза (сроки через 6 часов): не читается — см. docstring модуля.
+FORECAST_COARSE_TABLE_ANCHOR = 'id="forecastTable"'
+
+#: Подписи строк подробной таблицы прогноза, нужные источнику (по началу подписи).
+FORECAST_HOURS_ROW = "Местное время"
+FORECAST_CLOUD_ROW = "Облачность"
+FORECAST_PRECIP_ROW = "Осадки"
+FORECAST_TEMPERATURE_ROW = "Температура"
+FORECAST_WIND_ROW = "Ветер: скорость"
+FORECAST_HUMIDITY_ROW = "Влажность"
+FORECAST_PRESSURE_ROW = "Давление"
+
+#: Строки таблицы прогноза: подпись, имя величины и обязательность (состав FR-07).
+FORECAST_ROWS: tuple[tuple[str, str, bool], ...] = (
+    (FORECAST_CLOUD_ROW, "cloud", True),
+    (FORECAST_PRECIP_ROW, "precip", True),
+    (FORECAST_TEMPERATURE_ROW, "temperature", True),
+    (FORECAST_WIND_ROW, "wind", True),
+    (FORECAST_HUMIDITY_ROW, "humidity", False),
+    (FORECAST_PRESSURE_ROW, "pressure", False),
+)
+
+#: Классы вариантов отображения ячейки: внутренний ряд ведётся в СИ (FR-06), поэтому
+#: берутся метрические варианты (``t_1`` — °F, ``wv_1`` — км/ч, ``p_0`` — мм рт. ст.,
+#: ``cc_1`` — 1/10, ``pr_1`` — дюймы).
+FORECAST_TEMP_CLASS = "t_0"
+FORECAST_WIND_CLASS = "wv_0"
+FORECAST_PRESSURE_CLASS = "p_3"
+FORECAST_CLOUD_CLASS = "cc_0"
+FORECAST_PRECIP_CLASS = "pr_0"
+
+#: Подсказки rp5, означающие «осадков не было»; остальное в подсказке — осадки часа.
+NO_PRECIP_PHRASES: tuple[str, ...] = ("явления погоды отсутствуют", "осадков нет")
+
+#: Подпись rp5 «облаков нет» — облачность 0, а не пропуск (архив и прогноз).
+NO_CLOUD_PHRASE = "облаков нет"
+
+#: Соотношение справки rp5: 1 мм воды ≈ 10 мм свежевыпавшего снега.
+SNOW_WATER_RATIO = 10.0
+
+#: Миллиметров в дюйме: варианты отображения «дюймы» (``pr_1``) приводятся к СИ.
+MM_PER_INCH = 25.4
+
+#: Шаг часового ряда: окно прогноза — целые часы (FR-06).
+HOUR = timedelta(hours=1)
 
 _NUMBER = re.compile(r"-?\d+(?:[.,]\d+)?")
 _TABLE_ANCHOR = 'id="archiveTable"'
 _DAY_HEADER = re.compile(r"(?:(\d{4})\s*г\.\s*)?(\d{1,2})\s+([а-яё]+)")
 _HOUR = re.compile(r"^\s*(\d{1,2})\b")
+#: Подпись суток прогноза: ``«Сегодня, вторник, 10 ноября»`` — дата и месяц.
+_FORECAST_DAY = re.compile(r"(\d{1,2})\s+([а-яё]+)")
+#: Срок прогноза: ``«18»`` (обзорная таблица подписывает сроки двухзначно).
+_FORECAST_HOUR = re.compile(r"^\d{1,2}$")
+#: Вариант отображения ячейки: ``<div class="t_0">``, ``<div class="cc_0">`` (у ветра класс
+#: с хвостовым пробелом, у осадков внутри ещё ``wp_0`` — иконка явления).
+_FORECAST_VARIANT = re.compile(r'<div class="([a-z]{1,2}_\d)\b[^"]*"')
+#: Подсказка rp5: ``tooltip(this, '…', 'hint')`` — в ней облачность и осадки часа.
+_FORECAST_TOOLTIP = re.compile(r"tooltip\(this,\s*'(.*?)'\s*,", re.S)
+#: Атрибут-обработчик с подсказкой: текст подсказки спутает разбор значений («3» → «+3»).
+_HINT_ATTRIBUTE = re.compile(r'\son\w+="[^"]*"', re.S)
+#: Проценты в подсказке облачности: ``«облака нижнего яруса 74%»``.
+_PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+#: Число со знаком, напечатанным отдельно от цифр: ``«+ 3»``, ``«−4»`` (минус U+2212).
+_SIGNED = re.compile(r"([-+\u2212]?)\s*(\d+(?:[.,]\d+)?)")
+#: Вода в подсказке осадков: ``«0.2 мм воды»``, ``«0.079 дюйма воды»``.
+_WATER_AMOUNT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(мм|дюйм\w*)\s+воды")
+#: Снег в подсказке осадков: ``«0.3 см снега»``, ``«0.12 дюйма снега»``.
+_SNOW_AMOUNT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(см|дюйм\w*)\s+снега")
 
 
 @dataclass(frozen=True)
@@ -147,6 +262,11 @@ def resolve_timezone(value: str | tzinfo, *, offset_hours: float | None = None) 
             "tzdata) или имя написано с ошибкой; можно передать готовый tzinfo либо задать "
             "options.timezone_offset_hours (фиксированный сдвиг станции, часы)"
         ) from exc
+
+
+def _utc_now() -> datetime:
+    """Текущий момент в UTC — начало окна прогноза (в тестах подменяется через ``clock``)."""
+    return datetime.now(timezone.utc)
 
 
 def _numbers(text: str) -> list[float]:
@@ -203,7 +323,7 @@ def parse_cloud_fraction(text: str) -> float | None:
     low = " ".join(text.lower().split())
     if not low:
         return None
-    if "облаков нет" in low or "безоблачно" in low:
+    if NO_CLOUD_PHRASE in low or "безоблачно" in low:
         return 0.0
     head = low.split("%")[0]
     numbers = _numbers(head)
@@ -248,7 +368,7 @@ def _classify_phrase(text: str) -> PrecipType:
     snow = any(word in low for word in SNOW_WORDS)
     rain = any(word in low for word in RAIN_WORDS)
     # «ледяной дождь» и «переохлаждённый дождь» — дождь: лёд здесь только в названии.
-    if ("ледян" in low or "переохлажд" in low) and ("дождь" in low or "ливень" in low):
+    if ("ледян" in low or "переохлажд" in low) and ("дожд" in low or "ливн" in low):
         snow = "снег" in low or "крупа" in low
         rain = True
     if snow and rain:
@@ -321,13 +441,15 @@ def _table_block(html: str) -> str:
     return html[start:end]
 
 
+def _text(markup: str) -> str:
+    """Текст фрагмента разметки: без тегов, без ``&nbsp;``, с одиночными пробелами."""
+    text = re.sub(r"<[^>]+>", " ", markup).replace("&nbsp;", " ").replace("\xa0", " ")
+    return " ".join(text.split())
+
+
 def _cells(row_html: str) -> list[str]:
     """Текст ячеек строки таблицы: без разметки, без ``&nbsp;``, с одиночными пробелами."""
-    cells: list[str] = []
-    for raw in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row_html, re.S):
-        text = re.sub(r"<[^>]+>", " ", raw).replace("&nbsp;", " ").replace("\xa0", " ")
-        cells.append(" ".join(text.split()))
-    return cells
+    return [_text(raw) for raw in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row_html, re.S)]
 
 
 def _cell_reader(columns: Mapping[str, int], cells: Sequence[str]) -> Callable[[str], str]:
@@ -457,13 +579,404 @@ def plan_requests(t_from: date, t_to: date) -> tuple[tuple[date, int], ...]:
     return tuple(reversed(plan))
 
 
+# --- прогноз: страница пункта ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Rp5Forecast:
+    """Один час прогноза rp5: время tz-aware (местное время пункта), величины в СИ.
+
+    Обязательно только время: любая величина может быть ``None`` — это пропуск, а не
+    ноль (P7). Тип осадков ``NONE`` означает «явлений погоды нет»: осадки прогноза rp5
+    различает описанием, а не кодом ``WW``, как в архиве.
+    """
+
+    time: datetime
+    temp_c: float | None = None
+    wind_ms: float | None = None
+    cloud_fraction: float | None = None
+    precip_kg_m2: float | None = None
+    precip_type: PrecipType = PrecipType.NONE
+    snowfall_kg_m2: float | None = None
+    humidity_fraction: float | None = None
+    pressure_hpa: float | None = None
+
+
+def parse_forecast_temperature(text: str) -> float | None:
+    """Температура воздуха часа, °C: ``«+ 3»`` → 3.0, ``«−4»`` → -4.0; пусто → ``None``.
+
+    Знак rp5 печатает отдельно от цифры (разметка выравнивает его отступом
+    ``<span class="otstup">``), а минус бывает знаком минус U+2212: читаются оба знака.
+    """
+    match = _SIGNED.search(text)
+    if match is None:
+        return None
+    value = float(match.group(2).replace(",", "."))
+    return -value if match.group(1) in ("-", "\u2212") else value
+
+
+def parse_forecast_wind(text: str) -> float | None:
+    """Ветер часа, м/с: ``«3»`` → 3.0; «Штиль» → 0.0; пусто → ``None`` (P7)."""
+    low = " ".join(text.lower().split())
+    if not low:
+        return None
+    if "штиль" in low or "безветрие" in low:
+        return 0.0
+    numbers = _numbers(text)
+    return numbers[0] if numbers else None
+
+
+def parse_forecast_cloud(tooltip: str) -> float | None:
+    """Доля общей облачности 0…1 из подсказки облачности прогноза rp5 (FR-06, FR-07).
+
+    Общей облачности в таблице прогноза нет: rp5 перечисляет ярусы (нижний, средний,
+    верхний) и словесную градацию («Значительная облачность»). Читается наибольший
+    ярус — общая облачность не меньше любого из них, поэтому это нижняя оценка;
+    градацию в проценты источник не переводит, и домысливать её нельзя (P7).
+    «Облаков нет» → 0.0, подсказка без процентов (как и пустая) → пропуск, а не ноль.
+    """
+    low = " ".join(tooltip.lower().split())
+    if NO_CLOUD_PHRASE in low:
+        return 0.0
+    tiers = [float(item.replace(",", ".")) / 100.0 for item in _PERCENT.findall(low)]
+    return max(tiers) if tiers else None
+
+
+def parse_forecast_humidity(text: str) -> float | None:
+    """Относительная влажность часа — доля 0…1: ``«61»`` → 0.61; пусто → ``None`` (P7)."""
+    numbers = _numbers(text)
+    return numbers[0] / 100.0 if numbers else None
+
+
+def parse_forecast_pressure(text: str) -> float | None:
+    """Давление часа, гПа (≡ мбар): ``«1004»`` → 1004.0; пусто → ``None`` (P7)."""
+    numbers = _numbers(text)
+    return numbers[0] if numbers else None
+
+
+def _millimetres(match: re.Match[str] | None, *, snow: bool) -> float | None:
+    """Миллиметры воды по составляющей подсказки осадков (``«0.3 см снега»`` → 0.3).
+
+    Осадки rp5 печатает слоем воды: снег переводится в воду по соотношению справки
+    (1 мм воды ≈ 10 мм снега), а вариант «дюймы» страницы — в миллиметры.
+    """
+    if match is None:
+        return None
+    value = float(match.group(1).replace(",", "."))
+    if match.group(2).startswith("дюйм"):
+        millimetres = value * MM_PER_INCH
+    else:
+        millimetres = value * 10.0 if snow else value
+    return millimetres / SNOW_WATER_RATIO if snow else millimetres
+
+
+def parse_forecast_precipitation(tooltip: str) -> float | None:
+    """Водный эквивалент осадков часа, кг/м² (≡ мм), из подсказки прогноза rp5 (FR-07).
+
+    Подсказка называет составляющие: ``«Слабый дождь (0.3 мм воды за 1 час)»``,
+    ``«Слабый снег с дождём (0.3 см снега и 0.2 мм воды за 1 час)»``, ``«Явления
+    погоды отсутствуют»``. Снег и вода складываются в водном эквиваленте («0.3 см
+    снега и 0.2 мм воды» → 0.5), «явлений нет» → 0.0, пустая подсказка и подсказка без
+    сумм (например, «следы осадков») → пропуск, а не ноль (P7).
+    """
+    low = " ".join(tooltip.lower().split())
+    if not low:
+        return None
+    if any(phrase in low for phrase in NO_PRECIP_PHRASES):
+        return 0.0
+    return _sum_or_none(
+        (
+            _millimetres(_WATER_AMOUNT.search(low), snow=False),
+            _millimetres(_SNOW_AMOUNT.search(low), snow=True),
+        )
+    )
+
+
+def parse_forecast_snowfall(tooltip: str) -> float | None:
+    """Масса снега часа в водном эквиваленте, кг/м²: ``None`` — снега не было или неизвестно.
+
+    Снег подсказка называет отдельной составляющей (``«0.3 см снега»``) — берётся она
+    одна. Если снег не назван, но осадки описаны (вода либо «явлений нет»), это ноль
+    снега: ряд снега не должен считать такой час пропуском. Незнакомая подсказка —
+    пропуск (``None``): пропорцию домысливать нельзя (P7).
+    """
+    low = " ".join(tooltip.lower().split())
+    if not low:
+        return None
+    snow = _millimetres(_SNOW_AMOUNT.search(low), snow=True)
+    if snow is not None:
+        return snow
+    if any(phrase in low for phrase in NO_PRECIP_PHRASES) or _WATER_AMOUNT.search(low) is not None:
+        return 0.0
+    return None
+
+
+def parse_forecast_precip_type(tooltip: str) -> PrecipType:
+    """Вид осадков часа по подсказке прогноза: «Явления погоды отсутствуют» → ``NONE``.
+
+    Разбор тот же, что у подписей ``WW``/``W1``/``W2`` архива: дождь и снег вместе —
+    смешанные осадки, град без дождя и снега — осадки неизвестного вида (P7).
+    """
+    low = " ".join(tooltip.lower().split())
+    if not low or any(phrase in low for phrase in NO_PRECIP_PHRASES):
+        return PrecipType.NONE
+    return _classify_phrase(low)
+
+
+def parse_forecast_day(text: str, *, today: date) -> date | None:
+    """Дата суток прогноза (``«Сегодня, вторник, 10 ноября»``) при известной ``today``.
+
+    Год в подписи суток rp5 не печатает: берётся год ``today``, а если день уже прошёл
+    (страница смотрит через Новый год) — следующий. ``None`` — подпись без даты
+    (сокращённые ячейки, которыми rp5 закрывает сетку) и неразобранная подпись: час без
+    даты в ряд не попадает, а не привязывается к произвольным суткам (P7).
+    """
+    match = _FORECAST_DAY.search(" ".join(text.lower().split()))
+    if match is None:
+        return None
+    month = _month_number(match.group(2))
+    if month is None:
+        return None
+    day = int(match.group(1))
+    try:
+        moment = date(today.year, month, day)
+        if moment < today - timedelta(days=1):
+            moment = date(today.year + 1, month, day)
+    except ValueError:
+        return None
+    return moment
+
+
+def _forecast_block(html: str) -> str:
+    """Вырезать подробную таблицу прогноза из страницы пункта (``forecastTable_1_3``).
+
+    Обзорная таблица не читается: её сроки входят в подробную сетку (см. docstring
+    модуля). Нет подробной таблицы — понятная ошибка вместо пустого ряда.
+    """
+    start = html.find(FORECAST_TABLE_ANCHOR)
+    if start < 0:
+        if FORECAST_COARSE_TABLE_ANCHOR in html:
+            raise ProviderError(
+                "в ответе rp5 осталась только обзорная таблица прогноза (forecastTable): "
+                "разметка источника изменилась"
+            )
+        raise ProviderError(
+            "в ответе rp5 нет таблицы прогноза пункта (forecastTable_1_3): разметка "
+            "источника изменилась либо страница пункта названа иначе — rp5 ждёт название "
+            "как на своей странице («Погода_в_Москве_(ВДНХ)»); надёжнее задать "
+            "options.rp5_page (имя страницы пункта) либо options.town_id (номер пункта "
+            "виден в ссылке «XML» на странице пункта)"
+        )
+    end = html.find("</table>", start)
+    if end < 0:
+        raise ProviderError(
+            "в ответе rp5 таблица прогноза пункта не закрыта: разметка источника изменилась"
+        )
+    return html[start:end]
+
+
+def _forecast_cells(row_html: str) -> list[str]:
+    """Разметка ячеек строки прогноза: подсказки нужны целиком, поэтому теги не снимаются."""
+    return re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row_html, re.S)
+
+
+def _variant(markup: str, klass: str) -> str:
+    """Кусок разметки ячейки с вариантом отображения величин ``klass`` (``t_0``, ``pr_0``…).
+
+    В ячейке прогноза rp5 держит сразу все варианты единиц — видимый и скрытые
+    (``display: none``); различаются они классом ``div``. Кусок берётся от нужного
+    класса до следующего варианта, поэтому вложенная разметка (иконка с подсказкой)
+    остаётся внутри. Варианта нет — пустая строка: величина считается пропуском (P7).
+    """
+    parts = _FORECAST_VARIANT.split(markup)
+    for index in range(1, len(parts), 2):
+        if parts[index] == klass:
+            return parts[index + 1]
+    return ""
+
+
+def _value(markup: str, klass: str | None = None) -> str:
+    """Текст величины ячейки: ``klass`` — нужный вариант единиц (``None`` — вариантов нет).
+
+    Подсказки убираются: их цифры — не величина часа (rp5 печатает в подсказке оценки
+    сразу в нескольких единицах и градации облачности).
+    """
+    fragment = markup if klass is None else _variant(markup, klass)
+    return _text(_HINT_ATTRIBUTE.sub(" ", fragment))
+
+
+def _hint(markup: str, klass: str) -> str:
+    """Подсказка варианта отображения: ``cc_0`` — облачность, ``pr_0`` — осадки."""
+    match = _FORECAST_TOOLTIP.search(_variant(markup, klass))
+    return match.group(1) if match is not None else ""
+
+
+def _forecast_grid(rows: Sequence[str], *, today: date) -> tuple[list[date], list[int], list[int]]:
+    """Сетка прогноза: даты суток, начала групп сроков и часы (местное время пункта).
+
+    Строка суток подписывает сутки, строка сроков — часы (``18 19 … 23 00 …``). Сутки
+    набираются по «сбросу» часов (час не больше предыдущего), поэтому переход сетки с
+    часа на 3 часа и частичные первые сутки разбираются одинаково; групп сроков должно
+    быть не больше, чем подписей суток, иначе разметка изменилась.
+    """
+    day_cells = _forecast_cells(rows[0])
+    days = [parse_forecast_day(_text(cell), today=today) for cell in day_cells]
+    hour_cells = _cells(rows[1])
+    if not hour_cells or not hour_cells[0].startswith(FORECAST_HOURS_ROW):
+        raise ProviderError(
+            f"вторая строка таблицы прогноза rp5 не строка сроков ({hour_cells[:1]}): "
+            "разметка источника изменилась"
+        )
+    hours: list[int] = []
+    for token in hour_cells[1:-1]:
+        if _FORECAST_HOUR.match(token) is None:
+            raise ProviderError(
+                f"в таблице прогноза rp5 не разобран срок {token!r}: разметка источника изменилась"
+            )
+        hours.append(int(token))
+    starts = [0]
+    for index in range(1, len(hours)):
+        if hours[index] <= hours[index - 1]:
+            starts.append(index)
+    if len(starts) > len(days):
+        raise ProviderError(
+            f"в таблице прогноза rp5 групп сроков {len(starts)}, а подписей суток "
+            f"{len(days)}: разметка источника изменилась"
+        )
+    dated: list[date] = []
+    for cell, day in zip(day_cells, days, strict=True):
+        if day is None:
+            raise ProviderError(
+                f"в таблице прогноза rp5 не разобрана подпись суток: {_text(cell)!r}"
+            )
+        dated.append(day)
+    used = dated[: len(starts)]
+    if abs((used[0] - today).days) > 1:
+        raise ProviderError(
+            f"первые сутки прогноза rp5 ({used[0].isoformat()}) не совпали с текущими "
+            f"({today.isoformat()}): страница устарела или разметка источника изменилась"
+        )
+    for earlier, later in zip(used, used[1:], strict=False):
+        if (later - earlier).days != 1:
+            raise ProviderError(
+                f"в таблице прогноза rp5 сутки идут не подряд ({earlier} и {later}): "
+                "разметка источника изменилась"
+            )
+    return used, starts, hours
+
+
+def _forecast_values(rows: Sequence[str], columns: int) -> dict[str, list[str]]:
+    """Разметка ячеек строк величин прогноза по именам (``FORECAST_ROWS``).
+
+    ``columns`` — сколько ячеек должно быть в строке (подпись, сроки, подпись): строка
+    другой длины означает смену разметки, а не повод читать ячейки наугад (P7). Строки,
+    которых источник не требует (влажность, давление), могут отсутствовать — тогда
+    величина каждого часа остаётся пропуском.
+    """
+    values: dict[str, list[str]] = {}
+    for row in rows:
+        cells = _forecast_cells(row)
+        if not cells:
+            continue
+        title = _text(cells[0])
+        for prefix, name, _ in FORECAST_ROWS:
+            if not title.startswith(prefix):
+                continue
+            if len(cells) != columns:
+                raise ProviderError(
+                    f"в строке {prefix!r} таблицы прогноза rp5 {len(cells)} ячеек, а сроков "
+                    f"{columns - 2}: разметка источника изменилась"
+                )
+            values[name] = cells
+    missing = [
+        prefix for prefix, name, required in FORECAST_ROWS if required and name not in values
+    ]
+    if missing:
+        raise ProviderError(
+            "в таблице прогноза rp5 нет строк "
+            f"{', '.join(repr(item) for item in missing)}: разметка источника изменилась"
+        )
+    return values
+
+
+def _forecast(moment: datetime, column: int, values: Mapping[str, Sequence[str]]) -> Rp5Forecast:
+    """Собрать час прогноза: величины в СИ, время — местное время пункта (FR-06).
+
+    ``column`` — номер ячейки в строке величин (первая ячейка строки — подпись строки).
+    """
+
+    def cell(name: str) -> str:
+        """Разметка ячейки строки величин (пусто, если строки в таблице нет)."""
+        cells = values.get(name)
+        return cells[column] if cells is not None else ""
+
+    precip = _hint(cell("precip"), FORECAST_PRECIP_CLASS)
+    return Rp5Forecast(
+        time=moment,
+        temp_c=parse_forecast_temperature(_value(cell("temperature"), FORECAST_TEMP_CLASS)),
+        wind_ms=parse_forecast_wind(_value(cell("wind"), FORECAST_WIND_CLASS)),
+        cloud_fraction=parse_forecast_cloud(_hint(cell("cloud"), FORECAST_CLOUD_CLASS)),
+        precip_kg_m2=parse_forecast_precipitation(precip),
+        precip_type=parse_forecast_precip_type(precip),
+        snowfall_kg_m2=parse_forecast_snowfall(precip),
+        humidity_fraction=parse_forecast_humidity(_value(cell("humidity"))),
+        pressure_hpa=parse_forecast_pressure(_value(cell("pressure"), FORECAST_PRESSURE_CLASS)),
+    )
+
+
+def parse_forecast_table(html: str, *, timezone: tzinfo, today: date) -> tuple[Rp5Forecast, ...]:
+    """Разобрать подробную таблицу прогноза в часы (время — местное время пункта).
+
+    Год подписей суток берётся из ``today`` (текущие сутки пункта). Величины читаются по
+    метрическим вариантам отображения (``FORECAST_*_CLASS``), облачность и осадки — из
+    подсказок; пустые ячейки дают пропуски, а не нули (P7). Нет строк суток или сроков,
+    нет обязательной строки величин, разошлась сетка — смена разметки источника.
+    """
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", _forecast_block(html), re.S)
+    if len(rows) < 2:
+        raise ProviderError(
+            "в таблице прогноза rp5 нет строк суток и сроков: разметка источника изменилась"
+        )
+    days, starts, hours = _forecast_grid(rows, today=today)
+    values = _forecast_values(rows[2:], len(hours) + 2)
+    forecast: list[Rp5Forecast] = []
+    for index, start in enumerate(starts):
+        stop = starts[index + 1] if index + 1 < len(starts) else len(hours)
+        for column in range(start, stop):
+            stamp = datetime.combine(days[index], time(hour=hours[column]))
+            forecast.append(_forecast(stamp.replace(tzinfo=timezone), column + 1, values))
+    return tuple(forecast)
+
+
+def forecast_to_points(items: Iterable[Rp5Forecast]) -> tuple[HourlyPoint, ...]:
+    """Часы прогноза → точки ряда: время в UTC, величины в СИ (FR-06)."""
+    return tuple(
+        HourlyPoint(
+            time_utc=hour_key(item.time),
+            temp_c=item.temp_c,
+            wind_ms=item.wind_ms,
+            cloud_fraction=item.cloud_fraction,
+            precip_kg_m2=item.precip_kg_m2,
+            precip_type=item.precip_type,
+            snowfall_kg_m2=item.snowfall_kg_m2,
+            humidity_fraction=item.humidity_fraction,
+            pressure_hpa=item.pressure_hpa,
+        )
+        for item in items
+    )
+
+
 class Rp5Provider:
-    """Архив наблюдений rp5.ru по номеру станции ВМО (FR-03, FR-06, FR-07, FR-37).
+    """Архив наблюдений rp5.ru по станции и прогноз пункта (FR-03, FR-06, FR-07, FR-37).
 
     Сеть — только через :class:`~iceradar.providers.http.Fetcher` (в тестах он
     подменяется), сам класс остаётся разбором и арифметикой. Зона станции
-    (``timezone``) нужна потому, что таблица источника в местном времени; по умолчанию
-    передаётся общий пояс конфигурации (``general.timezone``).
+    (``timezone``) нужна потому, что таблицы источника в местном времени; по умолчанию
+    передаётся общий пояс конфигурации (``general.timezone``). Прогноз берётся со
+    страницы пункта: ``page`` — её имя у rp5 (``options.rp5_page``, ``Погода_в_Москве_(ВДНХ)``),
+    ``town_id`` — номер пункта из ссылки «XML» его страницы (``options.town_id``), ей
+    название пункта не нужно вовсе, либо ``settlement`` — название пункта, из которого имя
+    страницы подставляется (годится, если оно уже в том же падеже, что у rp5).
     """
 
     #: Тип источника в реестре (``providers[].type``); атрибут экземпляра — так требует
@@ -476,9 +989,12 @@ class Rp5Provider:
         id: str,
         station_code: str | None = None,
         settlement: str | None = None,
+        town_id: str | None = None,
+        page: str | None = None,
         timezone: str | tzinfo = "UTC",
         options: Mapping[str, Any] | None = None,
         fetcher: Fetcher | None = None,
+        clock: Callable[[], datetime] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         retries: int = DEFAULT_RETRIES,
         user_agent: str = DEFAULT_USER_AGENT,
@@ -488,9 +1004,12 @@ class Rp5Provider:
         self.id = id
         self.station_code = station_code
         self.settlement = settlement
+        self.town_id = town_id
+        self.page = page
         self.timezone: tzinfo = resolve_timezone(timezone, offset_hours=timezone_offset_hours)
         self.options: dict[str, Any] = dict(options or {})
         self.language = language
+        self._now: Callable[[], datetime] = clock if clock is not None else _utc_now
         station = f", станция ВМО {self.station_code}" if self.station_code else ""
         #: Атрибуция источника для отчёта (FR-37): rp5.ru требует ссылку на пункт.
         self.attribution = (
@@ -531,15 +1050,78 @@ class Rp5Provider:
         return HourlySeries.from_points(points, source=self.attribution, kind=SeriesKind.ARCHIVE)
 
     def fetch_forecast(self, point: ProviderPoint, hours: int) -> HourlySeries:
-        """Прогноз rp5 не реализован: страница пункта требует отдельного разбора (ICE-26).
+        """Прогноз на ``hours`` часов вперёд от текущего часа, в СИ и UTC (FR-06, FR-07).
 
-        Слой источников заменяем (FR-03), поэтому прогноз берётся у ``met-no`` или
-        ``open-meteo`` — на них же разрешена email-рассылка (R-2).
+        Окно — от текущего часа включительно до ``start + hours`` включительно (как у
+        других источников). Пункт берётся из точки запроса (``settlement``) и перекрывает
+        название пункта в записи источника (FR-03); имя страницы (``options.rp5_page``) и
+        номер пункта (``options.town_id``) относятся к самой записи и работают без названия.
+        Подробная таблица прогноза даёт около 6 суток, поэтому более широкое окно
+        обрезается по её последнему сроку, а отсутствие часов в окне — :class:`NoDataError`.
         """
-        raise ProviderError(
-            "прогноз rp5 не реализован: страница пункта требует отдельного разбора; "
-            "выберите источник прогноза met-no или open-meteo"
+        if hours < 1:
+            raise SeriesError(f"прогноз запрашивается минимум на час, получено {hours!r}")
+        settlement = point.settlement or self.settlement
+        if self.town_id is None and self.page is None and not settlement:
+            raise SeriesError(
+                "прогноз rp5 требует пункт: задайте settlement в точке запроса или в записи "
+                "источника (FR-03), options.town_id — номер пункта со страницы rp5.ru — "
+                "или options.rp5_page — имя её страницы"
+            )
+        start = hour_key(self._now())
+        end = start + HOUR * hours
+        html = self._fetch_forecast_page(settlement)
+        forecast = parse_forecast_table(
+            html, timezone=self.timezone, today=start.astimezone(self.timezone).date()
         )
+        inside = tuple(
+            item for item in forecast_to_points(forecast) if start <= item.time_utc <= end
+        )
+        if not inside:
+            raise NoDataError(
+                f"rp5 не отдал часов прогноза пункта {self._place(settlement)} "
+                f"за {start.isoformat()}…{end.isoformat()}"
+            )
+        return HourlySeries.from_points(
+            inside,
+            source=f"{self.attribution}, пункт {self._place(settlement)}",
+            kind=SeriesKind.FORECAST,
+        )
+
+    def _place(self, settlement: str | None) -> str:
+        """Как назвать пункт в сообщениях: название пункта, иначе его страница, иначе номер."""
+        if settlement:
+            return settlement
+        return self.page if self.page else f"id {self.town_id}"
+
+    def _page_name(self, settlement: str | None) -> str:
+        """Имя страницы пункта: из ``options.rp5_page``, иначе ``Погода_в_<название пункта>``.
+
+        Подсказка из названия пункта годится лишь тогда, когда оно уже записано так, как
+        rp5 назвал страницу (в предложном падеже: ``Погода_в_Москве_(ВДНХ)``); падеж
+        источник не угадывает — при другом написании надёжнее ``options.rp5_page`` или
+        ``options.town_id`` (P7).
+        """
+        if self.page:
+            return self.page
+        return f"{FORECAST_PAGE_PREFIX}{settlement}".replace(" ", "_")
+
+    def _fetch_forecast_page(self, settlement: str | None) -> str:
+        """Скачать страницу пункта с подробной таблицей прогноза.
+
+        Страница берётся, по убыванию надёжности: по номеру пункта (``town_id`` — rp5 сам
+        приводит его к названию), по имени страницы из ``options.rp5_page``
+        (``Погода_в_Москве_(ВДНХ)``) либо из названия пункта: rp5 составляет его по-русски в
+        предложном падеже, и название с другим падежом отдаёт пустую страницу без таблицы —
+        поэтому пункт записывают так, как он назван на rp5.ru.
+        """
+        if self.town_id is not None:
+            url = f"{TOWN_URL}?id={quote(self.town_id)}"
+        else:
+            # Скобки rp5 ждёт в адресе как есть (``Погода_в_Москве_(ВДНХ)``), поэтому
+            # кодируется только кириллица.
+            url = f"{FORECAST_URL}{quote(self._page_name(settlement), safe='_()')}"
+        return self._fetcher.text("GET", url, headers=dict(REQUEST_HEADERS), encoding="utf-8")
 
     def _fetch_table(self, station: str, period_end: date, days: int) -> str:
         """Скачать страницу архива с таблицей за период, оканчивающийся ``period_end``."""
@@ -572,23 +1154,29 @@ def create_rp5_provider(*args: Any, **params: Any) -> Rp5Provider:
 
     Позиционных аргументов у фабрики нет (``*args`` принимается ради совместимости с
     :data:`~iceradar.providers.ProviderFactory`): конфигурация передаёт параметры
-    записи по именам. Архив rp5 привязан к станции (``station_code``), координаты
-    записи источник не использует: они нужны прогнозу, который появится отдельной
-    задачей (ICE-26). Свободные ``options`` передаются как есть; ``options.timezone``
-    переопределяет общий пояс конфигурации, ``options.timezone_offset_hours`` —
-    запасной фиксированный сдвиг там, где базы зон IANA нет (Windows без ``tzdata``).
+    записи по именам. Архив rp5 привязан к станции (``station_code``), прогноз — к
+    пункту: ``settlement`` (название, как в отчёте) плюс, по надобности,
+    ``options.rp5_page`` (имя страницы пункта у rp5 — в предложном падеже) или
+    ``options.town_id`` (номер пункта с его страницы). Координаты записи источник не
+    использует. Свободные ``options`` передаются как есть и расплющиваются в параметры
+    записи (``Config.build_provider``); ``options.timezone`` переопределяет общий пояс
+    конфигурации, ``options.timezone_offset_hours`` — запасной фиксированный сдвиг там,
+    где базы зон IANA нет (Windows без ``tzdata``).
     """
     del args
     provider_id = params.get("id")
     if not provider_id:
         raise ProviderError("запись providers[] без id: источник rp5 создать нельзя")
+    options = params.get("options")
     return Rp5Provider(
         id=str(provider_id),
         station_code=_optional_str(params.get("station_code") or params.get("archive_code")),
         settlement=_optional_str(params.get("settlement")),
+        town_id=_optional_str(params.get("town_id")),
+        page=_optional_str(params.get(RP5_PAGE_OPTION)),
         timezone=params.get("timezone", "UTC"),
         timezone_offset_hours=_optional_float(params.get("timezone_offset_hours")),
-        options=params.get("options"),
+        options=options,
         timeout_s=float(params.get("timeout_s", DEFAULT_TIMEOUT_S)),
         retries=int(params.get("retries", DEFAULT_RETRIES)),
     )

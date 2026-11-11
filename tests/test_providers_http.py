@@ -178,3 +178,15 @@ def test_retries_are_at_least_one() -> None:
     fetcher = Fetcher(session=session, retries=0)
     assert fetcher.text("GET", URL) == "ок"
     assert fetcher.retries == 1
+
+
+def test_default_user_agent_is_ascii() -> None:
+    """``User-Agent`` по умолчанию — ASCII: заголовки HTTP кириллицу не несут (FR-35)."""
+    assert DEFAULT_USER_AGENT.isascii()
+    assert DEFAULT_USER_AGENT.startswith("ice-radar/")
+
+
+def test_non_ascii_user_agent_is_rejected() -> None:
+    """Кириллица в ``User-Agent`` — ошибка настройки, а не обрыв запроса внутри ``http.client``."""
+    with pytest.raises(ValueError, match="User-Agent"):
+        Fetcher(user_agent="ice-radar/0.1 (прогноз льда)")

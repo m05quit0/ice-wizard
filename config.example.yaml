@@ -81,12 +81,15 @@ providers:
   - id: moscow_vdnh
     type: rp5                    # rp5 | open-meteo | met-no | noaa-isd | aisori | nasa-power
     station_code: "27612"        # номер метеостанции (ВМО) — источник архива
-    settlement: "Москва (ВДНХ)"  # пункт для прогноза (rp5)
+    settlement: "Москва (ВДНХ)"  # пункт для отчёта и прогноза (FR-03, FR-37)
     archive:  {latitude: 55.83135, longitude: 37.62204}
     forecast: {latitude: 55.75583, longitude: 37.61778}
     # options — свободные параметры конкретного источника; имена id/type/station_code,
     # settlement/archive/forecast и координаты точек занимать нельзя (заняты записью).
     # options:
+    #   rp5_page: "Погода_в_Москве_(ВДНХ)"  # имя страницы пункта у rp5: он печатает его в
+    #                                       # предложном падеже, поэтому из settlement оно не выводится
+    #   town_id: 5483               # номер пункта rp5 (ссылка «XML» на его странице): надёжнее имени
     #   timezone: Europe/Moscow     # пояс станции: в таблице rp5 время местное (иначе general.timezone)
     #   timezone_offset_hours: 3    # запасной фиксированный сдвиг, если базы зон IANA нет (Windows без tzdata)
 

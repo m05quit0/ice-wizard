@@ -1,11 +1,13 @@
-"""Проверки источника rp5.ru: таблица станции, СИ + UTC, пропуски (FR-06, FR-07, FR-37).
+"""Проверки источника rp5.ru: таблица станции, прогноз пункта, СИ + UTC, пропуски (FR-06, FR-07).
 
-Фикстура ``fixtures/rp5/synop_table.html`` — синтетическая копия разметки страницы
-станции (значения вымышлены: условия rp5.ru запрещают перепубликацию данных, R-2),
-поэтому проверяется именно разбор: подписи источника, приведение к СИ, перевод
-местного времени станции в UTC и агрегация нескольких сроков одного часа. Сеть в
-тестах не используется: HTTP-сессия подменяется, а зона станции задаётся готовым
-``tzinfo`` (база зон IANA есть не в каждом окружении: Windows без пакета ``tzdata``).
+Фикстуры ``fixtures/rp5/synop_table.html`` (таблица станции) и
+``fixtures/rp5/forecast_table.html`` (подробная таблица прогноза пункта) — синтетические
+копии разметки (значения вымышлены: условия rp5.ru запрещают перепубликацию данных, R-2),
+поэтому проверяется именно разбор: подписи источника, приведение к СИ, перевод местного
+времени пункта в UTC, агрегация нескольких сроков одного часа и окно прогноза от текущего
+часа (часы источника подменяются). Сеть в тестах не используется: HTTP-сессия
+подменяется, а зона станции задаётся готовым ``tzinfo`` (база зон IANA есть не в каждом
+окружении: Windows без пакета ``tzdata``).
 """
 
 from __future__ import annotations
@@ -34,12 +36,24 @@ from iceradar.providers import (
 from iceradar.providers.http import Fetcher
 from iceradar.providers.rp5 import (
     PROVIDER_TYPE,
+    Rp5Forecast,
     Rp5Observation,
     Rp5Provider,
     aggregate_hourly,
     combine_precip_types,
+    forecast_to_points,
     parse_archive_table,
     parse_cloud_fraction,
+    parse_forecast_cloud,
+    parse_forecast_day,
+    parse_forecast_humidity,
+    parse_forecast_precip_type,
+    parse_forecast_precipitation,
+    parse_forecast_pressure,
+    parse_forecast_snowfall,
+    parse_forecast_table,
+    parse_forecast_temperature,
+    parse_forecast_wind,
     parse_precipitation,
     parse_snow_depth,
     parse_temperature,
@@ -52,7 +66,34 @@ UTC = timezone.utc
 #: Зона станции в тестах — фиксированный сдвиг: база зон IANA есть не везде.
 MSK = timezone(timedelta(hours=3), "MSK")
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rp5" / "synop_table.html"
+FORECAST_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rp5" / "forecast_table.html"
 EXAMPLE_CONFIG = Path(__file__).resolve().parent.parent / "config.example.yaml"
+
+#: Текущие сутки прогноза в тестах: подписи суток rp5 печатает без года.
+FORECAST_TODAY = date(2026, 2, 9)
+#: Имя страницы пункта у rp5: он печатает название в предложном падеже, подстановкой не выводится.
+MOSCOW_PAGE = "Погода_в_Москве_(ВДНХ)"
+#: Адрес страницы пункта «Москва (ВДНХ)»: кириллица в процентах, скобки — как есть.
+MOSCOW_PAGE_URL = (
+    "https://rp5.ru/%D0%9F%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0_%D0%B2_%D0%9C%D0%BE%D1%81%D0%BA"
+    "%D0%B2%D0%B5_(%D0%92%D0%94%D0%9D%D0%A5)"
+)
+#: Время часов фикстуры прогноза (местное время пункта): сутки 21…23, 00…05, 00…09.
+FORECAST_HOURS: tuple[datetime, ...] = (
+    datetime(2026, 2, 9, 21, 0, tzinfo=MSK),
+    datetime(2026, 2, 9, 22, 0, tzinfo=MSK),
+    datetime(2026, 2, 9, 23, 0, tzinfo=MSK),
+    datetime(2026, 2, 10, 0, 0, tzinfo=MSK),
+    datetime(2026, 2, 10, 1, 0, tzinfo=MSK),
+    datetime(2026, 2, 10, 2, 0, tzinfo=MSK),
+    datetime(2026, 2, 10, 3, 0, tzinfo=MSK),
+    datetime(2026, 2, 10, 4, 0, tzinfo=MSK),
+    datetime(2026, 2, 10, 5, 0, tzinfo=MSK),
+    datetime(2026, 2, 11, 0, 0, tzinfo=MSK),
+    datetime(2026, 2, 11, 3, 0, tzinfo=MSK),
+    datetime(2026, 2, 11, 6, 0, tzinfo=MSK),
+    datetime(2026, 2, 11, 9, 0, tzinfo=MSK),
+)
 
 #: Колонки таблицы rp5, которые использует источник (порядок — как на странице).
 COLUMNS: tuple[str, ...] = (
@@ -158,6 +199,42 @@ def _provider() -> tuple[Rp5Provider, _FakeSession]:
         station_code="27612",
         timezone=MSK,
         fetcher=Fetcher(session=session, sleep=lambda _: None),
+    )
+    return provider, session
+
+
+def _forecast_html() -> str:
+    """Разметка подробной таблицы прогноза из фикстуры (структура — с живой страницы)."""
+    return FORECAST_FIXTURE.read_text(encoding="utf-8")
+
+
+def _forecast() -> tuple[Rp5Forecast, ...]:
+    """Часы прогноза из фикстуры: время — местное время пункта (MSK)."""
+    return parse_forecast_table(_forecast_html(), timezone=MSK, today=FORECAST_TODAY)
+
+
+def _forecast_provider(
+    *,
+    clock: datetime,
+    settlement: str | None = "Москва (ВДНХ)",
+    page: str | None = MOSCOW_PAGE,
+    town_id: str | None = None,
+    body: str | None = None,
+) -> tuple[Rp5Provider, _FakeSession]:
+    """Источник прогноза с подменённой сетью: окно считается от подменённых часов ``clock``.
+
+    По умолчанию задано имя страницы пункта (``options.rp5_page``) — настоящее у rp5;
+    чтобы проверить, как имя собирается из названия пункта, ``page`` передают ``None``.
+    """
+    session = _FakeSession(_forecast_html() if body is None else body)
+    provider = Rp5Provider(
+        id="vdnh",
+        settlement=settlement,
+        page=page,
+        town_id=town_id,
+        timezone=MSK,
+        fetcher=Fetcher(session=session, sleep=lambda _: None),
+        clock=lambda: clock,
     )
     return provider, session
 
@@ -467,11 +544,332 @@ def test_station_code_is_required() -> None:
         )
 
 
-def test_forecast_is_not_implemented() -> None:
-    """Прогноз rp5 не реализован: подсказка про взаимозаменяемый источник (FR-03, R-2)."""
-    provider, _ = _provider()
-    with pytest.raises(ProviderError, match="met-no"):
-        provider.fetch_forecast(ProviderPoint(settlement="Москва"), 24)
+# --- прогноз: подписи источника -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("+ 3", 3.0), ("+3", 3.0), ("\u22124", -4.0), ("-11", -11.0), ("0", 0.0), ("", None)],
+)
+def test_forecast_temperature_is_celsius(text: str, expected: float | None) -> None:
+    """Температура часа — °C: знак rp5 печатает отдельно от цифры, ноль — без знака."""
+    assert parse_forecast_temperature(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("3", 3.0), ("Штиль", 0.0), ("Штиль, безветрие", 0.0), ("", None), ("&nbsp;", None)],
+)
+def test_forecast_wind_is_metres_per_second(text: str, expected: float | None) -> None:
+    """Ветер часа — м/с: «Штиль» — это ноль, пустая ячейка — пропуск (P7)."""
+    assert parse_forecast_wind(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("hint", "expected"),
+    [
+        (
+            "Облачность без осадков (облака нижнего яруса 82%, среднего яруса 100%, верхнего "
+            "яруса, прозрачные для солнечных и лунных лучей, 17%)",
+            1.0,
+        ),
+        ("Пасмурная погода (облака нижнего яруса 74%, среднего яруса 44%)", 0.74),
+        ("Пасмурная погода (облака нижнего яруса 30%)", 0.3),
+        ("Ясно (облаков нет)", 0.0),
+        ("Значительная облачность", None),
+        ("", None),
+    ],
+)
+def test_forecast_cloud_is_the_highest_tier(hint: str, expected: float | None) -> None:
+    """Облачность — доля 0…1 по наибольшему ярусу подсказки: градацию источник не переводит."""
+    assert parse_forecast_cloud(hint) == expected
+
+
+@pytest.mark.parametrize(
+    ("tooltip", "expected"),
+    [
+        ("Cлабый дождь (0.3 мм воды за 1 час с 22:00 до 23:00)", 0.3),
+        ("Слабый снег с дождём (0.3 см снега и 0.2 мм воды за 1 час)", 0.5),
+        ("Слабый снег (в среднем 0.1 см снега за 1 час с 00:00 до 03:00)", 0.1),
+        ("Явления погоды отсутствуют", 0.0),
+        ("Следы осадков", None),
+        ("", None),
+    ],
+)
+def test_forecast_precipitation_is_water_millimetres(tooltip: str, expected: float | None) -> None:
+    """Осадки часа — кг/м² (≡ мм): снег берётся в водном эквиваленте, без снега — это ноль."""
+    value = parse_forecast_precipitation(tooltip)
+    if expected is None:
+        assert value is None
+    else:
+        assert value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("tooltip", "expected"),
+    [
+        ("Слабый снег с дождём (0.3 см снега и 0.2 мм воды за 1 час)", 0.3),
+        ("Слабый снег (в среднем 0.1 см снега за 1 час)", 0.1),
+        ("Cлабый дождь (0.3 мм воды за 1 час)", 0.0),
+        ("Явления погоды отсутствуют", 0.0),
+        ("Туман (видимость 500 м)", None),
+        ("", None),
+    ],
+)
+def test_forecast_snowfall_is_the_snow_component_only(tooltip: str, expected: float | None) -> None:
+    """Масса снега часа — только снежная составляющая подсказки; незнакомая подсказка — пропуск."""
+    value = parse_forecast_snowfall(tooltip)
+    if expected is None:
+        assert value is None
+    else:
+        assert value == pytest.approx(expected)
+
+
+def test_forecast_imperial_amounts_are_converted() -> None:
+    """Вариант «дюймы» (страница в имперских единицах) приводится к миллиметрам (FR-06)."""
+    hint = "Cлабый снег (0.04 дюйма снега за 1 час с 02:00 до 03:00)"
+    assert parse_forecast_precipitation(hint) == pytest.approx(0.1016)
+    assert parse_forecast_snowfall(hint) == pytest.approx(0.1016)
+
+
+@pytest.mark.parametrize(
+    ("tooltip", "expected"),
+    [
+        ("Cлабый дождь (0.3 мм воды за 1 час)", PrecipType.RAIN),
+        ("Слабый снег с дождём (0.3 см снега и 0.2 мм воды)", PrecipType.MIXED),
+        ("Слабый снег (0.1 см снега)", PrecipType.SNOW),
+        ("Слабый ледяной дождь (0.3 мм воды за 1 час)", PrecipType.RAIN),
+        ("Град (0.5 мм воды за 1 час)", PrecipType.UNKNOWN),
+        ("Явления погоды отсутствуют", PrecipType.NONE),
+        ("", PrecipType.NONE),
+    ],
+)
+def test_forecast_precip_type_is_read_from_the_tooltip(tooltip: str, expected: PrecipType) -> None:
+    """Вид осадков часа: «снег с дождём» — смешанные, град без дождя и снега — неизвестный (P7)."""
+    assert parse_forecast_precip_type(tooltip) is expected
+
+
+def test_forecast_humidity_and_pressure_are_si() -> None:
+    """Влажность — доля 0…1, давление — гПа; пустая ячейка — пропуск (FR-06, P7)."""
+    assert parse_forecast_humidity("61") == 0.61
+    assert parse_forecast_humidity("") is None
+    assert parse_forecast_pressure("1004") == 1004.0
+    assert parse_forecast_pressure("") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Сегодня, понедельник, 9 февраля", date(2026, 2, 9)),
+        ("Вторник, 10 февраля", date(2026, 2, 10)),
+        ("30 декабря", date(2026, 12, 30)),
+        ("1 января", date(2027, 1, 1)),
+        ("Местное время", None),
+        ("", None),
+    ],
+)
+def test_forecast_day_takes_the_year_from_today(text: str, expected: date | None) -> None:
+    """Год подписи суток берётся из ``today``, прошедшие сутки — следующие (Новый год)."""
+    assert parse_forecast_day(text, today=FORECAST_TODAY) == expected
+
+
+# --- прогноз: таблица и ряд ----------------------------------------------------
+
+
+def test_forecast_table_is_parsed_hourly() -> None:
+    """Сетка прогноза: сроки через час, дальше через 3 часа; сутки берутся по сбросу часов."""
+    assert [item.time for item in _forecast()] == list(FORECAST_HOURS)
+
+
+def test_forecast_values_are_converted_to_si() -> None:
+    """Величины — по метрическим вариантам ячеек (не по °F, км/ч и мм рт. ст.), время — местное."""
+    first = _forecast()[0]
+    assert (first.temp_c, first.wind_ms, first.cloud_fraction) == (3.0, 1.0, 1.0)
+    assert (first.precip_kg_m2, first.snowfall_kg_m2) == (0.0, 0.0)
+    assert first.precip_type is PrecipType.NONE
+    assert (first.humidity_fraction, first.pressure_hpa) == (0.96, 1007.0)
+
+
+def test_forecast_mixed_precipitation_is_summed() -> None:
+    """«Снег с дождём» — смешанные осадки: снег и вода складываются в водном эквиваленте."""
+    mixed = _forecast()[2]
+    assert mixed.precip_type is PrecipType.MIXED
+    assert mixed.precip_kg_m2 == pytest.approx(0.5)
+    assert mixed.snowfall_kg_m2 == pytest.approx(0.3)
+    assert mixed.wind_ms == 0.0
+
+
+def test_forecast_hidden_variants_do_not_leak_into_values() -> None:
+    """Скрытые дюймы не подменяют величину часа: берётся метрический вариант (FR-06)."""
+    snowy = _forecast()[5]
+    assert snowy.precip_type is PrecipType.SNOW
+    assert snowy.precip_kg_m2 == pytest.approx(0.1016)
+    assert snowy.snowfall_kg_m2 == pytest.approx(0.1016)
+    assert snowy.wind_ms is None
+
+
+def test_forecast_missing_values_stay_none() -> None:
+    """Пустая ячейка — пропуск, «облаков нет» — 0.0, подсказка без процентов — пропуск (P7)."""
+    forecast = _forecast()
+    assert (forecast[4].precip_kg_m2, forecast[4].snowfall_kg_m2) == (None, None)
+    assert forecast[4].cloud_fraction == 0.0
+    assert forecast[6].humidity_fraction is None
+    assert forecast[7].pressure_hpa is None
+    assert forecast[8].cloud_fraction is None
+    assert forecast[11].cloud_fraction is None
+
+
+def test_forecast_service_rows_are_ignored() -> None:
+    """Строки-ловушки («Ощущается как», «порывы») величинами часа не считаются (P7)."""
+    forecast = _forecast()
+    assert all(item.temp_c != -19.0 for item in forecast)
+    assert all(item.wind_ms != 9.0 for item in forecast)
+
+
+def test_forecast_points_are_utc() -> None:
+    """Местное время пункта переводится в UTC, сетка часов пропусками не заполняется (FR-06)."""
+    points = forecast_to_points(_forecast())
+    assert points[0].time_utc == datetime(2026, 2, 9, 18, 0, tzinfo=UTC)
+    assert points[3].time_utc == datetime(2026, 2, 9, 21, 0, tzinfo=UTC)
+    assert points[-1].time_utc == datetime(2026, 2, 11, 6, 0, tzinfo=UTC)
+
+
+# --- прогноз: провайдер --------------------------------------------------------
+
+
+def test_forecast_starts_at_the_current_hour() -> None:
+    """Окно — от текущего часа; подробная таблица кончается на 05:00 местного 10 февраля."""
+    provider, session = _forecast_provider(clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK))
+    series = provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 24)
+    assert series.kind is SeriesKind.FORECAST
+    assert "rp5.ru" in series.source and "Москва (ВДНХ)" in series.source
+    assert series.first_utc == datetime(2026, 2, 9, 18, 0, tzinfo=UTC)
+    assert series.last_utc == datetime(2026, 2, 10, 2, 0, tzinfo=UTC)
+    assert series.hours == 9
+    assert session.calls[0]["url"] == MOSCOW_PAGE_URL
+
+
+def test_forecast_keeps_three_hour_steps_apart() -> None:
+    """Сетка часов прогноза не растягивается: 3-часовые сроки дают пропуски в окне (P7)."""
+    provider, _ = _forecast_provider(clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK))
+    series = provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 30)
+    assert series.hours == 11
+    assert series.span_hours == 31
+    assert series.missing_hours == 20
+    assert not series.coverage_ok(0.9)
+
+
+def test_forecast_request_is_a_plain_get() -> None:
+    """Запрос — GET страницы пункта: без тела формы, с общим ``User-Agent`` (FR-35)."""
+    provider, session = _forecast_provider(clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK))
+    provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 6)
+    call = session.calls[0]
+    assert call["method"] == "GET"
+    assert call["params"] is None
+    assert call["data"] is None
+    headers = call["headers"]
+    if not isinstance(headers, Mapping):
+        raise AssertionError(f"ожидались заголовки запроса, получено {headers!r}")
+    assert "User-Agent" in headers
+
+
+def test_forecast_page_name_wins_over_the_settlement_name() -> None:
+    """Адрес берётся из имени страницы, а название пункта остаётся подписью отчёта (FR-37)."""
+    provider, session = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK), settlement="Калининград"
+    )
+    series = provider.fetch_forecast(ProviderPoint(latitude=55.75, longitude=37.62), 6)
+    assert session.calls[0]["url"] == MOSCOW_PAGE_URL
+    assert "Калининград" in series.source
+
+
+def test_forecast_page_name_is_built_from_the_settlement() -> None:
+    """Без ``options.rp5_page`` имя страницы подставляется из названия пункта как есть."""
+    provider, session = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK),
+        settlement="Москве (ВДНХ)",
+        page=None,
+    )
+    provider.fetch_forecast(ProviderPoint(latitude=55.75, longitude=37.62), 6)
+    assert session.calls[0]["url"] == MOSCOW_PAGE_URL
+
+
+def test_forecast_settlement_of_the_point_wins() -> None:
+    """Название пункта из точки запроса перекрывает запись источника (FR-03)."""
+    provider, session = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK), settlement="Калининград", page=None
+    )
+    provider.fetch_forecast(ProviderPoint(settlement="Москве (ВДНХ)"), 6)
+    assert session.calls[0]["url"] == MOSCOW_PAGE_URL
+
+
+def test_forecast_page_is_taken_by_town_id() -> None:
+    """Номер пункта (``options.town_id``) работает без названия: rp5 сам приводит его к пункту."""
+    provider, session = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK),
+        settlement=None,
+        page=None,
+        town_id="5483",
+    )
+    series = provider.fetch_forecast(ProviderPoint(latitude=55.75, longitude=37.62), 6)
+    assert session.calls[0]["url"] == "https://rp5.ru/town.php?id=5483"
+    assert "5483" in series.source
+
+
+def test_forecast_town_id_beats_the_page_name() -> None:
+    """Номер пункта надёжнее имени страницы: rp5 сам приводит его к названию пункта."""
+    provider, session = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK), town_id="5483"
+    )
+    provider.fetch_forecast(ProviderPoint(latitude=55.75, longitude=37.62), 6)
+    assert session.calls[0]["url"] == "https://rp5.ru/town.php?id=5483"
+
+
+def test_forecast_needs_a_settlement() -> None:
+    """Без названия пункта, имени его страницы и номера прогноз запросить нечем (FR-03)."""
+    provider, _ = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK), settlement=None, page=None
+    )
+    with pytest.raises(SeriesError, match="требует пункт"):
+        provider.fetch_forecast(ProviderPoint(station_code="27612"), 6)
+
+
+def test_forecast_hours_must_be_positive() -> None:
+    """Окно прогноза меньше часа — ошибка запроса, а не пустой ряд."""
+    provider, _ = _forecast_provider(clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK))
+    with pytest.raises(SeriesError, match="минимум на час"):
+        provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 0)
+
+
+def test_stale_forecast_page_is_reported() -> None:
+    """Первые сутки страницы не совпали с текущими — ошибка, а не чужой ряд (P7)."""
+    provider, _ = _forecast_provider(clock=datetime(2026, 2, 11, 10, 0, tzinfo=MSK))
+    with pytest.raises(ProviderError, match="страница устарела"):
+        provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 6)
+
+
+def test_forecast_beyond_the_table_is_no_data() -> None:
+    """Окно за пределами таблицы (часов в нём нет) — NoDataError: домысливать нельзя (P7)."""
+    provider, _ = _forecast_provider(clock=datetime(2026, 2, 10, 12, 0, tzinfo=MSK))
+    with pytest.raises(NoDataError, match="не отдал часов"):
+        provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 7)
+
+
+def test_forecast_page_without_table_is_reported() -> None:
+    """Нет подробной таблицы (страница станции либо чужое название пункта) — ошибка разметки."""
+    provider, _ = _forecast_provider(clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK), body=_fixture())
+    with pytest.raises(ProviderError, match="нет таблицы прогноза пункта"):
+        provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 6)
+
+
+def test_forecast_coarse_table_alone_is_reported() -> None:
+    """Ответ с одной обзорной таблицей (``forecastTable``) не читается: сроки через 6 часов."""
+    provider, _ = _forecast_provider(
+        clock=datetime(2026, 2, 9, 21, 0, tzinfo=MSK),
+        body=_fixture().replace('id="archiveTable"', 'id="forecastTable"', 1),
+    )
+    with pytest.raises(ProviderError, match="только обзорная таблица"):
+        provider.fetch_forecast(ProviderPoint(settlement="Москва (ВДНХ)"), 6)
 
 
 def test_server_failure_is_reported() -> None:
@@ -563,6 +961,31 @@ def test_provider_is_built_from_config() -> None:
     assert provider.station_code == "27612"
     assert "27612" in provider.attribution
     assert provider.timezone.utcoffset(None) == timedelta(hours=3)
+
+
+def test_forecast_town_id_comes_from_options() -> None:
+    """``options.town_id`` доходит из конфигурации до источника: прогноз и без названия (FR-03)."""
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    # Сдвиг задаётся явно: базы зон IANA (tzdata) в окружении тестов может не быть.
+    data["providers"][0]["options"] = {"town_id": "5483", "timezone_offset_hours": 3}
+    config = parse_config(data, source="тест")
+    provider = config.build_provider(config.provider("moscow_vdnh"))
+    assert isinstance(provider, Rp5Provider)
+    assert provider.town_id == "5483"
+
+
+def test_forecast_page_name_comes_from_options() -> None:
+    """``options.rp5_page`` доходит из конфигурации до источника: имя страницы пункта (FR-06)."""
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    # Сдвиг задаётся явно: базы зон IANA (tzdata) в окружении тестов может не быть.
+    data["providers"][0]["options"] = {
+        "rp5_page": MOSCOW_PAGE,
+        "timezone_offset_hours": 3,
+    }
+    config = parse_config(data, source="тест")
+    provider = config.build_provider(config.provider("moscow_vdnh"))
+    assert isinstance(provider, Rp5Provider)
+    assert provider.page == MOSCOW_PAGE
 
 
 def test_options_cannot_take_record_names() -> None:

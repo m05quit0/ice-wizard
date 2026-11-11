@@ -2,7 +2,8 @@
 
 Провайдеры не создают сетевые соединения «каждый по-своему»: доступ в сеть собран
 в :class:`Fetcher`. Он задаёт единый ``User-Agent`` (источники просят осмысленное
-имя клиента: rp5.ru блокирует недружелюбные обращения, R-7), берёт таймаут и число
+имя клиента: rp5.ru блокирует недружелюбные обращения, R-7; значение — ASCII,
+потому что заголовки HTTP передаются в latin-1), берёт таймаут и число
 повторов из ``data`` конфигурации (``request_timeout_s``, ``retries``, FR-04) и
 превращает сбои в :class:`~iceradar.providers.base.ProviderError` с понятным
 сообщением (FR-35, код возврата 3).
@@ -29,7 +30,10 @@ DEFAULT_RETRIES = 3
 DEFAULT_PAUSE_S = 1.0
 
 #: Как клиент представляется источнику. Контакт для met.no задаётся в ``options``.
-DEFAULT_USER_AGENT = "ice-radar/0.1 (прогноз льда; контакт — в конфигурации)"
+#: Значение — только ASCII: заголовки HTTP передаются в latin-1, и кириллица обрывает
+#: запрос ещё до отправки (``UnicodeEncodeError`` из ``http.client`` — проверено живым
+#: обращением к rp5.ru 2026-11-11). Не-ASCII значение отвергает :class:`Fetcher`.
+DEFAULT_USER_AGENT = "ice-radar/0.1 (ice forecast; contact in config)"
 
 
 class HttpSession(Protocol):
@@ -83,6 +87,11 @@ class Fetcher:
     ) -> None:
         if timeout_s <= 0:
             raise ValueError(f"таймаут должен быть положительным, получено {timeout_s!r}")
+        if not user_agent.isascii():
+            raise ValueError(
+                "User-Agent должен быть в ASCII: заголовки HTTP передаются в latin-1, поэтому "
+                f"кириллица обрывает запрос (получено {user_agent!r})"
+            )
         self.timeout_s = float(timeout_s)
         self.retries = max(1, int(retries))
         self.user_agent = user_agent
