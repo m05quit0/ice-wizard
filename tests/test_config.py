@@ -205,6 +205,27 @@ def test_ranking_target_day_format() -> None:
     _rejects(data, "формат")
 
 
+def test_ranking_params_for_run() -> None:
+    """Ранжирование получает ``ranking``, покрытие ``data`` и отсечку ``snow`` (ICE-42)."""
+    config = _parse(_example())
+    params = config.ranking_params()
+    assert params.target_day == config.ranking.target_day
+    assert params.exclude_thawing == config.ranking.exclude_thawing
+    assert params.exclude_above_zero == config.ranking.exclude_above_zero
+    assert params.min_coverage == config.data.min_coverage
+    assert params.snow_cutoff == config.snow.cutoff
+
+
+def test_thresholds_are_passed_to_ranking() -> None:
+    """Пороги локации после наследования уходят в ранжирование как есть (ICE-34, ICE-42)."""
+    config = _parse(_example())
+    location = config.locations[0]
+    thresholds = location.thresholds.ranking()
+    assert thresholds.min_ice_m == location.thresholds.min_ice_m
+    assert thresholds.comfortable_ice_m == location.thresholds.comfortable_ice_m
+    assert thresholds.snow_max_m == location.thresholds.snow_max_m
+
+
 def test_melt_albedo_range() -> None:
     """Альбедо — доля 0…1 (1.8.D)."""
     data = _example()

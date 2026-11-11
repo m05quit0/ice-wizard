@@ -13,7 +13,9 @@
 по разделам ``general.model``, ``models.<имя>`` и ``melt`` — :meth:`Config.model`
 (``with_melt=True`` добавляет ветвь таяния 1.8.D), параметры старта сезона —
 :meth:`OnsetConfig.params` для :mod:`iceradar.onset`, параметры снега локации —
-:meth:`Config.snow_params` для :mod:`iceradar.snow` (``SnowConfig.params``, 1.8.E).
+:meth:`Config.snow_params` для :mod:`iceradar.snow` (``SnowConfig.params``, 1.8.E), а
+параметры ранжирования — :meth:`Config.ranking_params` для :mod:`iceradar.ranking`
+(пороги локации — :meth:`Thresholds.ranking`, 1.4.E, ICE-42).
 """
 
 from __future__ import annotations
@@ -34,6 +36,16 @@ from .models import MODEL_PARAMS, MODEL_REGISTRY, IceModel, create_model
 from .models.energy import K_SNOW_W_MK_DEFAULT
 from .onset import ONSET_STRATEGIES, OnsetParams
 from .providers import WeatherProvider, create_provider, declared_provider_types
+from .ranking import (
+    DEFAULT_COMFORTABLE_ICE_M,
+    DEFAULT_MIN_COVERAGE,
+    DEFAULT_MIN_ICE_M,
+    DEFAULT_TARGET_DAY,
+    RankingError,
+    RankingParams,
+    RankingThresholds,
+    TargetDay,
+)
 from .snow import (
     DEFAULT_COMPACTION_TAU_H,
     DEFAULT_DENSITY_MAX_KG_M3,
@@ -86,7 +98,6 @@ MODEL_PARAM_ALIASES: dict[str, dict[str, str]] = {
 
 _LOG_LEVELS: frozenset[str] = frozenset({"debug", "info", "warning", "error", "critical"})
 _TZ_FORMAT = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
-_RANKING_TARGET = re.compile(r"^(?:last|\+\d+d|date:\d{4}-\d{2}-\d{2})$")
 
 
 class ConfigError(ValueError):
@@ -573,7 +584,7 @@ _DATA_KEYS: frozenset[str] = frozenset(
 class DataConfig:
     """Раздел ``data``: покрытие данными, кэш, таймауты и повторы (FR-11)."""
 
-    min_coverage: float = 0.9
+    min_coverage: float = DEFAULT_MIN_COVERAGE
     cache_dir: str = "data/cache"
     request_timeout_s: float = 30.0
     retries: int = 3
@@ -585,7 +596,9 @@ def _parse_data(root: Mapping[str, Any]) -> DataConfig:
     section = _section(root, where, "")
     _check_keys(section, _DATA_KEYS, where)
     return DataConfig(
-        min_coverage=_number_field(section, "min_coverage", where, 0.9, minimum=0.0, maximum=1.0),
+        min_coverage=_number_field(
+            section, "min_coverage", where, DEFAULT_MIN_COVERAGE, minimum=0.0, maximum=1.0
+        ),
         cache_dir=_str_field(section, "cache_dir", where, "data/cache"),
         request_timeout_s=_number_field(
             section, "request_timeout_s", where, 30.0, exclusive_min=0.0
@@ -611,12 +624,8 @@ def _parse_ranking(root: Mapping[str, Any]) -> RankingConfig:
     where = "ranking"
     section = _section(root, where, "")
     _check_keys(section, _RANKING_KEYS, where)
-    target_day = _str_field(section, "target_day", where, "last")
-    if not _RANKING_TARGET.match(target_day):
-        _fail(
-            f"{where}.target_day",
-            f"формат {target_day!r} не поддержан; ожидается last, +Nd или date:ГГГГ-ММ-ДД",
-        )
+    target_day = _str_field(section, "target_day", where, DEFAULT_TARGET_DAY)
+    _check_target_day(target_day, f"{where}.target_day")
     return RankingConfig(
         target_day=target_day,
         exclude_thawing=_bool_field(section, "exclude_thawing", where, False),
@@ -624,15 +633,27 @@ def _parse_ranking(root: Mapping[str, Any]) -> RankingConfig:
     )
 
 
+def _check_target_day(value: str, where: str) -> None:
+    """Проверить ``ranking.target_day`` разбором ранжирования: правило живёт в нём (FR-24)."""
+    try:
+        TargetDay.parse(value)
+    except RankingError as error:
+        _fail(where, str(error))
+
+
 _SAFETY_KEYS: frozenset[str] = frozenset({"min_ice_m", "comfortable_ice_m"})
 
 
 @dataclass(frozen=True)
 class SafetyConfig:
-    """Раздел ``safety``: пороги толщины льда для предупреждений (FR-39)."""
+    """Раздел ``safety``: пороги толщины льда для предупреждений (FR-39).
 
-    min_ice_m: float = 0.07
-    comfortable_ice_m: float = 0.10
+    Значения по умолчанию берутся из :mod:`iceradar.ranking`: там они и применяются
+    (фильтр FR-25), поэтому источник чисел один.
+    """
+
+    min_ice_m: float = DEFAULT_MIN_ICE_M
+    comfortable_ice_m: float = DEFAULT_COMFORTABLE_ICE_M
 
 
 def _parse_safety(root: Mapping[str, Any]) -> SafetyConfig:
@@ -640,8 +661,10 @@ def _parse_safety(root: Mapping[str, Any]) -> SafetyConfig:
     where = "safety"
     section = _section(root, where, "")
     _check_keys(section, _SAFETY_KEYS, where)
-    min_ice_m = _number_field(section, "min_ice_m", where, 0.07, exclusive_min=0.0)
-    comfortable_ice_m = _number_field(section, "comfortable_ice_m", where, 0.10, exclusive_min=0.0)
+    min_ice_m = _number_field(section, "min_ice_m", where, DEFAULT_MIN_ICE_M, exclusive_min=0.0)
+    comfortable_ice_m = _number_field(
+        section, "comfortable_ice_m", where, DEFAULT_COMFORTABLE_ICE_M, exclusive_min=0.0
+    )
     if comfortable_ice_m < min_ice_m:
         _fail(
             f"{where}.comfortable_ice_m",
@@ -657,6 +680,14 @@ class Thresholds:
     min_ice_m: float
     comfortable_ice_m: float
     snow_max_m: float
+
+    def ranking(self) -> RankingThresholds:
+        """Пороги в том виде, который принимает ранжирование (ICE-42, FR-23, FR-25)."""
+        return RankingThresholds(
+            min_ice_m=self.min_ice_m,
+            comfortable_ice_m=self.comfortable_ice_m,
+            snow_max_m=self.snow_max_m,
+        )
 
 
 #: Ключи порогов, которые локация может переопределить (1.6, ICE-34).
@@ -1164,6 +1195,21 @@ class Config:
     def melt_params(self) -> MeltParams:
         """Параметры таяния из раздела ``melt`` (1.8.D)."""
         return self.melt.params()
+
+    def ranking_params(self) -> RankingParams:
+        """Параметры ранжирования: ``ranking`` + покрытие + ``snow.cutoff`` (FR-23…FR-25).
+
+        Порогов толщины здесь нет: они задаются по локации
+        (:meth:`Thresholds.ranking`, ICE-34), а в этом объекте — только то, что
+        одинаково для всего прогона (1.4.E).
+        """
+        return RankingParams(
+            target_day=self.ranking.target_day,
+            exclude_thawing=self.ranking.exclude_thawing,
+            exclude_above_zero=self.ranking.exclude_above_zero,
+            min_coverage=self.data.min_coverage,
+            snow_cutoff=self.snow.cutoff,
+        )
 
     def model(self, *, with_melt: bool = False) -> IceModel:
         """Собрать модель: ``general.model`` + ``models.<имя>`` (+ ``melt``, 1.8.D).

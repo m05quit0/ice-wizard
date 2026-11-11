@@ -1,0 +1,426 @@
+"""Проверки ранжирования водоёмов (1.4.E, FR-24…FR-27).
+
+Ранжирование — последний шаг конвейера 1.8.F перед отчётом: оно выбирает целевой
+момент (FR-24), отбрасывает непригодные локации вместе с причиной (FR-25), а
+остальные ставит по толщине льда с предсказуемыми тай-брейкерами (FR-26) и
+готовит данные для таблицы отчёта (FR-27). Ряды для проверок считает тот же
+интегратор, что и в прогоне, — ранжирование проверяется на настоящих состояниях,
+а не на выдуманных числах.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from iceradar.models.base import IceState
+from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
+from iceradar.ranking import (
+    EXCLUSION_COVERAGE_LOW,
+    EXCLUSION_ICE_BELOW_MIN,
+    EXCLUSION_NO_DATA,
+    EXCLUSION_NO_ICE,
+    EXCLUSION_THAW_IN_FORECAST,
+    EXCLUSION_THAWING_NOW,
+    SNOW_BLOCKED,
+    WARNING_ICE_BELOW_COMFORTABLE,
+    WARNING_MELT_24H,
+    WARNING_THAW_IN_FORECAST,
+    RankingEntry,
+    RankingError,
+    RankingInput,
+    RankingParams,
+    RankingStatus,
+    RankingThresholds,
+    TargetDay,
+    TargetKind,
+    rank_locations,
+    sort_key,
+    target_index,
+)
+from iceradar.snow import SnowParams
+from iceradar.state import integrate
+from iceradar.units import m_to_cm
+
+UTC = timezone.utc
+START = datetime(2025, 1, 1, tzinfo=UTC)
+ARCHIVE_HOURS = 168  #: неделя архива
+FORECAST_HOURS = 96  #: четверо суток прогноза
+FROST_C = -10.0
+
+
+def _hour(index: int, temp_c: float | None, snowfall_kg_m2: float = 0.0) -> HourlyPoint:
+    """Час ряда от :data:`START` с шагом 1 ч: 3 м/с и половина неба, как в 1.8.D."""
+    return HourlyPoint(
+        time_utc=START + timedelta(hours=index),
+        temp_c=temp_c,
+        wind_ms=3.0,
+        cloud_fraction=0.5,
+        snowfall_kg_m2=snowfall_kg_m2 if snowfall_kg_m2 > 0.0 else None,
+    )
+
+
+def _run(
+    *,
+    location_id: str = "lake-x",
+    name: str = "Озеро X",
+    temps: Sequence[float | None] | None = None,
+    hours: int = ARCHIVE_HOURS + FORECAST_HOURS,
+    temp_c: float = FROST_C,
+    snowfall_kg_m2: float = 0.0,
+    h_ice_m: float = 0.10,
+    forecast_from_hour: int | None = ARCHIVE_HOURS,
+    min_ice_m: float = 0.07,
+    comfortable_ice_m: float = 0.10,
+    snow_max_m: float = 0.05,
+    hazards: tuple[str, ...] = (),
+) -> RankingInput:
+    """Прогон локации так, как его собирает конвейер 1.8.F: ряд → интегратор → пороги."""
+    if temps is None:
+        temps = [temp_c] * hours
+    points = [_hour(index, temp, snowfall_kg_m2) for index, temp in enumerate(temps)]
+    series = HourlySeries.from_points(points, source="тест", kind=SeriesKind.MERGED)
+    states = integrate(
+        series.to_forcing(), model="energy", init_state=IceState(h_ice_m=h_ice_m), snow=SnowParams()
+    )
+    return RankingInput(
+        location_id=location_id,
+        name=name,
+        series=series,
+        states=states,
+        thresholds=RankingThresholds(
+            min_ice_m=min_ice_m, comfortable_ice_m=comfortable_ice_m, snow_max_m=snow_max_m
+        ),
+        hazards=hazards,
+        forecast_from=(
+            None if forecast_from_hour is None else START + timedelta(hours=forecast_from_hour)
+        ),
+    )
+
+
+def _entry(
+    location_id: str = "lake",
+    h_ice_m: float = 0.10,
+    m_snow_kg_m2: float = 0.0,
+    atdd_c_day: float = 0.0,
+    frost_hours: int = 10,
+    hazards: tuple[str, ...] = (),
+) -> RankingEntry:
+    """Готовая строка рейтинга: поля тай-брейкеров FR-26 задаются напрямую."""
+    return RankingEntry(
+        location_id=location_id,
+        name="Озеро",
+        status=RankingStatus.OK,
+        h_ice_m=h_ice_m,
+        target_index=0,
+        target_time=START,
+        m_snow_kg_m2=m_snow_kg_m2,
+        atdd_c_day=atdd_c_day,
+        frost_hours=frost_hours,
+        hazards=hazards,
+    )
+
+
+# --- Целевой момент (FR-24) ---------------------------------------------------
+
+
+def test_target_last_is_end_of_series() -> None:
+    """``last`` — последний час ряда: толщина берётся в нём (FR-24)."""
+    item = _run()
+    result = rank_locations([item])
+    entry = result.best
+    assert entry is not None
+    assert entry.target_index == item.states.steps - 1
+    assert entry.target_time == START + timedelta(hours=ARCHIVE_HOURS + FORECAST_HOURS - 1)
+    assert entry.h_ice_m == pytest.approx(item.states.h_ice_m)
+    assert entry.status is RankingStatus.OK
+    assert entry.rank == 1
+
+
+def test_target_offset_counts_from_forecast_start() -> None:
+    """``+Nd`` отсчитывается от начала прогноза, а не от начала ряда (FR-24)."""
+    result = rank_locations([_run()], params=RankingParams(target_day="+3d"))
+    entry = result.best
+    assert entry is not None
+    assert entry.target_index == ARCHIVE_HOURS + 3 * 24
+    assert entry.target_time == START + timedelta(hours=ARCHIVE_HOURS + 3 * 24)
+    assert result.target_day == "+3d"
+
+
+def test_target_offset_beyond_forecast_keeps_last_hour() -> None:
+    """Короткий прогноз не уводит целевой момент за ряд: берётся последний час (FR-24)."""
+    hours = _run(hours=192).series.points
+    forecast_from = START + timedelta(hours=ARCHIVE_HOURS)
+    assert target_index(hours, "+3d", forecast_from=forecast_from) == 191
+
+
+def test_target_date_uses_last_hour_of_utc_day() -> None:
+    """``date:ДАТА`` — последний час этих суток UTC (FR-24)."""
+    result = rank_locations([_run()], params=RankingParams(target_day="date:2025-01-05"))
+    entry = result.best
+    assert entry is not None
+    assert entry.target_time == datetime(2025, 1, 5, 23, tzinfo=UTC)
+    assert entry.target_index == 5 * 24 - 1
+
+
+def test_target_date_outside_series_is_error() -> None:
+    """Даты нет в ряду — ошибка настроек с покрытым интервалом, а не «нет данных» (FR-24)."""
+    with pytest.raises(RankingError, match="нет часов за"):
+        rank_locations([_run()], params=RankingParams(target_day="date:2025-03-01"))
+
+
+def test_target_index_rejects_empty_series() -> None:
+    """Пустой ряд: целевой момент не определить."""
+    with pytest.raises(RankingError, match="ряд пуст"):
+        target_index([], "last")
+
+
+def test_parse_target_day() -> None:
+    """Разбор ``ranking.target_day``: три вида записи, остальное — ошибка (FR-24)."""
+    assert TargetDay.parse("last") == TargetDay(TargetKind.LAST)
+    assert TargetDay.parse("+3d") == TargetDay(TargetKind.OFFSET, days=3)
+    assert TargetDay.parse("date:2025-01-05").day == date(2025, 1, 5)
+    assert str(TargetDay.parse("+3d")) == "+3d"
+    assert str(TargetDay.parse("date:2025-01-05")) == "date:2025-01-05"
+    assert str(TargetDay.parse(" last ")) == "last"
+    for bad in ("3d", "+d", "tomorrow", "2025-01-05", "date:2025-1-5", "date:2025-02-30"):
+        with pytest.raises(RankingError, match="формат"):
+            TargetDay.parse(bad)
+
+
+def test_params_validate_target_and_cutoff() -> None:
+    """Параметры проверяются при сборке: целевой день и поведение отсечки снега (FR-23…FR-25)."""
+    with pytest.raises(RankingError, match="формат"):
+        RankingParams(target_day="3d")
+    with pytest.raises(RankingError, match=r"snow\.cutoff"):
+        RankingParams(snow_cutoff="skip")
+    assert RankingParams(target_day="+2d").target == TargetDay(TargetKind.OFFSET, days=2)
+    assert RankingParams(snow_cutoff="flag").snow_cutoff == "flag"
+
+
+# --- Жёсткие фильтры (FR-25) --------------------------------------------------
+
+
+def test_thin_ice_is_excluded_with_reason() -> None:
+    """Толщина ниже ``safety.min_ice_m`` — вне рейтинга, с причиной в сантиметрах (FR-25)."""
+    result = rank_locations(
+        [
+            _run(
+                location_id="thin",
+                name="Озеро X",
+                hours=12,
+                h_ice_m=0.03,
+                min_ice_m=0.10,
+                comfortable_ice_m=0.15,
+            ),
+            _run(
+                location_id="solid",
+                name="Озеро Y",
+                hours=12,
+                h_ice_m=0.12,
+                min_ice_m=0.10,
+                comfortable_ice_m=0.15,
+            ),
+        ]
+    )
+    assert [entry.location_id for entry in result.ranked] == ["solid"]
+    thin = result.excluded[0]
+    assert thin.status is RankingStatus.EXCLUDED
+    assert thin.rank is None
+    assert thin.exclusion is not None
+    assert thin.exclusion.code == EXCLUSION_ICE_BELOW_MIN
+    assert f"{m_to_cm(thin.h_ice_m):.1f} см" in thin.exclusion.text
+    assert "порога 10.0 см" in thin.exclusion.text
+    assert result.exclusion_lines == (f"Озеро X — {thin.exclusion.text}",)
+
+
+def test_ice_below_comfortable_is_warning() -> None:
+    """Лёд выше безопасного порога, но ниже комфортного — предупреждение, не исключение (FR-39)."""
+    item = _run(hours=12, h_ice_m=0.12, min_ice_m=0.10, comfortable_ice_m=0.15)
+    entry = rank_locations([item]).best
+    assert entry is not None
+    assert entry.status is RankingStatus.WARN
+    assert entry.rank == 1
+    assert [note.code for note in entry.warnings] == [WARNING_ICE_BELOW_COMFORTABLE]
+    assert "ниже комфорта" in entry.warnings[0].text
+
+
+def test_no_ice_is_excluded() -> None:
+    """Льда к целевому моменту нет: отдельная причина, а не «тонкий лёд» (FR-25)."""
+    result = rank_locations([_run(temps=[5.0] * 24, h_ice_m=0.0)])
+    assert result.ranked == ()
+    entry = result.excluded[0]
+    assert entry.h_ice_m == pytest.approx(0.0)
+    assert [note.code for note in entry.exclusions] == [EXCLUSION_NO_ICE]
+
+
+def test_coverage_below_minimum_is_excluded() -> None:
+    """Покрытие ряда ниже ``data.min_coverage`` — исключение с долей в тексте (FR-25)."""
+    temps: list[float | None] = [None if 6 <= index < 12 else FROST_C for index in range(24)]
+    result = rank_locations([_run(temps=temps)])
+    entry = result.excluded[0]
+    assert entry.exclusion is not None
+    assert entry.exclusion.code == EXCLUSION_COVERAGE_LOW
+    assert entry.coverage == pytest.approx(0.75)
+    assert "75%" in entry.exclusion.text
+    assert "90%" in entry.exclusion.text
+
+
+def test_snow_cutoff_exclude_and_flag() -> None:
+    """Снег глубже отсечки: ``exclude`` — вне рейтинга, ``flag`` — только пометка (FR-23, FR-25)."""
+    item = _run(location_id="snowy", name="Снежное", hours=48, snowfall_kg_m2=0.5)
+    assert item.states.max_h_snow_m > item.thresholds.snow_max_m
+
+    excluded = rank_locations([item]).excluded
+    assert [entry.location_id for entry in excluded] == ["snowy"]
+    assert excluded[0].exclusion is not None
+    assert excluded[0].exclusion.code == SNOW_BLOCKED
+
+    flagged = rank_locations([item], params=RankingParams(snow_cutoff="flag"))
+    entry = flagged.best
+    assert entry is not None
+    assert entry.status is RankingStatus.WARN
+    assert SNOW_BLOCKED in [note.code for note in entry.warnings]
+    assert flagged.warning_lines == (f"Снежное: {entry.warnings[0].text}",)
+
+
+def test_thawing_in_last_24h_is_warning_or_exclusion() -> None:
+    """Таяние за последние сутки: предупреждение, а с ``exclude_thawing`` — исключение (FR-25)."""
+    item = _run(temps=[FROST_C] * 48 + [5.0] * 24)
+    entry = rank_locations([item]).best
+    assert entry is not None
+    assert entry.status is RankingStatus.WARN
+    assert WARNING_MELT_24H in [note.code for note in entry.warnings]
+
+    excluded = rank_locations([item], params=RankingParams(exclude_thawing=True)).excluded
+    assert excluded[0].exclusion is not None
+    assert excluded[0].exclusion.code == EXCLUSION_THAWING_NOW
+
+
+def test_above_zero_in_forecast_is_warning_or_exclusion() -> None:
+    """Оттепель в окне: предупреждение, а с ``exclude_above_zero`` — исключение (FR-25, FR-39)."""
+    item = _run(hours=48, temp_c=0.5)
+    entry = rank_locations([item]).best
+    assert entry is not None
+    assert entry.h_ice_m >= item.thresholds.min_ice_m
+    assert entry.status is RankingStatus.WARN
+    assert [note.code for note in entry.warnings] == [WARNING_THAW_IN_FORECAST]
+
+    excluded = rank_locations([item], params=RankingParams(exclude_above_zero=True)).excluded
+    assert excluded[0].exclusion is not None
+    assert excluded[0].exclusion.code == EXCLUSION_THAW_IN_FORECAST
+
+
+def test_no_data_is_excluded() -> None:
+    """Данных нет вовсе — исключение с причиной, а не падение прогона (FR-25)."""
+    result = rank_locations([_run(hours=0)])
+    assert result.ranked == ()
+    assert result.best is None
+    assert result.warning_lines == ()
+    entry = result.excluded[0]
+    assert entry.status is RankingStatus.EXCLUDED
+    assert entry.target_time is None
+    assert entry.exclusion is not None
+    assert entry.exclusion.code == EXCLUSION_NO_DATA
+
+
+def test_input_series_and_states_must_align() -> None:
+    """Ряды данных и состояний обязаны совпадать по индексам: иначе целевой час — чужой."""
+    item = _run(hours=24)
+    short = integrate(
+        item.series.to_forcing()[:12], model="energy", init_state=IceState(h_ice_m=0.10)
+    )
+    with pytest.raises(RankingError, match="совпадать"):
+        RankingInput(location_id="x", name="Озеро X", series=item.series, states=short)
+
+
+# --- Сортировка (FR-26) -------------------------------------------------------
+
+
+def test_rank_order_is_by_ice_thickness() -> None:
+    """Толщина льда — первый ключ порядка: толще лёд — выше место (FR-26)."""
+    result = rank_locations(
+        [
+            _run(location_id="thin", name="Тонкое", hours=48, h_ice_m=0.08),
+            _run(location_id="thick", name="Толстое", hours=48, h_ice_m=0.14),
+            _run(location_id="middle", name="Среднее", hours=48, h_ice_m=0.11),
+        ]
+    )
+    assert [entry.location_id for entry in result.ranked] == ["thick", "middle", "thin"]
+    assert [entry.rank for entry in result.ranked] == [1, 2, 3]
+    assert result.best is not None
+    assert result.best.rank == 1
+
+
+def test_sort_key_tie_breakers() -> None:
+    """Тай-брейкеры FR-26 по порядку: снег, ATDD, морозные часы, ``hazards``, ``id``."""
+    assert sort_key(_entry(h_ice_m=0.12)) < sort_key(_entry(h_ice_m=0.10))
+    assert sort_key(_entry(m_snow_kg_m2=1.0)) < sort_key(_entry(m_snow_kg_m2=5.0))
+    assert sort_key(_entry(atdd_c_day=0.5)) < sort_key(_entry(atdd_c_day=3.0))
+    assert sort_key(_entry(frost_hours=20)) < sort_key(_entry(frost_hours=2))
+    assert sort_key(_entry()) < sort_key(_entry(hazards=("родники",)))
+    assert sort_key(_entry(location_id="a-lake")) < sort_key(_entry(location_id="b-lake"))
+
+
+def test_hazards_tie_breaker_in_run() -> None:
+    """При равном льде выше идёт локация без риск-флагов ``hazards`` (FR-26)."""
+    result = rank_locations(
+        [
+            _run(location_id="risky", name="Родниковое", hours=48, hazards=("родники",)),
+            _run(location_id="clean", name="Чистое", hours=48),
+        ]
+    )
+    assert [entry.location_id for entry in result.ranked] == ["clean", "risky"]
+    assert result.ranked[0].h_ice_m == pytest.approx(result.ranked[1].h_ice_m)
+    assert result.ranked[1].hazards == ("родники",)
+
+
+def test_full_tie_keeps_stable_order() -> None:
+    """Полное равенство — порядок по ``location_id``: прогон воспроизводим (NFR-8)."""
+    result = rank_locations([_run(location_id="b-lake"), _run(location_id="a-lake")])
+    assert [entry.location_id for entry in result.ranked] == ["a-lake", "b-lake"]
+
+
+def test_excluded_locations_keep_input_order_after_ranking() -> None:
+    """Отчёт печатает рейтинг, а исключённые — после него, в порядке конфигурации (1.10)."""
+    solid = _run(location_id="solid", name="Озеро Y", hours=12, h_ice_m=0.12)
+    thin = _run(location_id="thin", name="Озеро X", hours=12, h_ice_m=0.03, min_ice_m=0.10)
+    result = rank_locations([thin, solid])
+    assert [entry.location_id for entry in result.entries] == ["solid", "thin"]
+    assert [entry.rank for entry in result.ranked] == [1]
+    assert not result.excluded[0].is_ranked
+
+
+# --- Целевое окно и данные отчёта (FR-23, FR-26, FR-27) -----------------------
+
+
+def test_window_metrics_and_daily_ice() -> None:
+    """ATDD и суточная разбивка — по прогнозу, прирост — за последние сутки (FR-26, FR-27)."""
+    item = _run()
+    entry = rank_locations([item]).best
+    assert entry is not None
+    assert entry.atdd_c_day == pytest.approx(0.0)
+    assert entry.frost_hours == FORECAST_HOURS
+    assert entry.dh_24h_m == pytest.approx(
+        entry.h_ice_m - item.states.points[entry.target_index - 24].h_ice_m
+    )
+    assert entry.dh_24h_m is not None and entry.dh_24h_m > 0.0
+    assert len(entry.h_ice_daily_m) == FORECAST_HOURS // 24
+    assert entry.ice_on(date(2025, 1, 8)) is not None
+    assert entry.ice_on(date(2025, 1, 1)) is None  # архив в целевое окно не входит
+    assert entry.h_ice_mm == pytest.approx(m_to_cm(entry.h_ice_m) * 10.0)
+    assert entry.m_snow_kg_m2 == pytest.approx(0.0)
+
+
+def test_forecast_from_narrows_the_target_window() -> None:
+    """Без начала прогноза окном считается весь ряд: оттепель архива тоже видна (FR-23, FR-26)."""
+    temps = [5.0] * 24 + [FROST_C] * 24
+    whole = rank_locations([_run(temps=temps, forecast_from_hour=None)]).best
+    forecast = rank_locations([_run(temps=temps, forecast_from_hour=24)]).best
+    assert whole is not None and forecast is not None
+    assert whole.atdd_c_day > 0.0
+    assert WARNING_THAW_IN_FORECAST in [note.code for note in whole.warnings]
+    assert forecast.atdd_c_day == pytest.approx(0.0)
+    assert forecast.warnings == ()
+    assert forecast.frost_hours == 24
