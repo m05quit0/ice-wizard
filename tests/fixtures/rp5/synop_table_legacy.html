@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<!--
+  tests/fixtures/rp5/synop_table_legacy.html
+
+  Выдержка ответа rp5.ru на POST страницы станции с полями ArchDate / pe (саму страницу
+  отдаёт перенаправление с archive.php?wmo_id=<ВМО>&lang=ru; таблица archiveTable).
+  Разметка повторяет вид страницы
+  станции ВМО 27612 тех дат (проверено 2026-11-05), значения наблюдений вымышлены: условия
+  rp5.ru запрещают перепубликацию данных (риск R-2), поэтому реальные строки в
+  репозиторий не попадают.
+
+  Это ПРЕЖНЯЯ разметка таблицы: дата суток печаталась отдельной строкой-заголовком
+  (colspan). К 2026-11-11 источник печатает дату в первой ячейке первой строки суток
+  (см. synop_table.html, ICE-68), поэтому здесь лежит вид, которого на живой странице
+  уже нет: выдержка держит разбор совместимым с обеими разметками.
+
+  Колонки оставлены только те, что нужны провайдеру (13 из 29), порядок — как на
+  странице; проверка состава колонок покрыта отдельным тестом.
+-->
+<html lang="ru">
+<body>
+<div id="divSynopArchive">
+<table width="100%" cellpadding="0" cellspacing="0" id="archiveTable">
+<thead>
+<tr>
+<th colspan="2" scope="col"><div class="brdDateLightArc forDate"><span class="dfs">Дата</span> / Местное время</div></th>
+<th id="t_archive_t" class="cl_hd">T</th>
+<th id="t_archive_dd" class="cl_hd">DD</th>
+<th id="t_archive_ff" class="cl_hd">Ff</th>
+<th id="t_archive_ff10" class="cl_hd">ff10</th>
+<th id="t_archive_ff3" class="cl_hd">ff3</th>
+<th id="t_archive_n" class="cl_hd">N</th>
+<th id="t_archive_ww" class="cl_hd">WW</th>
+<th id="t_archive_w1" class="cl_hd">W1</th>
+<th id="t_archive_w2" class="cl_hd">W2</th>
+<th id="t_archive_rrr" class="cl_hd">RRR</th>
+<th id="t_archive_tr" class="cl_hd">tR</th>
+<th id="t_archive_sss" class="cl_hd">sss</th>
+</tr>
+</thead>
+<tbody>
+<tr><td colspan="13">2024г. 2 ноября, суббота</td></tr>
+<tr><td>21</td><td>1.4&nbsp;35</td><td>Ветер, дующий с запада</td><td>Штиль</td><td>&nbsp;</td><td>&nbsp;</td><td>Облаков нет. Облаков нет. Облаков нет.</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>Осадков нет</td><td>0</td><td>&nbsp;</td></tr>
+<tr><td>18</td><td>0.9&nbsp;34</td><td>Ветер, дующий с юго-запада</td><td>Тихий ветер (1&nbsp;м/с) (4&nbsp;км/ч)</td><td>&nbsp;</td><td>&nbsp;</td><td>60&nbsp;%. 6&nbsp;/&nbsp;10 . 5&nbsp;окт</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>12</td><td>&nbsp;</td></tr>
+<tr><td>15</td><td>-1.1&nbsp;30</td><td>Ветер, дующий с северо-запада</td><td>Свежий ветер (11&nbsp;м/с) (40&nbsp;км/ч)</td><td>&nbsp;</td><td>&nbsp;</td><td>90&nbsp;или&nbsp;более, но не 100&nbsp;% 9&nbsp;/&nbsp;10 или более, но не 10&nbsp;/&nbsp;10 . 7&nbsp;окт или более, но не 8&nbsp;окт</td><td>Снег с перерывами слабый в срок наблюдения.</td><td>Снег.</td><td>Снег.</td><td>Следы осадков Следы осадков</td><td>12</td><td>&nbsp;</td></tr>
+<tr><td colspan="13">1 ноября, пятница</td></tr>
+<tr><td>21</td><td>-4.7&nbsp;24</td><td>Ветер, дующий с юга</td><td>Тихий ветер (1&nbsp;м/с) (4&nbsp;км/ч)</td><td>&nbsp;</td><td>11&nbsp;м/с 40&nbsp;км/ч 25&nbsp;миль/час</td><td>70&nbsp;–&nbsp;80&nbsp;%. 7&nbsp;/&nbsp;10&nbsp;–&nbsp;8&nbsp;/&nbsp;10 . 6&nbsp;окт</td><td>Дождь со снегом слабый в срок наблюдения.</td><td>Дождь.</td><td>Снег.</td><td>3.0&nbsp;0.12</td><td>12</td><td>1&nbsp;0.4</td></tr>
+<tr><td>18</td><td>-4.5&nbsp;24</td><td>Штиль, безветрие</td><td>Штиль</td><td>&nbsp;</td><td>&nbsp;</td><td>10&nbsp;% или менее, но не 0 1&nbsp;/&nbsp;10 или менее, но не 0&nbsp;окт</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>12</td><td>1&nbsp;0.4</td></tr>
+<tr><td>09</td><td>-2.4&nbsp;27</td><td>Ветер, дующий с востока</td><td>Тихий ветер (1&nbsp;м/с) (4&nbsp;км/ч)</td><td>&nbsp;</td><td>&nbsp;</td><td>40&nbsp;%. 4&nbsp;/&nbsp;10 . 3&nbsp;окты</td><td>Снежная крупа слабая в срок наблюдения.</td><td>Снег.</td><td>&nbsp;</td><td>12.0&nbsp;0.47</td><td>12</td><td>42&nbsp;16.5</td></tr>
+<tr><td colspan="13">31 октября, четверг</td></tr>
+<tr><td>21</td><td>0.6&nbsp;33</td><td>Ветер, дующий с северо-запада</td><td>Тихий ветер (1&nbsp;м/с) (4&nbsp;км/ч)</td><td>&nbsp;</td><td>&nbsp;</td><td>100&nbsp;%. 10&nbsp;/&nbsp;10 . 8&nbsp;окт</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>Осадков нет</td><td>12</td><td>42&nbsp;16.5</td></tr>
+<tr><td>15</td><td>3.2&nbsp;38</td><td>Ветер, дующий с запада</td><td>Тихий ветер (1&nbsp;м/с) (4&nbsp;км/ч)</td><td>&nbsp;</td><td>&nbsp;</td><td>20&nbsp;–&nbsp;30&nbsp;%. 2&nbsp;/&nbsp;10&nbsp;–&nbsp;3&nbsp;/&nbsp;10 . 1-2&nbsp;окты</td><td>Дождь (незамерзающий) неливневый.</td><td>Дождь.</td><td>&nbsp;</td><td>0.5&nbsp;0.02</td><td>12</td><td>&nbsp;</td></tr>
+</tbody>
+</table>
+</div>
+</body>
+</html>

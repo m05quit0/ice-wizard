@@ -1,20 +1,31 @@
 """Источник rp5.ru: архив наблюдений станции и прогноз по пункту (FR-06, FR-07, FR-10, FR-37).
 
-Способ получения архива установлен эмпирически 2026-11-05 (риск R-1). Кнопка
-«Выбрать в файл GZ (архив)» обращается к ``https://rp5.ru/responses/reFileSynop.php``
-(параметры ``wmo_id``, ``a_date1``, ``a_date2``, ``f_ed3``…``f_ed5``, ``f_pe``,
-``f_pe1``, ``lng_id``), но на автоматический запрос сервер отвечает
-``Error #FS001-0`` — файловая выгрузка закрыта. Поэтому архив берётся из
-**серверной таблицы** той же страницы станции:
+Способ получения архива установлен эмпирически 2026-11-05 и уточнён 2026-11-11 (риски R-1,
+R-9). Кнопка «Выбрать в файл GZ (архив)» обращается к
+``https://rp5.ru/responses/reFileSynop.php`` (параметры ``wmo_id``, ``a_date1``,
+``a_date2``, ``f_ed3``…``f_ed5``, ``f_pe``, ``f_pe1``, ``lng_id``), но на автоматический
+запрос сервер отвечает ``Error #FS001-0`` — файловая выгрузка закрыта. Поэтому архив
+берётся из **серверной таблицы** страницы станции:
 
-    POST https://rp5.ru/archive.php?wmo_id=<ВМО>&lang=ru
-    wmo_id=<ВМО>&ArchDate=<ДД.ММ.ГГГГ>&pe=<1|7|30>
+    GET  https://rp5.ru/archive.php?wmo_id=<ВМО>&lang=ru   # 301 → адрес страницы станции
+    POST <адрес страницы станции>
+    ArchDate=<ДД.ММ.ГГГГ>&pe=<1|7|30>
 
-``ArchDate`` — конец периода, ``pe`` — его длина в сутках (значения формы);
-ответ — страница с таблицей ``archiveTable``: сроки в **местном времени станции**
-и величины в единицах русского интерфейса: ``T`` (°C), ``DD``/``Ff``/``ff10``/``ff3``
-(м/с), ``N`` (проценты и октанты), ``RRR`` (мм за срок), ``sss`` (см),
-``WW``/``W1``/``W2`` (вид осадков) — это ровно состав FR-07.
+Номер ВМО rp5 перенаправляет на «человеческий» адрес страницы станции
+(``/Архив_погоды_в_Москве_(ВДНХ)``), а при перенаправлении тело POST теряется — 301 переводит
+запрос в GET. Поэтому период уходит на найденный адрес (``_archive_page``): без этого сервер
+не видит ни ``ArchDate``, ни ``pe`` и отдаёт всегда последние сутки вместо запрошенных — так
+архив «перестал работать» 2026-11-11 (ICE-68). ``ArchDate`` — конец периода, ``pe`` — его
+длина в сутках (значения формы); ответ — страница с таблицей ``archiveTable``: сроки в
+**местном времени станции** и величины в единицах русского интерфейса: ``T`` (°C),
+``DD``/``Ff``/``ff10``/``ff3`` (м/с), ``N`` (проценты и октанты), ``RRR`` (мм за срок),
+``sss`` (см), ``WW``/``W1``/``W2`` (вид осадков) — это ровно состав FR-07.
+
+Состав колонок и вид строк источник меняет без предупреждения (R-9): с 2026-11-11 дата суток
+стоит **первой ячейкой** первой строки суток (``rowspan``), и такая строка на одну ячейку
+длиннее заголовка, а до этого дата печаталась отдельной строкой-заголовком. Разбор держит оба
+вида (``_day_offset``); строка, которую к сетке сроков свести нельзя, пропускается, а не
+додумывается (P7).
 
 Приведение к внутреннему ряду: местное время станции → UTC (FR-06), величины — в
 СИ, пустая ячейка — пропуск, а не ноль (P7); несколько сроков одного часа
@@ -97,7 +108,7 @@ from .http import DEFAULT_RETRIES, DEFAULT_TIMEOUT_S, DEFAULT_USER_AGENT, Fetche
 #: Строка ``providers[].type`` для этого источника (ключ в реестре провайдеров).
 PROVIDER_TYPE = "rp5"
 
-#: Страница станции: таблица архива приходит в ответе на POST с полями формы.
+#: Страница архива по номеру ВМО: rp5 отвечает на неё 301 в адрес страницы станции.
 ARCHIVE_URL = "https://rp5.ru/archive.php"
 
 #: Значения поля ``pe`` (длина выборки в сутках) — как в форме страницы.
@@ -439,20 +450,30 @@ def _cells(row_html: str) -> list[str]:
     return [_text(raw) for raw in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row_html, re.S)]
 
 
-def _cell_reader(columns: Mapping[str, int], cells: Sequence[str]) -> Callable[[str], str]:
-    """Доступ к ячейке по имени колонки (``columns`` строится из заголовка таблицы)."""
+def _cell_reader(
+    columns: Mapping[str, int], cells: Sequence[str], offset: int = 0
+) -> Callable[[str], str]:
+    """Доступ к ячейке по имени колонки (``columns`` строится из заголовка таблицы).
+
+    ``offset`` сдвигает разметку строки: в живой разметке архива (2026-11-11) первая
+    ячейка первой строки суток — дата, и величины сдвинуты на одну ячейку вправо.
+    """
 
     def cell(name: str) -> str:
-        return cells[columns[name]]
+        return cells[columns[name] + offset]
 
     return cell
 
 
 def _observation(
-    moment: datetime, columns: Mapping[str, int], cells: Sequence[str]
+    moment: datetime,
+    columns: Mapping[str, int],
+    cells: Sequence[str],
+    *,
+    offset: int = 0,
 ) -> Rp5Observation:
     """Собрать наблюдение строки таблицы: величины в СИ, время — местное время станции."""
-    cell = _cell_reader(columns, cells)
+    cell = _cell_reader(columns, cells, offset)
     precip = parse_precipitation(cell("RRR"))
     kind = combine_precip_types(_classify_phrase(cell(name)) for name in ("WW", "W1", "W2"))
     return Rp5Observation(
@@ -466,15 +487,35 @@ def _observation(
     )
 
 
+def _day_offset(cells: Sequence[str], header: Sequence[str]) -> int | None:
+    """Смещение величин в строке таблицы: ``1`` — строка начинается датой, ``0`` — часом.
+
+    У rp5 две разметки одной и той же таблицы. До 2026-11-05 (проверено живой страницей)
+    дата печаталась **отдельной строкой-заголовком суток** (``colspan`` на всю ширину), а
+    строки сроков совпадали с заголовком колонок по числу ячеек: ``len(cells) == len(header)``.
+    Живая разметка 2026-11-11 (см. ICE-68): дата — первая ячейка первой строки суток
+    (``<td class="cl_dt" rowspan="8">``), поэтому такая строка **на одну ячейку длиннее**
+    заголовка и величины сдвинуты вправо. Разметка выбирается по числу ячеек, а строка
+    первого вида без даты не пускается дальше: домысливать дату нельзя (P7).
+    """
+    if len(cells) == len(header) + 1:
+        return 1 if _DAY_HEADER.search(cells[0]) is not None else None
+    if len(cells) == len(header):
+        return 0
+    return None
+
+
 def parse_archive_table(
     html: str, *, timezone: tzinfo, default_year: int | None = None
 ) -> tuple[Rp5Observation, ...]:
     """Разобрать таблицу ``archiveTable`` в наблюдения (время — местное время станции).
 
-    Первая строка таблицы — заголовок колонок, строки с одной ячейкой — заголовки
-    суток, остальные строки — сроки: первая ячейка — час, величины — по колонкам
-    (``T``, ``Ff``, ``N``, ``WW``/``W1``/``W2``, ``RRR``, ``sss``). Строки, не
-    сводящиеся к сетке сроков (служебные и «рваные»), пропускаются, а не
+    Первая строка таблицы — заголовок колонок, дальше идут сроки: величины берутся по
+    именам колонок (``T``, ``Ff``, ``N``, ``WW``/``W1``/``W2``, ``RRR``, ``sss``), а дата
+    суток — либо из отдельной строки-заголовка (первая ячейка, ``colspan``: так было до
+    2026-11-05), либо из первой ячейки первой строки суток (живая разметка 2026-11-11,
+    ICE-68); в обоих случаях год печатается только при его смене и наследуется дальше.
+    Строки, не сводящиеся к сетке сроков (служебные и «рваные»), пропускаются, а не
     додумываются (P7); полное отсутствие сроков — :class:`NoDataError`.
     """
     rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", _table_block(html), re.S)
@@ -501,13 +542,19 @@ def parse_archive_table(
             day = parse_day_header(cells[0], year=year)
             year = day.year
             continue
-        if day is None or len(cells) != len(header):
+        offset = _day_offset(cells, header)
+        if offset is None:
             continue
-        hour_match = _HOUR.match(cells[0])
+        if offset:
+            day = parse_day_header(cells[0], year=year)
+            year = day.year
+        if day is None:
+            continue
+        hour_match = _HOUR.match(cells[offset])
         if hour_match is None:
             continue
         moment = datetime.combine(day, time(hour=int(hour_match.group(1)))).replace(tzinfo=timezone)
-        observations.append(_observation(moment, columns, cells))
+        observations.append(_observation(moment, columns, cells, offset=offset))
     if not observations:
         raise NoDataError("в таблице rp5 нет ни одного срока наблюдений за запрошенный период")
     return tuple(observations)
@@ -959,7 +1006,9 @@ class Rp5Provider:
     Сеть — только через :class:`~iceradar.providers.http.Fetcher` (в тестах он
     подменяется), сам класс остаётся разбором и арифметикой. Зона станции
     (``timezone``) нужна потому, что таблицы источника в местном времени; по умолчанию
-    передаётся общий пояс конфигурации (``general.timezone``). Прогноз берётся со
+    передаётся общий пояс конфигурации (``general.timezone``). Архив берётся по номеру
+    станции ВМО: rp5 перенаправляет его на страницу станции, а период выборки страница
+    принимает полями формы ``ArchDate`` / ``pe`` (``_archive_page``). Прогноз берётся со
     страницы пункта: ``page`` — её имя у rp5 (``options.rp5_page``, ``Погода_в_Москве_(ВДНХ)``),
     ``town_id`` — номер пункта из ссылки «XML» его страницы (``options.town_id``), ей
     название пункта не нужно вовсе, либо ``settlement`` — название пункта, из которого имя
@@ -1008,6 +1057,8 @@ class Rp5Provider:
             if fetcher is not None
             else Fetcher(timeout_s=timeout_s, retries=retries, user_agent=user_agent)
         )
+        #: Адрес страницы архива по номеру станции: находится перенаправлением и не меняется.
+        self._archive_pages: dict[str, str] = {}
 
     def fetch_archive(self, point: ProviderPoint, t_from: datetime, t_to: datetime) -> HourlySeries:
         """Архив наблюдений станции за интервал ``[t_from, t_to]`` в СИ и UTC (FR-06)."""
@@ -1111,12 +1162,38 @@ class Rp5Provider:
         return self._fetcher.text("GET", url, headers=dict(REQUEST_HEADERS), encoding="utf-8")
 
     def _fetch_table(self, station: str, period_end: date, days: int) -> str:
-        """Скачать страницу архива с таблицей за период, оканчивающийся ``period_end``."""
-        url = f"{ARCHIVE_URL}?wmo_id={station}&lang={self.language}"
-        data = {"wmo_id": station, "ArchDate": period_end.strftime("%d.%m.%Y"), "pe": str(days)}
+        """Скачать страницу архива с таблицей за период, оканчивающийся ``period_end``.
+
+        Запрос идёт на страницу станции (``_archive_page``): поля формы — ``ArchDate``
+        (конечная дата периода) и ``pe`` (длина выборки в сутках: 1, 7 или 30).
+        """
+        url = self._archive_page(station)
+        data = {"ArchDate": period_end.strftime("%d.%m.%Y"), "pe": str(days)}
         headers = dict(REQUEST_HEADERS)
         headers["Referer"] = url
         return self._fetcher.text("POST", url, data=data, headers=headers, encoding="utf-8")
+
+    def _archive_page(self, station: str) -> str:
+        """Адрес страницы архива станции: по номеру ВМО rp5 перенаправляет на её страницу.
+
+        ``archive.php?wmo_id=…`` отвечает 301 в «человеческий» адрес страницы станции
+        (``/Архив_погоды_в_Москве_(ВДНХ)``), а при перенаправлении тело POST теряется (301
+        переводит запрос в GET) — поэтому выборку периода надо отправлять уже на найденный
+        адрес: поля формы ``ArchDate`` и ``pe`` принимает сама страница станции (проверено
+        живой страницей 2026-11-11: она отдаёт ровно запрошенные сутки). Адрес станции не
+        меняется, поэтому он запоминается на время работы источника — лишних обращений нет
+        (R-7). Если перенаправления нет (например, номера ВМО не существует), остаётся
+        исходный адрес: ответ без таблицы архива превратится в понятную ошибку разбора.
+        """
+        cached = self._archive_pages.get(station)
+        if cached is not None:
+            return cached
+        url = f"{ARCHIVE_URL}?wmo_id={station}&lang={self.language}"
+        headers = dict(REQUEST_HEADERS)
+        headers["Referer"] = url
+        page = self._fetcher.request("GET", url, headers=headers).url or url
+        self._archive_pages[station] = page
+        return page
 
 
 def _optional_str(value: object) -> str | None:

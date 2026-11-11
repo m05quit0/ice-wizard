@@ -69,8 +69,18 @@ UTC = timezone.utc
 #: Зона станции в тестах — фиксированный сдвиг: база зон IANA есть не везде.
 MSK = timezone(timedelta(hours=3), "MSK")
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rp5" / "synop_table.html"
+LEGACY_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rp5" / "synop_table_legacy.html"
 FORECAST_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rp5" / "forecast_table.html"
 EXAMPLE_CONFIG = Path(__file__).resolve().parent.parent / "config.example.yaml"
+
+#: Адрес страницы архива по номеру ВМО: rp5 отвечает на него 301 в адрес страницы станции.
+ARCHIVE_URL = "https://rp5.ru/archive.php?wmo_id=27612&lang=ru"
+#: Куда этот адрес перенаправляет (проверено живой страницей 2026-11-11): сюда и уходит
+#: запрос периода — при перенаправлении тело POST теряется, и выборка не доходит.
+STATION_PAGE_URL = (
+    "https://rp5.ru/%D0%90%D1%80%D1%85%D0%B8%D0%B2_%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D1%8B_"
+    "%D0%B2_%D0%9C%D0%BE%D1%81%D0%BA%D0%B2%D0%B5_(%D0%92%D0%94%D0%9D%D0%A5)"
+)
 
 #: Текущие сутки прогноза в тестах: подписи суток rp5 печатает без года.
 FORECAST_TODAY = date(2026, 2, 9)
@@ -116,13 +126,24 @@ COLUMNS: tuple[str, ...] = (
 )
 
 
-def _fixture() -> str:
-    """Разметка страницы станции из фикстуры (значения вымышлены, структура — с живой)."""
-    return FIXTURE.read_text(encoding="utf-8")
+def _fixture(*, legacy: bool = False) -> str:
+    """Разметка страницы станции из фикстуры (значения вымышлены, структура — с живой).
+
+    ``legacy`` берёт ту же выдержку в прежней разметке таблицы (дата — отдельной
+    строкой-заголовком суток): источник сменил её к 2026-11-11 (ICE-68), и обе разметки
+    должны давать один и тот же ряд.
+    """
+    return (LEGACY_FIXTURE if legacy else FIXTURE).read_text(encoding="utf-8")
 
 
-def _table(ww: str = "&nbsp;", *, t: str = "1.0 33", n: str = "100 %. 10 / 10") -> str:
-    """Мини-таблица rp5 с одним сроком: удобно проверять разбор отдельной подписи."""
+def _table(
+    ww: str = "&nbsp;", *, t: str = "1.0 33", n: str = "100 %. 10 / 10", live: bool = False
+) -> str:
+    """Мини-таблица rp5 с одним сроком: удобно проверять разбор отдельной подписи.
+
+    ``live`` собирает её в живой разметке архива (проверено 2026-11-11): дата суток — первая
+    ячейка первой строки суток, поэтому строка срока длиннее заголовка на одну ячейку (ICE-68).
+    """
     cells = [
         "21",
         t,
@@ -139,28 +160,33 @@ def _table(ww: str = "&nbsp;", *, t: str = "1.0 33", n: str = "100 %. 10 / 10") 
         "&nbsp;",
     ]
     body = "".join(f"<td>{cell}</td>" for cell in cells)
-    head = "".join(f"<th>{cell}</th>" for cell in COLUMNS)
-    return (
-        '<table id="archiveTable"><thead><tr>'
-        f"{head}"
-        "</tr></thead><tbody>"
-        '<tr><td colspan="13">2024г. 1 ноября, пятница</td></tr>'
-        f"<tr>{body}</tr>"
-        "</tbody></table>"
-    )
+    if live:
+        head = f'<th colspan="2">{COLUMNS[0]}</th>' + "".join(
+            f"<th>{name}</th>" for name in COLUMNS[1:]
+        )
+        rows = f'<tr><td class="cl_dt" rowspan="1">2024г. 1 ноября, пятница</td>{body}</tr>'
+    else:
+        head = "".join(f"<th>{cell}</th>" for cell in COLUMNS)
+        rows = f'<tr><td colspan="13">2024г. 1 ноября, пятница</td></tr><tr>{body}</tr>'
+    return f'<table id="archiveTable"><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>'
 
 
-def _observations() -> tuple[Rp5Observation, ...]:
+def _observations(*, legacy: bool = False) -> tuple[Rp5Observation, ...]:
     """Наблюдения из фикстуры: время — местное время станции (MSK)."""
-    return parse_archive_table(_fixture(), timezone=MSK)
+    return parse_archive_table(_fixture(legacy=legacy), timezone=MSK)
 
 
 class _FakeSession:
-    """Подмена HTTP-сессии: отдаёт заданное тело и запоминает вызовы (сеть не нужна)."""
+    """Подмена HTTP-сессии: отдаёт заданное тело и запоминает вызовы (сеть не нужна).
 
-    def __init__(self, body: str, *, status: int = 200) -> None:
+    ``final_url`` — адрес, на который «переехал» запрос (как у ``requests`` после 301):
+    так проверяется, что период уходит на страницу станции, а не на ``archive.php``.
+    """
+
+    def __init__(self, body: str, *, status: int = 200, final_url: str | None = None) -> None:
         self.body = body
         self.status = status
+        self.final_url = final_url
         self.calls: list[dict[str, object]] = []
 
     def request(
@@ -186,7 +212,7 @@ class _FakeSession:
         )
         response = requests.Response()
         response.status_code = self.status
-        response.url = url
+        response.url = self.final_url or url
         response.reason = "OK"
         response.encoding = "utf-8"
         response._content = self.body.encode("utf-8")
@@ -196,7 +222,7 @@ class _FakeSession:
 
 def _provider() -> tuple[Rp5Provider, _FakeSession]:
     """Источник с подменённой сетью: второй элемент — записанные запросы."""
-    session = _FakeSession(_fixture())
+    session = _FakeSession(_fixture(), final_url=STATION_PAGE_URL)
     provider = Rp5Provider(
         id="vdnh",
         station_code="27612",
@@ -352,6 +378,26 @@ def test_table_is_parsed_into_observations() -> None:
     assert {item.time.year for item in observations} == {2024}
 
 
+def test_both_live_layouts_give_the_same_series() -> None:
+    """Обе разметки источника — одна и та же таблица, поэтому и ряд один (ICE-68).
+
+    В живой разметке (``synop_table.html``, проверено 2026-11-11) дата суток — первая ячейка
+    первой строки суток (``rowspan``), и строка суток на ячейку длиннее заголовка; в прежней
+    (``synop_table_legacy.html``, проверено 2026-11-05) дата печаталась отдельной
+    строкой-заголовком, а строки сроков совпадали с заголовком по числу ячеек. Значения в
+    выдержках одни и те же, поэтому разбор обязан дать одинаковые наблюдения — включая
+    время, порядок строк (от новых к старым) и пропуски величин (P7).
+    """
+    live = _observations()
+    legacy = _observations(legacy=True)
+    assert live == legacy
+    assert len(live) == 8
+    assert live[0].time == datetime(2024, 11, 2, 21, 0, tzinfo=MSK) == legacy[0].time
+    assert [item.snow_depth_m is None for item in live] == [
+        item.snow_depth_m is None for item in legacy
+    ]
+
+
 def test_values_are_converted_to_si() -> None:
     """Все величины приходят в СИ: °C, м/с, доля облачности, мм, метры (FR-06, FR-07)."""
     newest, later, morning, *rest = _observations()
@@ -439,6 +485,11 @@ def _payload(call: dict[str, object]) -> Mapping[str, str]:
     return cast("Mapping[str, str]", payload)
 
 
+def _posts(session: _FakeSession) -> list[Mapping[str, str]]:
+    """Поля формы записанных POST-запросов: страницу станции сначала находят GET-ом."""
+    return [_payload(call) for call in session.calls if call["method"] == "POST"]
+
+
 def test_series_has_hourly_step_and_gaps() -> None:
     """Ряд часовой: 3-часовые сроки станции дают часы, остальное — разрыв (FR-06, P7)."""
     provider, session = _provider()
@@ -456,30 +507,48 @@ def test_series_has_hourly_step_and_gaps() -> None:
     assert series.missing_hours == 31
     assert not series.coverage_ok(0.9)
     assert all(point.temp_c is not None for point in series.points)
-    assert _payload(session.calls[0]) == {
-        "wmo_id": "27612",
-        "ArchDate": "03.11.2024",
-        "pe": "7",
-    }
+    assert _posts(session) == [{"ArchDate": "03.11.2024", "pe": "7"}]
 
 
 def test_request_goes_to_station_page() -> None:
-    """Запрос — POST на страницу станции: номер ВМО в строке запроса, поля формы — в теле."""
+    """Период уходит на страницу станции: до неё номер ВМО доводится перенаправлением.
+
+    ``archive.php?wmo_id=…`` rp5 отвечает 301 (проверено 2026-11-11), а при перенаправлении
+    тело POST теряется — поэтому сначала находится адрес страницы станции, и уже на него
+    отправляются ``ArchDate`` и ``pe`` (ICE-68: без этого периода сервер не видит и отдаёт
+    всегда одни и те же последние сутки).
+    """
     provider, session = _provider()
     provider.fetch_archive(
         ProviderPoint(station_code="27612"),
         datetime(2024, 11, 1, tzinfo=UTC),
         datetime(2024, 11, 1, 12, tzinfo=UTC),
     )
-    call = session.calls[0]
-    assert call["method"] == "POST"
-    assert call["url"] == "https://rp5.ru/archive.php?wmo_id=27612&lang=ru"
-    assert call["params"] is None
-    headers = call["headers"]
-    if not isinstance(headers, Mapping):
-        raise AssertionError(f"ожидались заголовки запроса, получено {headers!r}")
-    assert "User-Agent" in headers
-    assert headers["Referer"] == call["url"]
+    find, post = session.calls
+    assert (find["method"], find["url"], find["params"], find["data"]) == (
+        "GET",
+        ARCHIVE_URL,
+        None,
+        None,
+    )
+    assert (post["method"], post["url"], post["params"]) == ("POST", STATION_PAGE_URL, None)
+    for call in (find, post):
+        headers = call["headers"]
+        if not isinstance(headers, Mapping):
+            raise AssertionError(f"ожидались заголовки запроса, получено {headers!r}")
+        assert "User-Agent" in headers
+        assert headers["Referer"] == call["url"]
+
+
+def test_station_page_is_found_once() -> None:
+    """Адрес страницы станции запоминается: длинная история не повторяет перенаправление."""
+    provider, session = _provider()
+    provider.fetch_archive(
+        ProviderPoint(station_code="27612"),
+        datetime(2024, 10, 2, tzinfo=UTC),
+        datetime(2024, 11, 30, tzinfo=UTC),
+    )
+    assert [call["method"] for call in session.calls] == ["GET", "POST", "POST"]
 
 
 @pytest.mark.parametrize(
@@ -514,11 +583,11 @@ def test_long_history_asks_for_several_periods() -> None:
         datetime(2024, 10, 2, tzinfo=UTC),
         datetime(2024, 11, 30, tzinfo=UTC),
     )
-    assert [_payload(call)["ArchDate"] for call in session.calls] == [
+    assert [payload["ArchDate"] for payload in _posts(session)] == [
         "31.10.2024",
         "30.11.2024",
     ]
-    assert {_payload(call)["pe"] for call in session.calls} == {"30"}
+    assert {payload["pe"] for payload in _posts(session)} == {"30"}
 
 
 def test_reversed_range_is_rejected() -> None:
@@ -920,11 +989,31 @@ def test_table_without_terms_is_no_data() -> None:
         parse_archive_table(empty, timezone=MSK)
 
 
-def test_broken_rows_are_skipped() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_broken_rows_are_skipped(legacy: bool) -> None:
     """Строки, не сводящиеся к сетке сроков, пропускаются: домысливать нельзя (P7)."""
-    html = _fixture().replace(
+    html = _fixture(legacy=legacy).replace(
         "<tbody>", "<tbody><tr><td>служебная строка</td><td>ещё ячейка</td></tr>", 1
     )
+    assert len(parse_archive_table(html, timezone=MSK)) == 8
+
+
+def test_live_layout_row_is_read_by_column_names() -> None:
+    """Живая разметка: дата — первая ячейка строки суток, величины — по именам колонок (ICE-68)."""
+    observation = parse_archive_table(
+        _table("Дождь.", t="7.7 46", n="40 %. 4 / 10 . 3 окты", live=True), timezone=MSK
+    )[0]
+    assert observation.time == datetime(2024, 11, 1, 21, 0, tzinfo=MSK)
+    assert (observation.temp_c, observation.wind_ms) == (7.7, 0.0)
+    assert (observation.cloud_fraction, observation.precip_kg_m2) == (0.4, 1.0)
+    assert observation.snow_depth_m is None
+    assert observation.precip_type is PrecipType.RAIN
+
+
+def test_extra_cell_without_a_date_is_skipped() -> None:
+    """Лишняя ячейка в живой разметке — это дата: строка без неё сроком не считается (P7)."""
+    stray = "<tr><td>служебное</td>" + "<td>1</td>" * 29 + "</tr>"
+    html = _fixture().replace("<tbody>", f"<tbody>{stray}", 1)
     assert len(parse_archive_table(html, timezone=MSK)) == 8
 
 
