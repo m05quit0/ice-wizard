@@ -1,0 +1,886 @@
+"""Проверки данных отчёта и его форматов (1.8.F шаг 7, FR-27…FR-38).
+
+Отчёт — это последний шаг конвейера: он берёт строки ранжирования (ICE-42),
+добавляет к ним паспорт локации, суточную траекторию толщины, снег, температуру
+и ATDD по тому же ряду, что видела модель, и обязан назвать источники данных
+(FR-37) и предупредить о природе расчёта (FR-38). Проверки идут на настоящих
+состояниях интегратора: подмена входа выдуманными числами скрыла бы рассинхрон
+ряда данных и ряда состояний.
+
+Вторая половина файла проверяет рендереры (FR-30): консоль 1.10, ``md``, ``csv``
+и ``json`` — по одному содержанию в четырёх видах. Отдельно проверяется, что
+пропуск не становится нулём ни в одном из них (P7).
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from iceradar.config import tz_database_available
+from iceradar.models.base import IceState
+from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
+from iceradar.ranking import (
+    EXCLUSION_ICE_BELOW_MIN,
+    EXCLUSION_NO_DATA,
+    WARNING_MELT_24H,
+    Ranking,
+    RankingEntry,
+    RankingError,
+    RankingInput,
+    RankingNote,
+    RankingParams,
+    RankingStatus,
+    RankingThresholds,
+    rank_locations,
+)
+from iceradar.report import (
+    DASH,
+    DEFAULT_FORMAT,
+    DISCLAIMER,
+    FILE_FORMATS,
+    RENDERERS,
+    SHORT_REASONS,
+    LocationMeta,
+    LocationReport,
+    Report,
+    ReportError,
+    as_local,
+    build_location_report,
+    build_report,
+    cm_text,
+    cm_value,
+    day_columns,
+    iso_moment,
+    moment_pair,
+    number_text,
+    render,
+    render_console,
+    render_csv,
+    render_json,
+    render_markdown,
+    report_dict,
+    status_label,
+    target_day_note,
+    thresholds_line,
+)
+from iceradar.report.console import day_days, day_labels
+from iceradar.report.csv_out import all_days, columns
+from iceradar.snow import SnowParams
+from iceradar.state import integrate
+from iceradar.units import m_to_cm
+
+UTC = timezone.utc
+START = datetime(2025, 1, 1, tzinfo=UTC)
+ARCHIVE_HOURS = 72
+FORECAST_HOURS = 48
+GENERATED = datetime(2025, 1, 4, 6, tzinfo=UTC)
+MOSCOW = "Europe/Moscow"
+
+ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
+FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на источник обязательна)"
+INITIAL = "замер 2024-12-01 (8 см)"
+
+
+def _hour(index: int, temp_c: float | None, snowfall_kg_m2: float = 0.0) -> HourlyPoint:
+    """Час ряда от :data:`START` с шагом 1 ч: 3 м/с и половина неба, как в 1.8.D."""
+    return HourlyPoint(
+        time_utc=START + timedelta(hours=index),
+        temp_c=temp_c,
+        wind_ms=3.0,
+        cloud_fraction=0.5,
+        snowfall_kg_m2=snowfall_kg_m2 if snowfall_kg_m2 > 0.0 else None,
+    )
+
+
+@dataclass(frozen=True)
+class _Case:
+    """Локация теста: что подаётся в ранжирование и как она описана в отчёте."""
+
+    location_id: str = "senezh"
+    name: str = "Озеро Сенеж"
+    h_ice_m: float = 0.10
+    temp_c: float = -10.0
+    temps: Sequence[float | None] | None = None
+    snow_kg_m2: float = 0.0
+    hours: int = ARCHIVE_HOURS + FORECAST_HOURS
+    min_ice_m: float = 0.07
+    comfortable_ice_m: float = 0.10
+    snow_max_m: float = 0.05
+    hazards: tuple[str, ...] = ()
+    forecast_from_hour: int | None = ARCHIVE_HOURS
+    timezone: str = MOSCOW
+    provider_id: str = "rp5"
+    point: str = "станция ВМО 27612"
+    initial_state: str = INITIAL
+
+    def rank_input(self) -> RankingInput:
+        """Прогон локации так, как его собирает конвейер: ряд → интегратор → пороги."""
+        values = list(self.temps) if self.temps is not None else [self.temp_c] * self.hours
+        series = HourlySeries.from_points(
+            [_hour(index, temp, self.snow_kg_m2) for index, temp in enumerate(values)],
+            source=ATTRIBUTION,
+            kind=SeriesKind.MERGED,
+            seams=(START + timedelta(hours=ARCHIVE_HOURS),),
+        )
+        states = integrate(
+            series.to_forcing(),
+            model="energy",
+            init_state=IceState(h_ice_m=self.h_ice_m),
+            snow=SnowParams(),
+        )
+        return RankingInput(
+            location_id=self.location_id,
+            name=self.name,
+            series=series,
+            states=states,
+            thresholds=RankingThresholds(
+                min_ice_m=self.min_ice_m,
+                comfortable_ice_m=self.comfortable_ice_m,
+                snow_max_m=self.snow_max_m,
+            ),
+            hazards=self.hazards,
+            forecast_from=(
+                None
+                if self.forecast_from_hour is None
+                else START + timedelta(hours=self.forecast_from_hour)
+            ),
+        )
+
+    def meta(self) -> LocationMeta:
+        """Паспорт локации: провайдер, точка, атрибуция и старт сезона (FR-32, FR-37)."""
+        return LocationMeta(
+            location_id=self.location_id,
+            name=self.name,
+            timezone=self.timezone,
+            provider_id=self.provider_id,
+            provider_type="rp5",
+            point=self.point,
+            archive_attribution=ATTRIBUTION,
+            forecast_attribution=FORECAST_ATTRIBUTION,
+            initial_state=self.initial_state,
+        )
+
+
+def _report(
+    cases: Sequence[_Case],
+    *,
+    params: RankingParams | None = None,
+    generated_at: datetime = GENERATED,
+) -> Report:
+    """Полный шаг отчёта: ранжирование → подробности → сборка (шаги 6 и 7 конвейера)."""
+    inputs = [case.rank_input() for case in cases]
+    ranking = rank_locations(inputs, params=params)
+    by_id = {item.location_id: item for item in inputs}
+    details = {}
+    for entry in ranking.entries:
+        case = next(case for case in cases if case.location_id == entry.location_id)
+        item = by_id[case.location_id]
+        details[case.location_id] = build_location_report(
+            case.meta(),
+            series=item.series,
+            states=item.states,
+            entry=entry,
+            forecast_from=item.forecast_from,
+        )
+    return build_report(
+        generated_at=generated_at,
+        model="energy",
+        step_seconds=3600.0,
+        ranking=ranking,
+        thresholds=RankingThresholds(),
+        details=details,
+        model_params={"h_bulk_w_m2k": 2.0},
+    )
+
+
+def _single(case: _Case | None = None) -> Report:
+    """Отчёт по одной локации — случай, который проверяет большинство тестов."""
+    return _report([case or _Case()])
+
+
+def _entry(location_id: str = "lake", rank: int | None = None) -> RankingEntry:
+    """Готовая строка ранжирования: для проверок, где ряд не нужен вовсе."""
+    return RankingEntry(
+        location_id=location_id,
+        name=f"Озеро {location_id}",
+        status=RankingStatus.OK,
+        h_ice_m=0.10,
+        target_index=0,
+        target_time=START,
+        rank=rank,
+    )
+
+
+def _raw_report(thresholds: RankingThresholds, locations: tuple[LocationReport, ...]) -> Report:
+    """Собрать отчёт напрямую, минуя ранжирование, — для проверки самой сборки."""
+    return Report(
+        generated_at=GENERATED,
+        model="energy",
+        step_seconds=3600.0,
+        target_day="last",
+        thresholds=thresholds,
+        locations=locations,
+    )
+
+
+# --- Сборка отчёта (FR-27, 1.10) ----------------------------------------------
+
+
+def test_report_keeps_ranking_order() -> None:
+    """Порядок отчёта — порядок ранжирования: рейтинг по FR-26, затем исключённые (1.10)."""
+    report = _report(
+        [
+            _Case(location_id="snowy", name="Озеро Снежное", snow_kg_m2=0.5),
+            _Case(location_id="thick", name="Озеро Толстое", h_ice_m=0.20),
+            _Case(location_id="mid", name="Озеро Среднее", h_ice_m=0.12),
+        ]
+    )
+    assert [item.location_id for item in report.ranked] == ["thick", "mid"]
+    assert [item.location_id for item in report.excluded] == ["snowy"]
+    assert [item.location_id for item in report.locations] == ["thick", "mid", "snowy"]
+    assert [item.entry.rank for item in report.ranked] == [1, 2]
+    assert report.best is not None and report.best.location_id == "thick"
+    assert report.ranked[1].rank_text == "2"
+    assert report.excluded[0].rank_text == DASH
+
+
+def test_report_exclusion_lines_are_named() -> None:
+    """Раздел «ИСКЛЮЧЕНЫ» называет локацию и причину целиком (FR-25, 1.10)."""
+    report = _single(
+        _Case(
+            location_id="thin",
+            name="Озеро X",
+            hours=12,
+            h_ice_m=0.03,
+            min_ice_m=0.10,
+            comfortable_ice_m=0.15,
+        )
+    )
+    line = report.exclusion_lines[0]
+    assert line.startswith("Озеро X — лёд ")
+    assert "порога" in line
+
+
+def test_report_warning_lines_are_named() -> None:
+    """Предупреждения FR-39 идут строками «имя: текст» (FR-32)."""
+    report = _single(
+        _Case(
+            hours=24,
+            forecast_from_hour=None,
+            h_ice_m=0.085,
+            min_ice_m=0.08,
+            comfortable_ice_m=0.20,
+            temp_c=-1.0,
+        )
+    )
+    entry = report.locations[0].entry
+    assert entry.status is RankingStatus.WARN
+    assert report.warning_lines == (
+        f"Озеро Сенеж: лёд {m_to_cm(entry.h_ice_m):.1f} см ниже комфорта 20.0 см",
+    )
+
+
+def test_report_rejects_broken_order() -> None:
+    """Нарушенный порядок строк — ошибка сборки, а не молчаливая печать (fail fast)."""
+    thresholds = RankingThresholds()
+    excluded = LocationReport(
+        entry=_entry(location_id="a", rank=None), meta=LocationMeta(location_id="a", name="A")
+    )
+    ranked = LocationReport(
+        entry=_entry(location_id="b", rank=1), meta=LocationMeta(location_id="b", name="B")
+    )
+    with pytest.raises(ReportError, match="после рейтинга"):
+        _raw_report(thresholds, (excluded, ranked))
+    with pytest.raises(ReportError, match="подряд с 1"):
+        broken = LocationReport(entry=_entry(rank=2), meta=LocationMeta("b", "B"))
+        _raw_report(thresholds, (broken,))
+
+
+def test_build_report_requires_details_for_every_entry() -> None:
+    """Локация без подробностей — ошибка сборки: строка не теряется молча (FR-32)."""
+    entry = _entry(location_id="ghost")
+    ranking = Ranking(target_day="last", ranked=(entry,))
+    with pytest.raises(ReportError, match="ghost"):
+        build_report(
+            generated_at=GENERATED,
+            model="energy",
+            step_seconds=3600.0,
+            ranking=ranking,
+            thresholds=RankingThresholds(),
+            details={},
+        )
+
+
+def test_build_report_requires_aware_time() -> None:
+    """Момент расчёта обязан быть с зоной: наивное время — ошибка (NFR-8)."""
+    with pytest.raises(ReportError, match="временной зоной"):
+        build_report(
+            generated_at=datetime(2025, 1, 4, 6),
+            model="energy",
+            step_seconds=3600.0,
+            ranking=Ranking(target_day="last"),
+            thresholds=RankingThresholds(),
+            details={},
+        )
+
+
+def test_build_report_requires_matching_rows() -> None:
+    """Ряд данных и ряд состояний обязаны совпадать по индексам (иначе числа чужие)."""
+    case = _Case()
+    item = case.rank_input()
+    states = item.states
+    with pytest.raises(ReportError, match="совпадать по индексам"):
+        build_location_report(
+            case.meta(),
+            series=item.series.window(START, START + timedelta(hours=10)),
+            states=states,
+            entry=_entry(rank=1),
+        )
+
+
+# --- Сутки, качество ряда и тексты (FR-27, FR-32, FR-37) ----------------------
+
+
+def test_daily_breakdown_follows_target_window() -> None:
+    """Сутки отчёта — сутки прогноза: их считает ранжирование, отчёт их дополняет (FR-27)."""
+    case = _Case()
+    states = case.rank_input().states
+    item = _single(case).locations[0]
+    start = item.entry.h_ice_start_m
+    assert start is not None
+    assert start == pytest.approx(states.points[ARCHIVE_HOURS - 1].h_ice_m)
+    assert [row.day for row in item.daily] == [date(2025, 1, 4), date(2025, 1, 5)]
+    assert [row.hours for row in item.daily] == [24, 24]
+    assert [row.gaps for row in item.daily] == [0, 0]
+    assert [row.h_ice_m for row in item.daily] == [value for _, value in item.entry.h_ice_daily_m]
+    first, second = item.daily
+    assert first.dh_m is not None and second.dh_m is not None
+    assert first.dh_m == pytest.approx(first.h_ice_m - start)
+    assert second.dh_m == pytest.approx(second.h_ice_m - first.h_ice_m)
+    assert first.temp_min_c == pytest.approx(-10.0)
+    assert first.temp_avg_c == pytest.approx(-10.0)
+    assert first.atdd_c_day == pytest.approx(0.0)
+    assert first.m_snow_kg_m2 == pytest.approx(0.0)
+    assert first.h_snow_m == pytest.approx(0.0)
+    assert first.h_ice_m < second.h_ice_m
+
+
+def test_daily_temperature_keeps_gaps_visible() -> None:
+    """Часы без температуры не становятся нулём: сутки считаются по факту, а не по 0 °C (P7)."""
+    temps: list[float | None] = (
+        [-10.0] * ARCHIVE_HOURS + [None] * 6 + [-20.0] * (FORECAST_HOURS - 6)
+    )
+    item = _single(_Case(temps=temps)).locations[0]
+    assert item.hours == ARCHIVE_HOURS + FORECAST_HOURS
+    assert item.gap_hours == 0
+    assert item.no_temp_hours == 6
+    assert item.coverage == pytest.approx(1.0 - 6 / (ARCHIVE_HOURS + FORECAST_HOURS))
+    first = item.daily[0]
+    assert first.hours == 24
+    assert first.gaps == 0
+    # Заполнение пропуска нулём дало бы среднюю -15.0 °C: проверяем, что его нет.
+    assert first.temp_min_c == pytest.approx(-20.0)
+    assert first.temp_avg_c == pytest.approx(-20.0)
+    assert first.atdd_c_day == pytest.approx(0.0)
+    assert item.data_text == "120 ч, покрытие 95%, без температуры 6 ч"
+
+
+def test_report_shows_missing_hours() -> None:
+    """Отсутствующие часы видны в качестве ряда: разрыв не заполняется (FR-10)."""
+    points = [_hour(index, -10.0) for index in range(ARCHIVE_HOURS + FORECAST_HOURS)]
+    del points[ARCHIVE_HOURS : ARCHIVE_HOURS + 6]  # шесть часов прогноза потеряны
+    series = HourlySeries.from_points(points, source=ATTRIBUTION, kind=SeriesKind.MERGED)
+    states = integrate(
+        series.to_forcing(), model="energy", init_state=IceState(h_ice_m=0.10), snow=SnowParams()
+    )
+    forecast_from = START + timedelta(hours=ARCHIVE_HOURS)
+    entry = rank_locations(
+        [
+            RankingInput(
+                location_id="senezh",
+                name="Озеро Сенеж",
+                series=series,
+                states=states,
+                forecast_from=forecast_from,
+            )
+        ]
+    ).best
+    assert entry is not None
+    item = build_location_report(
+        LocationMeta(location_id="senezh", name="Озеро Сенеж"),
+        series=series,
+        states=states,
+        entry=entry,
+        forecast_from=forecast_from,
+    )
+    assert item.hours == ARCHIVE_HOURS + FORECAST_HOURS - 6
+    assert item.gap_hours == 6
+    assert item.no_temp_hours == 0
+    assert item.coverage == pytest.approx(1.0 - 6 / (ARCHIVE_HOURS + FORECAST_HOURS))
+    assert item.data_text == "114 ч, покрытие 95%, пропусков 6"
+    assert [row.day for row in item.daily] == [date(2025, 1, 4), date(2025, 1, 5)]
+    assert [row.hours for row in item.daily] == [18, 24]
+    assert [row.gaps for row in item.daily] == [6, 0]
+    assert [row.h_ice_m for row in item.daily] == [value for _, value in entry.h_ice_daily_m]
+    assert item.first_utc == START
+    assert item.last_utc == START + timedelta(hours=ARCHIVE_HOURS + FORECAST_HOURS - 1)
+
+
+def test_location_texts() -> None:
+    """Строки паспорта локации: целевой момент, данные и стык архива с прогнозом (FR-32)."""
+    item = _single().locations[0]
+    assert item.target_text.startswith("2025-01-05 23:00 UTC")
+    assert item.data_text == "120 ч, покрытие 100%"
+    assert item.seam_text.startswith("стык архива и прогноза: 2025-01-04 00:00 UTC")
+
+
+def test_location_without_data_has_no_moment() -> None:
+    """Без данных целевого момента нет: отчёт пишет прочерк, а не выдуманный час (P7)."""
+    item = _report([_Case(hours=0)]).excluded[0]
+    assert item.target_text == f"целевого момента нет ({DASH})"
+    assert item.entry.target_day is None
+    assert status_label(item.entry) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_NO_DATA]})"
+
+
+# --- Шапка отчёта (FR-32, FR-37) ----------------------------------------------
+
+
+def test_report_summary_fields() -> None:
+    """Шапка отчёта: модель, шаг, цель, пояс, окно и атрибуции без повторов (FR-32, FR-37)."""
+    report = _report([_Case(), _Case(location_id="second", name="Озеро Второе", h_ice_m=0.15)])
+    assert report.model == "energy"
+    assert report.step_hours == pytest.approx(1.0)
+    assert report.target_day == "last"
+    assert report.target_text == "last — последние сутки прогноза"
+    assert report.common_timezone() == MOSCOW
+    assert report.common_target_time() == START + timedelta(
+        hours=ARCHIVE_HOURS + FORECAST_HOURS - 1
+    )
+    window = report.window_text()
+    assert window is not None
+    assert window.startswith("2025-01-04 00:00 UTC")
+    assert window.endswith("(2 сут)")
+    assert report.archive_attributions == (ATTRIBUTION,)
+    assert report.forecast_attributions == (FORECAST_ATTRIBUTION,)
+    assert report.model_params == {"h_bulk_w_m2k": 2.0}
+
+
+def test_report_summary_is_silent_about_differences() -> None:
+    """Разные окна, пояса и моменты не сводятся к одному: шапка молчит, а не врёт (FR-32)."""
+    report = _report([_Case(), _Case(location_id="second", hours=48)])
+    assert report.window_text() is None
+    assert report.common_target_time() is None
+    assert _single(_Case(timezone="UTC")).common_timezone() == "UTC"
+    mixed = _report([_Case(), _Case(location_id="second", timezone="UTC")])
+    assert mixed.common_timezone() is None
+
+
+def test_empty_attribution_is_not_reported() -> None:
+    """Локация без атрибуции не добавляет пустую строку в источники (FR-37)."""
+    case = _Case()
+    item = case.rank_input()
+    report = _raw_report(
+        RankingThresholds(),
+        (
+            build_location_report(
+                LocationMeta(location_id="ice", name="Озеро Лесное", timezone="UTC"),
+                series=item.series,
+                states=item.states,
+                entry=_entry(rank=1),
+                forecast_from=item.forecast_from,
+            ),
+        ),
+    )
+    assert report.archive_attributions == ()
+    assert report.forecast_attributions == ()
+    assert report.window_text() is not None
+
+
+# --- Подписи и числа (FR-27, FR-32, FR-38, P1) --------------------------------
+
+
+def test_status_label_shows_short_reason() -> None:
+    """Столбец «Статус»: ``OK`` без причин, ``WARN``/``EXCLUDED`` — с короткой причиной (1.10)."""
+    assert status_label(_entry()) == "OK"
+    warn = replace(
+        _entry(),
+        status=RankingStatus.WARN,
+        warnings=(RankingNote(WARNING_MELT_24H, "идёт таяние"),),
+    )
+    assert status_label(warn) == f"WARN ({SHORT_REASONS[WARNING_MELT_24H]})"
+    excluded = replace(
+        _entry(),
+        status=RankingStatus.EXCLUDED,
+        exclusions=(RankingNote(EXCLUSION_ICE_BELOW_MIN, "лёд 4.1 см < порога 7.0 см"),),
+    )
+    assert status_label(excluded) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_ICE_BELOW_MIN]})"
+    unknown = replace(excluded, exclusions=(RankingNote("new_filter", "новая причина"),))
+    assert status_label(unknown) == "EXCLUDED (new_filter)"
+    both = replace(excluded, warnings=(RankingNote(WARNING_MELT_24H, "идёт таяние"),))
+    assert status_label(both) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_ICE_BELOW_MIN]})"
+
+
+def test_target_day_note_variants() -> None:
+    """Подпись целевого дня: три вида записи ``ranking.target_day`` (FR-24)."""
+    assert target_day_note("last") == "последние сутки прогноза"
+    assert target_day_note("+3d") == "через 3 сут от начала прогноза"
+    assert target_day_note("date:2025-01-05") == "дата 2025-01-05"
+    with pytest.raises(RankingError, match="формат"):
+        target_day_note("3d")
+
+
+def test_cm_and_number_text() -> None:
+    """Числа отчёта: сантиметры — в строке, СИ — в машинных форматах (P1, FR-30)."""
+    assert cm_value(0.0842) == "8.4"
+    assert cm_text(0.0842) == "8.4 см"
+    assert number_text(0.0842) == "0.0842"
+    assert number_text(3600.0) == "3600"
+    assert thresholds_line(RankingThresholds()) == (
+        "катание ≥ 7.0 см, комфорт ≥ 10.0 см, отсечка снега > 5.0 см"
+    )
+
+
+def test_moment_pair_falls_back_to_utc() -> None:
+    """Момент без пояса или без базы зон печатается в UTC: время не выдумывается (FR-32, NFR-5)."""
+    moment = START + timedelta(hours=5)
+    assert moment_pair(moment, None) == "2025-01-01 05:00 UTC"
+    assert moment_pair(moment, "") == "2025-01-01 05:00 UTC"
+    assert moment_pair(moment, "UTC") == "2025-01-01 05:00 UTC"
+    assert moment_pair(moment, "Not/AZone") == "2025-01-01 05:00 UTC"
+    assert as_local(moment, "Not/AZone") is None
+    assert iso_moment(moment) == "2025-01-01T05:00:00+00:00"
+
+
+@pytest.mark.skipif(not tz_database_available(), reason="нет базы зон IANA (tzdata)")
+def test_moment_pair_shows_local_time() -> None:
+    """Момент печатается дважды — UTC и местное время точки с сокращением пояса (FR-32)."""
+    moment = START + timedelta(hours=5)
+    local = as_local(moment, MOSCOW)
+    assert local is not None
+    assert local[0].strftime("%Y-%m-%d %H:%M") == "2025-01-01 08:00"
+    assert local[1] == "MSK"
+    assert moment_pair(moment, MOSCOW) == "2025-01-01 05:00 UTC (2025-01-01 08:00 MSK)"
+
+
+def test_day_columns_keep_target_and_fit_width() -> None:
+    """Столбцов суток не больше семи, но целевые сутки в наборе остаются (FR-24, NFR-8)."""
+    days = [date(2025, 1, 1) + timedelta(days=index) for index in range(30)]
+    picked = day_columns(days, None)
+    assert len(picked) <= 7
+    assert picked[0] == 0 and picked[-1] == len(days) - 1
+    with_target = day_columns(days, days[10])
+    assert len(with_target) <= 7
+    assert 10 in with_target
+    assert day_columns(days, days[10]) == with_target
+    assert day_columns(days[:5], None) == (0, 1, 2, 3, 4)
+    assert day_columns(days, None, max_columns=2) == tuple(range(len(days)))
+    assert day_columns([], None) == ()
+
+
+# --- Форматы вывода (FR-27, FR-30, FR-32, FR-37, FR-38, P1, P7) ---------------
+
+
+def test_console_report_has_header_table_and_footer() -> None:
+    """Консоль 1.10: шапка прогона, таблица «Лёд сегодня» и суток, дисклеймер и источники."""
+    report = _single()
+    text = render_console(report)
+    assert text.endswith("\n")
+    lines = text.splitlines()
+
+    head = lines[0]
+    assert head.startswith("ice-radar | расчёт: 2025-01-04 06:00 UTC")
+    assert f"модель: {report.model}" in head
+    assert "шаг: 1 ч" in head
+    assert head.endswith(f"цель: {report.target_text}")
+    assert lines[1] == f"Архив: {ATTRIBUTION} | Прогноз: {FORECAST_ATTRIBUTION}"
+    assert lines[2].startswith(f"Пороги: {thresholds_line(report.thresholds)}")
+    assert lines[2].endswith(f"окно: {report.window_text()}")
+    assert lines[3] == f"Старт: {INITIAL}"
+
+    days = day_days(report)
+    assert days == (date(2025, 1, 4), date(2025, 1, 5))
+    header = next(line for line in lines if "Водоём" in line)
+    assert header.split() == ["#", "Водоём", "Лёд", "сегодня", *day_labels(days), "Снег", "Статус"]
+
+    entry = report.ranked[0].entry
+    start = entry.h_ice_start_m
+    assert start is not None
+    row = next(line for line in lines if "Озеро Сенеж" in line)
+    assert row.startswith("1  ")
+    assert row.endswith(status_label(entry))
+    assert f"{cm_value(start)} см" in row  # «Лёд сегодня» — последний час архива (FR-27)
+    assert f"{cm_text(entry.h_snow_m)}" in row
+    # Толщина к целевому моменту — отдельная величина: она стоит в столбце суток.
+    assert cm_value(entry.h_ice_m) != cm_value(start)
+    assert cm_value(entry.h_ice_m) in row
+
+    assert "ИСКЛЮЧЕНЫ:" not in text
+    assert "Предупреждения:" not in text
+    assert text.rstrip().endswith(f"Источник данных: {ATTRIBUTION}; {FORECAST_ATTRIBUTION}")
+    assert DISCLAIMER in text
+
+
+def test_console_names_reasons_and_dashes_missing_values() -> None:
+    """Причины названы целиком, а строка без данных — прочерки, а не нули (FR-25, P7)."""
+    report = _report(
+        [
+            _Case(
+                location_id="spring",
+                name="Озеро Родниковое",
+                h_ice_m=0.12,
+                hazards=("родники",),
+            ),
+            _Case(location_id="snowy", name="Озеро Снежное", snow_kg_m2=0.5),
+            _Case(location_id="blank", name="Озеро Пустое", hours=0),
+        ]
+    )
+    text = render_console(report)
+    assert "ИСКЛЮЧЕНЫ:" in text
+    assert "  - Озеро Снежное — " in text
+    assert "  - Озеро Пустое — " in text
+    assert "Предупреждения:" in text
+    assert "  - Озеро Родниковое: отмечены риск-флаги (hazards): родники" in text
+
+    blank = next(
+        line for line in text.splitlines() if line.startswith(DASH) and "Озеро Пустое" in line
+    )
+    assert blank.endswith(f"EXCLUDED ({SHORT_REASONS[EXCLUSION_NO_DATA]})")
+    assert not any(char.isdigit() for char in blank)  # ни одного нуля вместо пропуска
+
+
+def test_console_table_is_aligned_by_content() -> None:
+    """Столбцы выровнены по самой широкой ячейке: длинное название не сдвигает числа."""
+    report = _report([_Case(), _Case(location_id="wide", name="Иваньковское водохранилище")])
+    lines = render_console(report).splitlines()
+    table = [line for line in lines if line.startswith(("# ", "1  ", "2  "))]
+    assert len(table) == 3
+    header, rows = table[0], table[1:]
+
+    # Ячейка заголовка кончается там, где кончается столбец: у выровненных по
+    # правому краю столбцов значения строки обязаны кончаться на той же позиции,
+    # иначе ширина считалась бы по строке, а не по таблице.
+    today_end = header.index("Лёд сегодня") + len("Лёд сегодня")
+    plus_two_end = header.index("+2") + len("+2")
+    snow_end = header.index("Снег") + len("Снег")
+    for item, line in zip(report.ranked, rows, strict=True):
+        start = item.entry.h_ice_start_m
+        target = item.entry.ice_on(date(2025, 1, 5))
+        assert start is not None and target is not None
+        assert line[:today_end].endswith(f"{cm_value(start)} см")
+        assert line[:plus_two_end].endswith(cm_value(target))
+        assert line[:snow_end].endswith(cm_text(item.entry.h_snow_m))
+
+
+def test_markdown_carries_details_and_sources() -> None:
+    """``md``: то же, что в консоли, плюс параметры, сутки и атрибуция (FR-32, FR-37, FR-38)."""
+    report = _single()
+    text = render_markdown(report)
+    assert text.endswith("\n")
+    assert text.startswith("# ice-radar — отчёт о толщине льда (2025-01-04)\n")
+    assert f"- **Модель:** {report.model}, шаг 1 ч" in text
+    assert f"- **Целевой день:** {report.target_text}" in text
+    assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text
+    assert f"- **Начальное состояние:** {INITIAL}" in text
+    assert "- **Параметры модели:** h_bulk_w_m2k = 2" in text
+    assert "## Рейтинг" in text
+    assert "## Водоёмы" in text
+    assert "### 1. Озеро Сенеж (`senezh`)" in text
+    assert f"#### Сутки целевого окна ({MOSCOW})" in text
+    assert "Лёд сегодня, см" in text
+    assert "Сутки | Лёд, см" in text  # шапка суточной таблицы несёт единицы
+    assert "| 2025-01-04" in text and "| 2025-01-05" in text
+    assert "24 из 24" in text
+
+    entry = report.ranked[0].entry
+    start = entry.h_ice_start_m
+    assert start is not None
+    assert f"- **Лёд сегодня:** {cm_text(start)}" in text
+    assert f"- **Атрибуция архива:** {ATTRIBUTION}" in text
+    assert "**Источники данных (FR-37):**" in text
+    assert f"- {ATTRIBUTION}" in text and f"- {FORECAST_ATTRIBUTION}" in text
+    assert DISCLAIMER in text
+
+
+def test_csv_has_columns_and_si_values() -> None:
+    """``csv``: строка на локацию, величины в СИ, сутки отдельными столбцами (FR-30, P1)."""
+    report = _report([_Case(), _Case(location_id="blank", name="Озеро Пустое", hours=0)])
+    text = render_csv(report)
+    assert text.endswith("\n")
+    rows = list(csv.reader(io.StringIO(text)))
+    header = rows[0]
+    assert tuple(header) == columns(report)
+    assert header[:3] == ["location_id", "name", "rank"]
+    assert header[-4:] == [
+        "h_ice_2025-01-04",
+        "dh_2025-01-04",
+        "h_ice_2025-01-05",
+        "dh_2025-01-05",
+    ]
+    assert all_days(report) == (date(2025, 1, 4), date(2025, 1, 5))
+    assert len(rows) == 3  # заголовок и по строке на локацию
+    assert all(len(row) == len(header) for row in rows)
+
+    item = report.ranked[0]
+    start, entry = item.entry.h_ice_start_m, item.entry
+    assert start is not None
+    day_ice, day_dh = entry.ice_on(date(2025, 1, 4)), item.daily[0].dh_m
+    assert day_ice is not None and day_dh is not None
+    good = dict(zip(header, rows[1], strict=True))
+    assert good["location_id"] == "senezh" and good["name"] == "Озеро Сенеж"
+    assert good["rank"] == "1" and good["status"] == "OK"
+    assert good["timezone"] == MOSCOW and good["point"] == "станция ВМО 27612"
+    assert good["target_time_utc"] == "2025-01-05T23:00:00+00:00"
+    assert good["forecast_from_utc"] == "2025-01-04T00:00:00+00:00"
+    assert good["h_ice_start_m"] == number_text(start)
+    assert good["h_ice_m"] == number_text(entry.h_ice_m)
+    assert good["coverage"] == "1"
+    assert good["data_hours"] == str(ARCHIVE_HOURS + FORECAST_HOURS)
+    assert good["data_gap_hours"] == "0" and good["data_no_temp_hours"] == "0"
+    assert good["archive_attribution"] == ATTRIBUTION
+    assert good["forecast_attribution"] == FORECAST_ATTRIBUTION
+    assert good["h_ice_2025-01-04"] == number_text(day_ice)
+    assert good["dh_2025-01-04"] == number_text(day_dh)
+
+    blank = dict(zip(header, rows[2], strict=True))
+    assert blank["location_id"] == "blank" and blank["rank"] == ""
+    assert blank["status"] == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_NO_DATA]})"
+    assert blank["exclusions"] == EXCLUSION_NO_DATA
+    assert blank["target_time_utc"] == "" and blank["h_ice_start_m"] == ""
+    assert blank["h_ice_m"] == "" and blank["dh_24h_m"] == "" and blank["h_snow_m"] == ""
+    assert blank["atdd_c_day"] == "" and blank["frost_hours"] == ""
+    assert blank["data_hours"] == "0" and blank["coverage"] == "0"
+    # Сутки без ряда тоже пусты: прочерк в человеческом формате, пустая ячейка здесь.
+    assert blank["h_ice_2025-01-04"] == "" and blank["dh_2025-01-05"] == ""
+
+
+def test_formats_keep_missing_values_empty() -> None:
+    """Начала окна нет — «Лёд сегодня» отсутствует, а не равен нулю (FR-27, P7)."""
+    report = _single(_Case(forecast_from_hour=None))
+    item = report.locations[0]
+    assert item.entry.h_ice_start_m is None
+    assert item.daily[0].dh_m is None  # прирост первых суток не с чем сравнивать
+    assert item.daily[1].dh_m is not None
+
+    console = render_console(report)
+    row = next(line for line in console.splitlines() if "Озеро Сенеж" in line)
+    assert f" {DASH} " in row  # «Лёд сегодня» — прочерк, а не 0.0 см
+
+    header = columns(report)
+    csv_rows = list(csv.reader(io.StringIO(render_csv(report))))
+    cells = dict(zip(header, csv_rows[1], strict=True))
+    assert cells["h_ice_start_m"] == ""
+    assert cells["dh_2025-01-01"] == ""
+    assert cells["h_ice_2025-01-01"] != ""  # толщина суток известна
+    assert cells["dh_2025-01-02"] != ""
+
+    payload = json.loads(render_json(report))["locations"][0]
+    assert payload["h_ice_start_m"] is None
+    assert payload["daily"][0]["dh_m"] is None
+    assert payload["daily"][0]["h_ice_m"] is not None
+
+
+def test_json_carries_structure_and_nulls() -> None:
+    """``json``: шапка, локации и сутки структурой; отсутствующее — ``null`` (FR-30, P7)."""
+    report = _report([_Case(), _Case(location_id="blank", name="Озеро Пустое", hours=0)])
+    text = render_json(report)
+    assert text.endswith("\n")
+    assert "Озеро Сенеж" in text  # кириллица не экранируется (NFR-5)
+    payload = json.loads(text)
+    assert payload["model"] == "energy"
+    assert payload["step_hours"] == pytest.approx(1.0)
+    assert payload["target_day"] == "last"
+    assert payload["target_note"] == "последние сутки прогноза"
+    assert payload["thresholds"] == {
+        "min_ice_m": pytest.approx(0.07),
+        "comfortable_ice_m": pytest.approx(0.10),
+        "snow_max_m": pytest.approx(0.05),
+    }
+    assert payload["model_params"] == {"h_bulk_w_m2k": 2.0}
+    assert payload["window"] == report.window_text()
+    assert payload["generated_at_utc"] == "2025-01-04T06:00:00+00:00"
+    assert payload["disclaimer"] == DISCLAIMER
+    assert payload["attributions"] == {
+        "archive": [ATTRIBUTION],
+        "forecast": [FORECAST_ATTRIBUTION],
+    }
+    assert payload == report_dict(report)
+
+    first, blank = payload["locations"]
+    item = report.ranked[0]
+    assert first["location_id"] == "senezh" and first["rank"] == 1
+    assert first["is_ranked"] is True
+    assert first["status"] == "OK" and first["status_label"] == "OK"
+    assert first["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
+    assert first["h_ice_start_m"] == pytest.approx(item.entry.h_ice_start_m)
+    assert first["hazards"] == [] and first["exclusions"] == []
+    assert first["provider"] == {
+        "id": "rp5",
+        "type": "rp5",
+        "point": "станция ВМО 27612",
+        "timezone": MOSCOW,
+    }
+    assert first["initial_state"] == INITIAL
+    assert first["attributions"] == {"archive": ATTRIBUTION, "forecast": FORECAST_ATTRIBUTION}
+    assert first["data"]["hours"] == ARCHIVE_HOURS + FORECAST_HOURS
+    assert first["data"]["no_temp_hours"] == 0
+    assert first["data"]["coverage"] == pytest.approx(1.0)
+    assert first["data"]["seams"] == ["2025-01-04T00:00:00+00:00"]
+    days = {day["day"]: day for day in first["daily"]}
+    assert list(days) == ["2025-01-04", "2025-01-05"]
+    assert days["2025-01-05"]["hours"] == 24 and days["2025-01-05"]["gaps"] == 0
+    assert days["2025-01-05"]["temp_min_c"] == pytest.approx(-10.0)
+    assert days["2025-01-05"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
+
+    assert blank["rank"] is None and blank["is_ranked"] is False
+    assert blank["status"] == "EXCLUDED"
+    assert blank["status_label"] == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_NO_DATA]})"
+    assert blank["exclusions"][0]["code"] == EXCLUSION_NO_DATA
+    assert blank["h_ice_m"] is None and blank["dh_24h_m"] is None
+    assert blank["h_ice_start_m"] is None and blank["frost_hours"] is None
+    assert blank["coverage"] == 0 and blank["data"]["hours"] == 0
+    assert blank["data"]["first_utc"] is None and blank["daily"] == []
+
+
+def test_render_dispatch_and_unknown_format() -> None:
+    """``render`` отдаёт текст по имени формата; чужой формат — ошибка настроек (FR-30, FR-35)."""
+    report = _single()
+    assert DEFAULT_FORMAT == "md"
+    assert FILE_FORMATS == frozenset({"md", "csv", "json"})
+    assert RENDERERS.keys() == FILE_FORMATS
+    assert render(report) == render_markdown(report)
+    assert render(report, format="md") == render_markdown(report)
+    assert render(report, format="console") == render_console(report)
+    assert render(report, format="csv") == render_csv(report)
+    assert render(report, format="json") == render_json(report)
+    with pytest.raises(ReportError, match="неизвестный формат отчёта 'pdf'"):
+        render(report, format="pdf")
+    with pytest.raises(ReportError, match="console, csv, json, md"):
+        render(report, format="")
+
+
+def test_report_without_locations_keeps_disclaimer() -> None:
+    """Отчёт без локаций всё равно несёт дисклеймер и источники (FR-37, FR-38)."""
+    report = _raw_report(RankingThresholds(), ())
+    assert report.locations == ()
+    assert report.ranked == () and report.excluded == ()
+
+    console = render_console(report)
+    assert "Водоём" in console and "Старт:" not in console
+    assert DISCLAIMER in console
+
+    markdown = render_markdown(report)
+    assert "## Рейтинг" in markdown and "## Водоёмы" not in markdown
+    assert DISCLAIMER in markdown
+
+    assert all_days(report) == ()
+    rows = list(csv.reader(io.StringIO(render_csv(report))))
+    assert len(rows) == 1 and tuple(rows[0]) == columns(report)
+
+    payload = json.loads(render_json(report))
+    assert payload["locations"] == [] and payload["disclaimer"] == DISCLAIMER

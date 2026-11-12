@@ -46,6 +46,7 @@ from .ranking import (
     RankingThresholds,
     TargetDay,
 )
+from .report import FILE_FORMATS
 from .snow import (
     DEFAULT_COMPACTION_TAU_H,
     DEFAULT_DENSITY_MAX_KG_M3,
@@ -724,8 +725,10 @@ def _resolve_thresholds(
     )
 
 
-#: Форматы файла отчёта (FR-30).
-REPORT_FORMATS: frozenset[str] = frozenset({"md", "csv", "json"})
+#: Форматы файла отчёта (FR-30). Список форматов объявлен в :mod:`iceradar.report`
+#: рядом с рендерерами: схема конфигурации проверяет ключ по тому же набору, из
+#: которого берётся рендер, — второй список неизбежно разошёлся бы (Q11).
+REPORT_FORMATS: frozenset[str] = FILE_FORMATS
 
 _FILE_KEYS: frozenset[str] = frozenset({"path", "format"})
 _EMAIL_KEYS: frozenset[str] = frozenset({"enabled", "subject_prefix", "groups"})

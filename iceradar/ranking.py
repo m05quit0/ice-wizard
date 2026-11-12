@@ -317,6 +317,14 @@ class RankingEntry:
     dh_24h_m: float | None = None
     """Прирост льда за последние сутки до целевого момента, м; ``None`` — ряда не хватило."""
 
+    h_ice_start_m: float | None = None
+    """Толщина льда на начало целевого окна, м — колонка «Лёд сегодня» (FR-27).
+
+    Это последний час архива перед прогнозом: «сегодня» для прогона. ``None`` —
+    окно начинается с первого часа ряда (прогон по одному архиву), и толщины
+    «до окна» в ряду просто нет.
+    """
+
     m_snow_kg_m2: float = 0.0
     h_snow_m: float = 0.0
     coverage: float = 0.0
@@ -357,6 +365,11 @@ class RankingEntry:
             if item == day:
                 return value
         return None
+
+    @property
+    def target_day(self) -> date | None:
+        """Сутки UTC целевого момента (FR-24); ``None`` — момента нет (данных не хватило)."""
+        return None if self.target_time is None else self.target_time.date()
 
 
 @dataclass(frozen=True)
@@ -635,6 +648,7 @@ def _evaluate(item: RankingInput, params: RankingParams, target: TargetDay) -> R
         target_time=hours[index].time_utc,
         h_ice_daily_m=_daily_ice(hours, points, window_from),
         dh_24h_m=dh_24h,
+        h_ice_start_m=points[window_from - 1].h_ice_m if window_from > 0 else None,
         m_snow_kg_m2=point.m_snow_kg_m2,
         h_snow_m=point.h_snow_m,
         coverage=coverage,

@@ -1,0 +1,144 @@
+"""Машинный формат ``json`` (FR-30): отчёт целиком, для веб-этапа и анализа.
+
+Структура повторяет ``md``: шапка прогона (модель, параметры, пороги, целевой
+день), список локаций с паспортом, причинами, величинами и сутками, а также
+дисклеймер FR-38 и атрибуция FR-37. Отличие от ``csv`` — в записанных связях:
+причина исключения приходит вместе с кодом и текстом, а аттрибуции не потеряются
+при добавлении столбца.
+
+Байты не фиксируются здесь: кодировку и перевод строки задаёт доставка (ICE-44),
+но текст всегда UTF-8-совместим (``ensure_ascii=False``, NFR-5).
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ..ranking import RankingNote
+from .model import DailyBreakdown, LocationReport, Report, iso_moment
+from .texts import DISCLAIMER, status_label, target_day_note
+
+__all__ = ["render_json", "report_dict"]
+
+
+def report_dict(report: Report) -> dict[str, Any]:
+    """Отчёт как словарь: то же содержимое, что в ``md``, но структурой (FR-30)."""
+    return {
+        "generated_at_utc": iso_moment(report.generated_at),
+        "model": report.model,
+        "model_params": {name: value for name, value in sorted(report.model_params.items())},
+        "step_hours": report.step_hours,
+        "target_day": report.target_day,
+        "target_note": target_day_note(report.target_day),
+        "thresholds": _thresholds(report),
+        "window": report.window_text(),
+        "disclaimer": DISCLAIMER,
+        "attributions": {
+            "archive": list(report.archive_attributions),
+            "forecast": list(report.forecast_attributions),
+        },
+        "locations": [_location(item) for item in report.locations],
+    }
+
+
+def _thresholds(report: Report) -> dict[str, float]:
+    """Пороги прогона (FR-39) — по ним читаются статусы локаций."""
+    thresholds = report.thresholds
+    return {
+        "min_ice_m": thresholds.min_ice_m,
+        "comfortable_ice_m": thresholds.comfortable_ice_m,
+        "snow_max_m": thresholds.snow_max_m,
+    }
+
+
+def _location(item: LocationReport) -> dict[str, Any]:
+    """Локация отчёта: паспорт, величины, причины, данные и сутки (FR-32).
+
+    Величины к целевому моменту выгружаются только при самом моменте: у строки
+    «нет данных» они ``null``, а не ``0`` — ноль читался бы как измеренный лёд
+    (FR-25, P7). Качество ряда (часы, покрытие) остаётся числом: это факт о ряде.
+    """
+    entry, meta = item.entry, item.meta
+    known = entry.target_time is not None
+    return {
+        "location_id": item.location_id,
+        "name": item.name,
+        "rank": entry.rank,
+        "status": entry.status.value,
+        "status_label": status_label(entry),
+        "is_ranked": entry.is_ranked,
+        "exclusions": [_note(note) for note in entry.exclusions],
+        "warnings": [_note(note) for note in entry.warnings],
+        "hazards": list(entry.hazards),
+        "target_time_utc": None if entry.target_time is None else iso_moment(entry.target_time),
+        "h_ice_m": entry.h_ice_m if known else None,
+        "h_ice_start_m": entry.h_ice_start_m,
+        "dh_24h_m": entry.dh_24h_m if known else None,
+        "m_snow_kg_m2": entry.m_snow_kg_m2 if known else None,
+        "h_snow_m": entry.h_snow_m if known else None,
+        "atdd_c_day": entry.atdd_c_day if known else None,
+        "frost_hours": entry.frost_hours if known else None,
+        "coverage": item.coverage,
+        "provider": {
+            "id": meta.provider_id,
+            "type": meta.provider_type,
+            "point": meta.point,
+            "timezone": meta.timezone,
+        },
+        "initial_state": meta.initial_state,
+        "attributions": {
+            "archive": meta.archive_attribution,
+            "forecast": meta.forecast_attribution,
+        },
+        "data": _data(item),
+        "daily": [_day(day) for day in item.daily],
+    }
+
+
+def _note(note: RankingNote) -> dict[str, str]:
+    """Причина исключения или предупреждение: код и текст рядом (FR-25, FR-39)."""
+    return {"code": note.code, "text": note.text}
+
+
+def _data(item: LocationReport) -> dict[str, Any]:
+    """Качество ряда локации: объём, покрытие, пропуски и стык (FR-10)."""
+    return {
+        "hours": item.hours,
+        "coverage": item.coverage,
+        "gap_hours": item.gap_hours,
+        "no_temp_hours": item.no_temp_hours,
+        "seams": [iso_moment(moment) for moment in item.seams],
+        "first_utc": None if item.first_utc is None else iso_moment(item.first_utc),
+        "last_utc": None if item.last_utc is None else iso_moment(item.last_utc),
+        "forecast_from_utc": (
+            None if item.forecast_from is None else iso_moment(item.forecast_from)
+        ),
+    }
+
+
+def _day(day: DailyBreakdown) -> dict[str, Any]:
+    """Сутки отчёта: величины и число часов, что были в ряду (P7)."""
+    return {
+        "day": day.day.isoformat(),
+        "h_ice_m": day.h_ice_m,
+        "dh_m": day.dh_m,
+        "m_snow_kg_m2": day.m_snow_kg_m2,
+        "h_snow_m": day.h_snow_m,
+        "temp_min_c": day.temp_min_c,
+        "temp_avg_c": day.temp_avg_c,
+        "atdd_c_day": day.atdd_c_day,
+        "hours": day.hours,
+        "gaps": day.gaps,
+    }
+
+
+def render_json(report: Report, *, indent: int = 2) -> str:
+    """Собрать ``json`` целиком: UTF-8 без экранирования кириллицы (NFR-5).
+
+    ``sort_keys`` выключен осознанно: порядок полей — порядок чтения отчёта.
+    ``allow_nan=False`` превращает случайный ``NaN`` в исключение, а не в
+    невалидный JSON: молча испорченная выгрузка хуже понятной ошибки (P7).
+    """
+    payload = report_dict(report)
+    return json.dumps(payload, ensure_ascii=False, indent=indent, allow_nan=False) + "\n"

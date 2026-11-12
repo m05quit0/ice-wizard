@@ -424,3 +424,34 @@ def test_forecast_from_narrows_the_target_window() -> None:
     assert forecast.atdd_c_day == pytest.approx(0.0)
     assert forecast.warnings == ()
     assert forecast.frost_hours == 24
+
+
+def test_today_ice_is_end_of_archive() -> None:
+    """«Лёд сегодня» — толщина на последнем часу архива, а не в целевой момент (FR-27).
+
+    Колонка FR-27 показывает, насколько обстановка изменилась за прогноз, поэтому
+    её величина обязана относиться к «сегодня» прогона: суточные итоги начинаются
+    с первых суток окна, а толщина «до окна» берётся отдельно.
+    """
+    item = _run()
+    result = rank_locations([item], params=RankingParams(target_day="+2d"))
+    entry = result.best
+    assert entry is not None
+    assert result.target_day == "+2d"
+    assert entry.target_index == ARCHIVE_HOURS + 2 * 24
+    assert entry.h_ice_start_m == pytest.approx(item.states.points[ARCHIVE_HOURS - 1].h_ice_m)
+    assert entry.h_ice_m == pytest.approx(item.states.points[entry.target_index].h_ice_m)
+    assert entry.h_ice_start_m is not None
+    assert entry.h_ice_start_m < entry.h_ice_m  # в мороз лёд к целевому моменту нарастает
+    assert entry.h_ice_daily_m[0][0] == date(2025, 1, 8)  # сутки окна, не архивные
+    assert entry.ice_on(date(2025, 1, 7)) is None  # последние сутки архива в окно не входят
+
+
+def test_today_ice_absent_without_archive_before_window() -> None:
+    """Окно с первого часа ряда: толщины «до окна» в ряду нет — ``None``, а не ноль (P7)."""
+    item = _run(forecast_from_hour=None)
+    entry = rank_locations([item]).best
+    assert entry is not None
+    assert entry.h_ice_start_m is None
+    assert entry.h_ice_m > 0.0
+    assert entry.h_ice_daily_m[0][0] == START.date()
