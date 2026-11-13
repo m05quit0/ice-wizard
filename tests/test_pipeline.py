@@ -1,0 +1,640 @@
+"""Проверки конвейера 1.8.F: архив → состояние → прогноз → ранжирование → отчёт.
+
+Конвейер собирает готовые части (источники 1.7, ядро 1.8.C, ранжирование 1.4.E,
+отчёт шага 7) и добавляет к ним то, чего нет ни у одной части: раздельные точки
+архива и прогноза (FR-03), старт расчёта по 1.8.A, окно отчёта (FR-15), стык
+архива с прогнозом (FR-10, FR-16) и изоляцию сбоев (FR-32, FR-35). Источник в
+проверках — заглушка, а момент прогона задаётся аргументом: сеть и «сейчас» в
+тестах не участвуют (NFR-8).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from iceradar.config import Config, ProviderConfig, parse_config
+from iceradar.pipeline import (
+    PipelineError,
+    PipelineNoDataError,
+    RunOutcome,
+    RunSettings,
+    run_pipeline,
+)
+from iceradar.providers.base import (
+    HourlyPoint,
+    HourlySeries,
+    NoDataError,
+    ProviderError,
+    ProviderPoint,
+    SeriesKind,
+    WeatherProvider,
+    hour_key,
+)
+from iceradar.report import DASH, Report, render
+
+UTC = timezone.utc
+#: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
+NOW = datetime(2025, 1, 10, 9, 30, tzinfo=UTC)
+EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
+WIND_MS = 3.0
+CLOUD = 0.5
+WARM_C = 3.0
+FROST_C = -12.0
+
+
+# --- Конфиг и настройки -------------------------------------------------------
+
+
+def _data() -> dict[str, Any]:
+    """Пример конфига (1.6) как словарь: варианты собираются правкой полей."""
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def _config(data: dict[str, Any] | None = None) -> Config:
+    """Разобрать конфиг из словаря (путь до ошибок помечается как ``тест``)."""
+    return parse_config(_data() if data is None else data, source="тест")
+
+
+def _settings(**overrides: Any) -> RunSettings:
+    """Настройки ``run``: трое суток от :data:`NOW`, архив глубиной 120 суток."""
+    arguments: dict[str, Any] = {"now": NOW, "days": 3, "history_days": 120}
+    arguments.update(overrides)
+    return RunSettings.for_run(**arguments)
+
+
+def _add_provider(data: dict[str, Any], provider_id: str) -> None:
+    """Добавить запись источника-двойника: тот же тип, другой ``id`` (проверка сбоев FR-32)."""
+    entry = dict(data["providers"][0])
+    entry["id"] = provider_id
+    data["providers"].append(entry)
+
+
+def _add_location(
+    data: dict[str, Any],
+    *,
+    location_id: str = "second",
+    provider: str = "moscow_vdnh",
+    ice_thickness_m: float | None = None,
+) -> None:
+    """Добавить вторую локацию: по умолчанию — на ту же станцию (FR-03)."""
+    location = dict(data["locations"][0])
+    location.update(id=location_id, name="Второе озеро", provider=provider)
+    if ice_thickness_m is not None:
+        location["initial_state"] = {"date": "2024-12-01", "ice_thickness_m": ice_thickness_m}
+    data["locations"].append(location)
+
+
+def _report(outcome: RunOutcome) -> Report:
+    """Отчёт прогона: успешный прогон отчёт всегда собирает (``Report | None`` — на сбой)."""
+    report = outcome.report
+    assert report is not None
+    return report
+
+
+# --- Заглушки источника и часов ------------------------------------------------
+
+
+class _StubProvider:
+    """Источник-заглушка: часы по расписанию, запись вызовов, сбой по требованию (FR-06).
+
+    Архив отдаётся по запрошенному интервалу от ``t_from`` (``archive_skip_hours``
+    сдвигает начало — так проверяется ограниченное покрытие), прогноз — от часа
+    :attr:`now` на запрошенное число часов. Оба ряда сплошные: пропуски и
+    десятиминутное разрешение rp5 проверяются в шагах источника (1.7).
+    """
+
+    id = "stub"
+    type = "stub"
+    attribution = "заглушка (тест)"
+
+    def __init__(
+        self,
+        *,
+        now: datetime = NOW,
+        archive_temp_c: float = FROST_C,
+        forecast_temp_c: float = FROST_C,
+        archive_temp: Callable[[int], float | None] | None = None,
+        archive_skip_hours: int = 0,
+        forecast_hours: int | None = None,
+        snowfall_kg_m2: float = 0.0,
+        archive_error: Exception | None = None,
+        forecast_error: Exception | None = None,
+    ) -> None:
+        self.now = now
+        self.calls: list[tuple[str, ProviderPoint, datetime, datetime]] = []
+        self._archive_temp = archive_temp if archive_temp is not None else _constant(archive_temp_c)
+        self._forecast_temp = _constant(forecast_temp_c)
+        self._archive_skip_hours = archive_skip_hours
+        self._forecast_hours = forecast_hours
+        self._snowfall_kg_m2 = snowfall_kg_m2
+        self._archive_error = archive_error
+        self._forecast_error = forecast_error
+
+    def _point(self, time_utc: datetime, temp_c: float | None) -> HourlyPoint:
+        """Час ряда: ветер и небо — как в проверках ранжирования (1.4.E)."""
+        return HourlyPoint(
+            time_utc=time_utc,
+            temp_c=temp_c,
+            wind_ms=WIND_MS,
+            cloud_fraction=CLOUD,
+            snowfall_kg_m2=self._snowfall_kg_m2 if self._snowfall_kg_m2 > 0.0 else None,
+        )
+
+    def fetch_archive(self, point: ProviderPoint, t_from: datetime, t_to: datetime) -> HourlySeries:
+        """Архив с ``t_from`` (со сдвигом) до ``t_to`` включительно."""
+        self.calls.append(("archive", point, t_from, t_to))
+        if self._archive_error is not None:
+            raise self._archive_error
+        start = hour_key(t_from) + timedelta(hours=self._archive_skip_hours)
+        hours = int((hour_key(t_to) - start).total_seconds() // 3600) + 1
+        points = [
+            self._point(start + timedelta(hours=index), self._archive_temp(index))
+            for index in range(max(0, hours))
+        ]
+        if not points:
+            raise NoDataError("заглушка: архива за интервал нет")
+        return HourlySeries.from_points(points, source=self.attribution, kind=SeriesKind.ARCHIVE)
+
+    def fetch_forecast(self, point: ProviderPoint, hours: int) -> HourlySeries:
+        """Прогноз от часа прогона на ``hours`` часов вперёд."""
+        start = hour_key(self.now)
+        last = start + timedelta(hours=max(0, hours - 1))
+        self.calls.append(("forecast", point, start, last))
+        if self._forecast_error is not None:
+            raise self._forecast_error
+        count = hours if self._forecast_hours is None else self._forecast_hours
+        points = [
+            self._point(start + timedelta(hours=index), self._forecast_temp(index))
+            for index in range(max(0, count))
+        ]
+        if not points:
+            raise NoDataError("заглушка: прогноза нет")
+        return HourlySeries.from_points(points, source=self.attribution, kind=SeriesKind.FORECAST)
+
+
+def _constant(temp_c: float) -> Callable[[int], float]:
+    """Расписание температуры-константы: ``index`` часа → температура."""
+    return lambda index: temp_c
+
+
+def _factory(
+    providers: Mapping[str, WeatherProvider],
+) -> Callable[[ProviderConfig], WeatherProvider]:
+    """Фабрика источников по ``id`` записи конфига: прогон кэширует их по этому ключу."""
+    return lambda config: providers[config.id]
+
+
+def _clock(*moments: datetime) -> Callable[[], datetime]:
+    """Часы прогона: моменты выдаются по порядку, последний повторяется (NFR-8)."""
+    remaining = list(moments)
+    state = {"last": moments[-1]}
+
+    def now() -> datetime:
+        if remaining:
+            state["last"] = remaining.pop(0)
+        return state["last"]
+
+    return now
+
+
+# --- Обычный прогон -----------------------------------------------------------
+
+
+def test_run_builds_ranked_report() -> None:
+    """``run``: архив с даты замера, прогноз до конца окна, строка рейтинга и шапка отчёта."""
+    config = _config()
+    provider = _StubProvider()
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    )
+    assert outcome.generated_at == NOW
+    assert outcome.failures == ()
+    assert outcome.needs_attention is False
+    report = _report(outcome)
+    assert report.model.startswith("energy")  # ядро из general.model (+ ветвь таяния, 1.8.D)
+    assert report.step_seconds == pytest.approx(3600.0)
+    assert len(report.locations) == 1
+    row = report.locations[0]
+    assert row.meta.name == "Озеро Сенеж"
+    assert row.meta.provider_id == "moscow_vdnh"
+    assert row.meta.provider_type == "rp5"
+    assert row.meta.archive_attribution == provider.attribution
+    assert report.thresholds.min_ice_m == pytest.approx(config.safety.min_ice_m)
+    assert report.thresholds.snow_max_m == pytest.approx(config.snow.max_depth_m)
+    assert "effective_temperature" not in report.model_params
+    assert "conductance_base_w_m2k" in report.model_params
+    # Архив просится с даты замера (1.8.A) и кончается часом прогона (FR-10).
+    assert provider.calls[0] == (
+        "archive",
+        ProviderPoint(station_code="27612", latitude=55.83135, longitude=37.62204),
+        datetime(2024, 12, 1, tzinfo=UTC),
+        hour_key(NOW),
+    )
+    # Прогноз — своей точкой: пункт и координаты прогноза отличаются от станции (FR-03).
+    kind, point, _, forecast_to = provider.calls[1]
+    assert kind == "forecast"
+    assert point.settlement == "Москва (ВДНХ)"
+    assert (point.latitude, point.longitude) == (55.75583, 37.61778)
+    assert forecast_to == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    assert "архив 55.83135/37.62204" in row.meta.point
+    assert "прогноз 55.75583/37.61778" in row.meta.point
+    assert row.meta.initial_state == "начальное состояние из конфига: лёд 8.0 см, дата 2024-12-01"
+    assert row.meta.forecast_attribution == provider.attribution
+
+
+def test_report_window_keeps_only_target_days() -> None:
+    """В отчёт попадает окно ``run``, а разогрев состояния до окна — нет (FR-15)."""
+    config = _config()
+    provider = _StubProvider()
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    ).runs[0]
+    row = run.report
+    assert row.first_utc == datetime(2025, 1, 10, tzinfo=UTC)
+    assert row.last_utc == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    assert row.hours == 3 * 24
+    assert row.gap_hours == 0
+    assert row.coverage == pytest.approx(1.0)
+    assert [day.day for day in row.daily] == [
+        datetime(2025, 1, 10, tzinfo=UTC).date(),
+        datetime(2025, 1, 11, tzinfo=UTC).date(),
+        datetime(2025, 1, 12, tzinfo=UTC).date(),
+    ]
+    # Состояние заведено за 40 суток до окна — ранжирование видит те же часы, что отчёт.
+    assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.start_estimated is False
+    assert run.coverage_limited is False
+    assert run.forecast_missing is False
+    assert run.entry.target_time == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    assert run.entry.h_ice_m > 0.0
+    assert run.entry.rank == 1
+    assert len(run.series.points) == run.states.steps == row.hours
+
+
+def test_history_uses_archive_only() -> None:
+    """``history``: прогноза нет, окно — запрошенный период, архив — до его конца (FR-16)."""
+    config = _config()
+    provider = _StubProvider()
+    settings = RunSettings.for_history(
+        now=NOW, history_days=120, from_date=date(2025, 1, 1), to_date=date(2025, 1, 5)
+    )
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=settings,
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    )
+    assert [call[0] for call in provider.calls] == ["archive"]
+    assert provider.calls[0][3] == datetime(2025, 1, 5, 23, tzinfo=UTC)
+    row = _report(outcome).locations[0]
+    assert row.first_utc == datetime(2025, 1, 1, tzinfo=UTC)
+    assert row.last_utc == datetime(2025, 1, 5, 23, tzinfo=UTC)
+    assert row.hours == 5 * 24
+    assert row.forecast_from is None
+    assert outcome.runs[0].forecast_from is None
+    assert outcome.runs[0].forecast_missing is False
+    assert outcome.needs_attention is False
+
+
+def test_two_locations_share_one_station() -> None:
+    """Две локации одной станции: источник строится один раз, рейтинг — по льду (FR-03, FR-26)."""
+    data = _data()
+    _add_location(data, ice_thickness_m=0.20)
+    config = _config(data)
+    provider = _StubProvider()
+    built: list[str] = []
+
+    def factory(provider_config: ProviderConfig) -> WeatherProvider:
+        built.append(provider_config.id)
+        return provider
+
+    outcome = run_pipeline(
+        config, config.locations, settings=_settings(), provider_factory=factory, clock=_clock(NOW)
+    )
+    assert built == ["moscow_vdnh"]  # источник построен один раз на две локации
+    assert [call[0] for call in provider.calls] == ["archive", "forecast", "archive", "forecast"]
+    rows = _report(outcome).locations
+    assert [row.location_id for row in rows] == ["second", "senezh"]
+    assert [row.entry.rank for row in rows] == [1, 2]
+    # Ряд отчёта идёт по рейтингу, а ``runs`` — в порядке конфига (1.10).
+    assert [run.location.id for run in outcome.runs] == ["senezh", "second"]
+    assert [stats.location_id for stats in outcome.day_stats()] == ["senezh", "second"]
+    assert outcome.day_stats()[1].min_ice_m == pytest.approx(0.07)
+
+
+# --- Покрытие, стык и прогноз (FR-10, FR-15, FR-16, R-6) -----------------------
+
+
+def test_history_depth_clamps_seed_and_marks_coverage() -> None:
+    """Замер глубже ``general.history_days``: старт обрезан, покрытие ограничено (R-6)."""
+    config = _config()
+    provider = _StubProvider()
+    settings = _settings(history_days=1)
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=settings,
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    )
+    run = outcome.runs[0]
+    assert settings.floor == datetime(2025, 1, 9, 9, tzinfo=UTC)
+    assert provider.calls[0][2] == settings.floor  # архив просится не глубже глубины истории
+    assert run.state_start == settings.floor
+    assert run.coverage_limited is True
+    assert "покрытие архива ограничено" in run.initial_note
+    assert outcome.coverage_limited is True
+    assert outcome.needs_attention is True
+    assert "senezh: старт" in outcome.limited_text()
+
+
+def test_archive_starting_late_limits_coverage() -> None:
+    """Источник отдал архив позже запрошенного: расчёт начат с первого часа данных (R-6)."""
+    config = _config()
+    provider = _StubProvider(archive_skip_hours=72)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert provider.calls[0][2] == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 12, 4, tzinfo=UTC)
+    assert run.coverage_limited is True
+    assert run.initial_note.endswith("расчёт с 2024-12-04T00:00:00+00:00")
+
+
+def test_short_forecast_clips_the_window() -> None:
+    """Прогноз короче окна: отчёт кончается последним часом ряда, но прогноз не «пропал» (FR-16)."""
+    config = _config()
+    provider = _StubProvider(forecast_hours=12)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert run.forecast_from == datetime(2025, 1, 10, 10, tzinfo=UTC)
+    assert run.report.first_utc == datetime(2025, 1, 10, tzinfo=UTC)
+    assert run.report.last_utc == datetime(2025, 1, 10, 20, tzinfo=UTC)
+    assert run.forecast_missing is False
+    assert run.entry.target_time == datetime(2025, 1, 10, 20, tzinfo=UTC)
+
+
+def test_missing_forecast_keeps_run_alive() -> None:
+    """Прогноза нет: локация считается по архиву, отчёт собирается, прогон помечен (FR-16)."""
+    config = _config()
+    provider = _StubProvider(forecast_error=NoDataError("на пункт нет прогноза"))
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    )
+    assert outcome.failures == ()
+    assert outcome.forecast_missing is True
+    assert outcome.needs_attention is True
+    assert [call[0] for call in provider.calls] == ["archive", "forecast"]
+    run = outcome.runs[0]
+    assert run.forecast_missing is True
+    assert run.forecast_from is None
+    assert "прогноза нет: на пункт нет прогноза" in run.report.meta.forecast_attribution
+    assert run.report.first_utc == datetime(2025, 1, 10, tzinfo=UTC)
+    assert run.report.last_utc == hour_key(NOW)
+    assert run.report.hours == 10  # 00:00…09:00 UTC
+    assert run.entry.target_time == hour_key(NOW)
+
+
+# --- Сбои и остановка прогона (FR-32, FR-34, FR-35) ---------------------------
+
+
+def test_failed_location_does_not_stop_run() -> None:
+    """Сбой одного источника не срывает прогон: локация — в сбоях, остальные считаются (FR-32)."""
+    data = _data()
+    _add_provider(data, "broken")
+    _add_location(data, provider="broken")
+    config = _config(data)
+    good = _StubProvider()
+    broken = _StubProvider(archive_error=NoDataError("станция не отдала наблюдений"))
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": good, "broken": broken}),
+        clock=_clock(NOW),
+    )
+    assert outcome.partial is True
+    assert outcome.needs_attention is True
+    assert [run.location.id for run in outcome.runs] == ["senezh"]
+    assert [row.location_id for row in _report(outcome).locations] == ["senezh"]
+    failure = outcome.failures[0]
+    assert (failure.location_id, failure.name) == ("second", "Второе озеро")
+    assert "станция не отдала наблюдений" in failure.text()
+    assert "Второе озеро (second)" in outcome.failures_text()
+
+
+def test_no_data_at_all_raises() -> None:
+    """Ни одной посчитанной локации: ``PipelineNoDataError`` с причинами по локациям (FR-35)."""
+    data = _data()
+    _add_provider(data, "broken")
+    _add_location(data, provider="broken")
+    config = _config(data)
+    broken = _StubProvider(archive_error=ProviderError("источник молчит"))
+    with pytest.raises(PipelineNoDataError) as error:
+        run_pipeline(
+            config,
+            config.locations,
+            settings=_settings(),
+            provider_factory=_factory({"moscow_vdnh": broken, "broken": broken}),
+            clock=_clock(NOW),
+        )
+    assert "данных нет ни по одной" in str(error.value)
+    assert len(error.value.failures) == 2
+    assert "источник молчит" in error.value.details()
+
+
+def test_empty_location_list_is_error() -> None:
+    """Пустой список локаций — ошибка настроек, а не пустой отчёт (FR-02)."""
+    with pytest.raises(PipelineError, match="список локаций пуст"):
+        run_pipeline(_config(), (), settings=_settings(), clock=_clock(NOW))
+
+
+def test_max_runtime_stops_remaining_locations() -> None:
+    """``--max-runtime``: не успевшая локация попадает в сбои, посчитанная остаётся (FR-34)."""
+    data = _data()
+    _add_provider(data, "second_vdnh")
+    _add_location(data, provider="second_vdnh")
+    config = _config(data)
+    provider = _StubProvider()
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider, "second_vdnh": provider}),
+        clock=_clock(NOW, NOW + timedelta(seconds=600)),
+        max_runtime_s=1.0,
+    )
+    assert [run.location.id for run in outcome.runs] == ["senezh"]
+    assert outcome.partial is True
+    assert outcome.failures[0].location_id == "second"
+    assert "остановлен по --max-runtime" in outcome.failures[0].message
+    assert outcome.generated_at == NOW + timedelta(seconds=600)
+
+
+# --- Рейтинг и переключатели отчёта (FR-23, FR-26, FR-27, 1.8.D) ---------------
+
+
+def test_snow_cutoff_excludes_location_from_ranking() -> None:
+    """Снег глубже отсечки: локация остаётся в отчёте, но вне рейтинга с причиной (FR-23)."""
+    config = _config()
+    provider = _StubProvider(snowfall_kg_m2=2.0)
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    )
+    row = _report(outcome).locations[0]
+    assert row.entry.rank is None
+    assert row.rank_text == DASH
+    assert row.entry.exclusions
+    assert row.daily[-1].h_snow_m > config.snow.max_depth_m
+    # Статистика суток про снег не знает и считает только лёд (A-9): вне рейтинга локация
+    # оказывается по причине в строке рейтинга, а не по счётчику суток.
+    assert outcome.runs[0].day_stats().text() == "3 из 3 суток (лёд ≥ 7.0 см)"
+
+
+def test_no_melt_switch_keeps_growth_only_model() -> None:
+    """``--no-melt``: ядро считает только рост, ветвь таяния не подключается (1.8.D)."""
+    config = _config()
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(with_melt=False),
+        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        clock=_clock(NOW),
+    )
+    assert _report(outcome).model == "energy"
+
+
+# --- Рендер отчёта (шаг 7 конвейера) -------------------------------------------
+
+
+def test_report_renders_in_all_formats() -> None:
+    """Отчёт конвейера печатается всеми форматами шага 7 без доработок на месте (FR-30)."""
+    config = _config()
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        clock=_clock(NOW),
+    )
+    for format in ("console", "md", "csv", "json"):
+        text = render(_report(outcome), format=format)
+        assert "Сенеж" in text or "senezh" in text
+
+
+# --- Начальное состояние (1.8.A) ----------------------------------------------
+
+
+def test_auto_start_searches_onset() -> None:
+    """``initial_state: auto``: расчёт начинается с найденного ледостава, а не с начала сезона."""
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    data["onset"]["strategy"] = "air_temp_negative"
+    config = _config(data)
+    # Двадцать тёплых суток, дальше мороз: суточная средняя переходит через ноль на 21-е сутки.
+    provider = _StubProvider(archive_temp=lambda index: WARM_C if index < 20 * 24 else FROST_C)
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    )
+    run = outcome.runs[0]
+    # Архив просится с начала сезона: раньше ледостава искать нечего (1.6).
+    assert provider.calls[0][2] == datetime(2024, 10, 15, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
+    assert "ледостав 2024-11-04" in run.initial_note
+    assert "начальное состояние оценено" in run.initial_note
+    assert run.start_estimated is True
+    assert run.coverage_limited is False
+    assert run.entry.h_ice_m > 0.0
+
+
+def test_measurement_wins_over_configured_state() -> None:
+    """Полевой замер до окна важнее ``initial_state``: старт и лёд берутся из замера (1.8.A)."""
+    data = _data()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "ice_thickness_m": 0.11},
+        {"date": "2025-01-20", "ice_thickness_m": 0.25},  # позже окна — в расчёт не берётся
+    ]
+    config = _config(data)
+    provider = _StubProvider()
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": provider}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert provider.calls[0][2] == datetime(2024, 12, 20, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 12, 20, tzinfo=UTC)
+    assert "замер 2024-12-20" in run.initial_note
+    assert run.start_estimated is False
+
+
+def test_water_temperature_seed_counts_ice_from_zero() -> None:
+    """Старт «от температуры воды»: модель воду не хранит, лёд считается с нуля (1.8.A)."""
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "water_temp_c": 0.4}
+    config = _config(data)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert "вода 0.4 °C" in run.initial_note
+    assert run.start_estimated is True
+    assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.entry.h_ice_m > 0.0
+
+
+def test_auto_without_onset_is_error() -> None:
+    """``auto`` без раздела ``onset`` — невозможность расчёта (код 2), а не сбой данных."""
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    del data["onset"]
+    config = _config(data)
+    with pytest.raises(PipelineError, match="onset"):
+        run_pipeline(
+            config,
+            config.locations,
+            settings=_settings(),
+            provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+            clock=_clock(NOW),
+        )
