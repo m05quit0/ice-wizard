@@ -6,7 +6,7 @@
 окна, ранжирование и сборка отчёта. Сеть живёт только в провайдерах, момент
 прогона приходит аргументом ``clock`` (NFR-8), а выходом служит готовый
 :class:`~iceradar.report.Report` — печатает и рассылает его доставка (ICE-44,
-:mod:`iceradar.delivery`).
+:mod:`iceradar.cli`).
 
 Что здесь решается:
 
@@ -69,6 +69,7 @@ __all__ = [
     "PipelineError",
     "PipelineNoDataError",
     "ProviderBuilder",
+    "provider_points",
     "RunOutcome",
     "RunSettings",
     "run_pipeline",
@@ -809,6 +810,19 @@ def _endpoint_point(provider: ProviderConfig, *, forecast: bool) -> ProviderPoin
         settlement=provider.settlement if forecast else None,
         latitude=endpoint.latitude,
         longitude=endpoint.longitude,
+    )
+
+
+def provider_points(provider: ProviderConfig) -> tuple[ProviderPoint, ProviderPoint]:
+    """Точки запроса записи ``providers[]``: ``(архив, прогноз)`` — разные точки (FR-03).
+
+    Нужны тому, кто говорит с источником без прогона (``iceradar fetch``, ICE-44):
+    правило «архив — по станции, прогноз — по пункту» описано здесь один раз,
+    чтобы команда не собирала точки по-своему.
+    """
+    return (
+        _endpoint_point(provider, forecast=False),
+        _endpoint_point(provider, forecast=True),
     )
 
 
