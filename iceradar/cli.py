@@ -3,7 +3,7 @@
 Интерфейс объявлен заранее (1.9, см. README). Реализованы ``selfcheck`` (эталоны
 формул), ``validate``/``locations`` (работа с конфигурацией, FR-05), ``run`` и
 ``history`` (конвейер 1.8.F и вывод отчёта: FR-27…FR-30, FR-33…FR-35) и ``fetch``
-(что источник отдаёт по окну прогона); ``mail-test`` ждёт почту (ICE-45).
+(что источник отдаёт по окну прогона).
 
 Что здесь решается:
 
@@ -13,12 +13,11 @@
   (``--out``) и эксплуатация (``--quiet``, ``--debug``, ``--dry-run``, ``--lock``,
   ``--max-runtime``, ``--offline``/``--refresh``).
 * **Вывод** — через :func:`iceradar.report.render`: второй вёрстки отчёта нет (P2).
-  ``console`` печатается в stdout, ``file:PATH`` пишется в файл (FR-30), ``email``
-  появится вместе с почтой (ICE-45).
+  ``console`` печатается в stdout, ``file[:PATH]`` пишется в файл (FR-30).
 * **Коды возврата** (FR-35) — ``0`` успех, ``1`` внутренняя ошибка, ``2`` ошибка
   настроек (конфиг, ключи, невозможный по настройкам прогон), ``3`` данных нет,
-  ``4`` частичный успех: сбой части локаций, ограниченное покрытие архива,
-  пропавший прогноз или недоставленный вывод — код для мониторинга cron.
+  ``4`` частичный успех: сбой части локаций, ограниченное покрытие архива или
+  пропавший прогноз — код для автоматизации.
 
 Сеть и время берутся только у конвейера: ``cli.py`` заказывает прогон и печатает
 готовый :class:`~iceradar.report.Report`.
@@ -70,7 +69,7 @@ EXIT_ERROR = 1
 EXIT_CONFIG_ERROR = 2
 #: Данных нет: ни одна локация не получила ряд от источника (FR-32, FR-35).
 EXIT_NO_DATA = 3
-#: Частичный успех: часть локаций без данных или вывод выполнен не весь (FR-35).
+#: Частичный успех: не все локации получили данные (FR-35).
 EXIT_PARTIAL = 4
 
 #: Путь к конфигурации по умолчанию (FR-01); переопределяется ключом ``--config``.
@@ -80,7 +79,7 @@ DEFAULT_CONFIG = "config.yaml"
 FILE_PREFIX = "file:"
 
 #: Способы вывода без параметров (FR-29): путь файла берётся из конфига (FR-30).
-BARE_OUTPUTS: frozenset[str] = frozenset({"console", "file", "email"})
+BARE_OUTPUTS: frozenset[str] = frozenset({"console", "file"})
 
 #: Подпись ключа ``--config``: она одинакова у всех команд.
 CONFIG_HELP = "путь к конфигурации (YAML)"
@@ -89,11 +88,6 @@ CONFIG_HELP = "путь к конфигурации (YAML)"
 CONFIG_COMMANDS: dict[str, str] = {
     "validate": "проверка конфига: обязательные поля, диапазоны, ссылки (код 2 при ошибке)",
     "locations": "список локаций и источников данных из конфига",
-}
-
-#: Команда из 1.9, которая появится вместе со своим этапом: почта — ICE-45.
-PENDING_COMMANDS: dict[str, str] = {
-    "mail-test": "проверка SMTP-настроек пробным письмом (почта — ICE-45)",
 }
 
 RUN_HELP = "основной сценарий: архив → расчёт → прогноз → ранжирование → вывод"
@@ -192,7 +186,7 @@ def _add_output_keys(command: argparse.ArgumentParser) -> None:
     command.add_argument(
         "--out",
         metavar="СПОСОБЫ",
-        help="способы вывода через запятую: console, file[:PATH], email "
+        help="способы вывода через запятую: console, file[:PATH] "
         "(по умолчанию — delivery.out из конфига)",
     )
     command.add_argument(
@@ -208,7 +202,7 @@ def _add_output_keys(command: argparse.ArgumentParser) -> None:
     command.add_argument(
         "--dry-run",
         action="store_true",
-        help="посчитать отчёт, но не писать файлы и не отправлять письма",
+        help="посчитать отчёт, но не писать файлы",
     )
 
 
@@ -313,11 +307,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fetch.set_defaults(handler="fetch")
 
-    for name, help_text in PENDING_COMMANDS.items():
-        pending = subparsers.add_parser(name, help=help_text, description=help_text)
-        _add_config_key(pending)
-        pending.set_defaults(handler="pending")
-
     return parser
 
 
@@ -392,8 +381,6 @@ def _run_locations(path: str) -> int:
         )
         if location.hazards:
             print(f"    опасности: {'; '.join(location.hazards)}")
-        if location.subscribers:
-            print(f"    подписчики: {', '.join(location.subscribers)}")
     return EXIT_OK
 
 
@@ -454,7 +441,7 @@ def _parse_out(value: str | None, config: Config) -> tuple[str, ...]:
     """Способы вывода: ``--out`` или ``delivery.out`` из конфига (FR-29, FR-30).
 
     ``--out`` заменяет список из конфига, а не дополняет его: иначе ключом нельзя
-    было бы убрать мешающий вывод (лишний файл в cron).
+    было бы убрать мешающий вывод (лишний файл).
     """
     if value is None:
         return config.delivery.out
@@ -468,7 +455,7 @@ def _parse_out(value: str | None, config: Config) -> tuple[str, ...]:
             items.append(f"{FILE_PREFIX}{item[len(FILE_PREFIX) :].strip()}")
             continue
         raise CliUsageError(
-            f"--out: способ {item!r} не поддержан; ожидается console, file[:PATH] или email"
+            f"--out: способ {item!r} не поддержан; ожидается console или file[:PATH]"
         )
     if not items:
         raise CliUsageError("--out: список способов вывода пуст")
@@ -563,8 +550,7 @@ def _deliver(
     Отчёт у состоявшегося прогона всегда есть: если не посчиталась ни одна локация,
     конвейер поднимает :class:`~iceradar.pipeline.PipelineNoDataError` и доставка не
     вызывается. Возвращаемый код — 0 или 4: 4 получают частичный прогон, ограниченное
-    покрытие, пропавший прогноз и невыполненный вывод (``email`` до ICE-45), и именно
-    это и есть повод для мониторинга cron (FR-35).
+    покрытие и пропавший прогноз (FR-35).
     """
     report = outcome.report
     if report is None:
@@ -575,17 +561,6 @@ def _deliver(
     partial = outcome.needs_attention
     for item in outputs:
         if item == "console":
-            continue
-        if item == "email":
-            if args.dry_run:
-                print("iceradar: dry-run: письмо не отправлено (почта — ICE-45)", file=sys.stderr)
-            else:
-                print(
-                    "iceradar: вывод email ещё не поддержан (почта — ICE-45): "
-                    "отчёт готов, но не отправлен",
-                    file=sys.stderr,
-                )
-                partial = True
             continue
         note = _write_report(
             report,
@@ -703,21 +678,12 @@ def _run_fetch(args: argparse.Namespace) -> int:
     return EXIT_NO_DATA if len(failed) == len(locations) else EXIT_PARTIAL
 
 
-def _run_pending(args: argparse.Namespace) -> int:
-    """Команда объявлена в 1.9, но ждёт своего этапа: сказать и вернуть 1 (FR-35)."""
-    print(
-        f"iceradar: команда {args.command!r} ещё не реализована: почта — ICE-45",
-        file=sys.stderr,
-    )
-    return EXIT_ERROR
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа консольной команды; вернуть код возврата процесса (FR-35).
 
     Ошибки настроек, занятая блокировка и непредвиденный сбой превращаются в коды
-    2, 1 и 1: команду зовёт cron, и она обязана сказать, что случилось, а не упасть
-    с traceback (FR-33, FR-35).
+    2, 1 и 1: команда обязана сказать, что случилось, а не упасть с traceback
+    (FR-33, FR-35).
     """
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -735,8 +701,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_pipeline_command(args, history=True)
         if handler == "fetch":
             return _run_fetch(args)
-        if handler == "pending":
-            return _run_pending(args)
         raise CliUsageError(f"команда {args.command!r} не поддержана")
     except CliUsageError as error:
         print(f"iceradar: {error}", file=sys.stderr)

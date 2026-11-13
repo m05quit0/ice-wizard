@@ -70,15 +70,10 @@ safety:
   comfortable_ice_m: 0.10
 
 delivery:
-  out: [console]                 # console | file:PATH | email
+  out: [console]                 # console | file:PATH
   file:
     path: reports/ice-radar-{date}.md
     format: md                   # md | csv | json
-  email:
-    enabled: false               # секреты SMTP — только через окружение ICERADAR_SMTP_*
-    subject_prefix: "[ice-radar]"
-    groups:
-      skaters: []                # список адресов подписчиков группы
 
 providers:
   - id: moscow_vdnh
@@ -107,7 +102,7 @@ providers:
 
   # Вариант прогноза MET Norway: только прогноз (архив — сервис Frost, по заявке), поэтому
   # запись годится как второй, взаимозаменяемый источник прогноза (FR-03) и как источник,
-  # данные которого разрешено рассылать (CC BY 4.0/NLOD, п. 3 выводов по источникам).
+  # данные которого разрешено передавать (CC BY 4.0/NLOD, п. 3 выводов по источникам).
   # - id: senezh_met_no
   #   type: met-no
   #   station_code: "27612"        # обязательное поле схемы 1.6; этим источником не используется
@@ -151,5 +146,4 @@ locations:
       min_ice_m: 0.07
       snow_max_m: 0.05
     hazards: ["родники у северного берега", "течение у истока"]
-    subscribers: ["skaters"]
     notes: "лёд проверять у истока"

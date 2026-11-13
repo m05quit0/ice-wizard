@@ -59,7 +59,6 @@ def test_example_config_parses() -> None:
     assert config.data.min_coverage == pytest.approx(0.9)
     assert config.ranking.target_day == "last"
     assert config.delivery.out == ("console",)
-    assert config.delivery.email.enabled is False
 
 
 def test_example_file_loads_from_disk() -> None:
@@ -573,22 +572,7 @@ def test_preset_model_from_config() -> None:
     assert model.params.alpha == pytest.approx(0.7)
 
 
-# --- Раздел delivery (FR-29…FR-31) --------------------------------------------
-
-
-def test_delivery_email_requires_enabled_flag() -> None:
-    """``out: [email]`` без ``email.enabled: true`` — ошибка (FR-31)."""
-    data = _example()
-    data["delivery"]["out"] = ["email"]
-    _rejects(data, "email.enabled выключен")
-    data = _example()
-    data["delivery"]["out"] = ["console", "email"]
-    data["delivery"]["email"]["enabled"] = True
-    data["delivery"]["email"]["groups"] = {"skaters": ["skater@example.org"]}
-    config = _parse(data)
-    assert config.delivery.out == ("console", "email")
-    assert config.delivery.email.subscribers("skaters") == ("skater@example.org",)
-    assert config.delivery.email.subscribers("никого") == ()
+# --- Раздел delivery (FR-29, FR-30) --------------------------------------------
 
 
 def test_delivery_file_format_and_out() -> None:

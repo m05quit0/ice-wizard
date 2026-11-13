@@ -290,7 +290,7 @@ def _date_field(
 
 
 def _str_list(section: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
-    """Прочитать список непустых строк (адреса, группы подписчиков, hazards)."""
+    """Прочитать список непустых строк (например, ``hazards`` локации)."""
     if key not in section or section[key] is None:
         return ()
     spot = f"{where}.{key}"
@@ -521,7 +521,6 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
     )
 
 
-
 #: Раздел ``melt`` (1.8.D): виды таяния приходят из :mod:`iceradar.melt`.
 _MELT_KEYS: frozenset[str] = frozenset(
     {
@@ -731,8 +730,7 @@ def _resolve_thresholds(
 REPORT_FORMATS: frozenset[str] = FILE_FORMATS
 
 _FILE_KEYS: frozenset[str] = frozenset({"path", "format"})
-_EMAIL_KEYS: frozenset[str] = frozenset({"enabled", "subject_prefix", "groups"})
-_DELIVERY_KEYS: frozenset[str] = frozenset({"out", "file", "email"})
+_DELIVERY_KEYS: frozenset[str] = frozenset({"out", "file"})
 
 
 @dataclass(frozen=True)
@@ -744,29 +742,15 @@ class FileDelivery:
 
 
 @dataclass(frozen=True)
-class EmailDelivery:
-    """Вывод письмом: группы подписчиков; секреты SMTP — только через окружение (FR-31)."""
-
-    enabled: bool = False
-    subject_prefix: str = "[ice-radar]"
-    groups: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
-
-    def subscribers(self, group: str) -> tuple[str, ...]:
-        """Адреса группы; неизвестная группа — пустой список."""
-        return self.groups.get(group, ())
-
-
-@dataclass(frozen=True)
 class DeliveryConfig:
-    """Раздел ``delivery``: способы вывода — консоль, файл, письмо (FR-29…FR-31)."""
+    """Раздел ``delivery``: способы вывода — консоль и файл (FR-29, FR-30)."""
 
     out: tuple[str, ...] = ("console",)
     file: FileDelivery = field(default_factory=FileDelivery)
-    email: EmailDelivery = field(default_factory=EmailDelivery)
 
 
 def _parse_out(section: Mapping[str, Any], where: str) -> tuple[str, ...]:
-    """Прочитать ``delivery.out``: ``console``, ``file:PATH`` или ``email`` (FR-29)."""
+    """Прочитать ``delivery.out``: ``console`` или ``file:PATH`` (FR-29)."""
     if section.get("out") is None:
         return ("console",)
     spot = f"{where}.out"
@@ -775,8 +759,8 @@ def _parse_out(section: Mapping[str, Any], where: str) -> tuple[str, ...]:
         if not isinstance(raw, str) or not raw.strip():
             _fail(spot, f"ожидалась непустая строка, получено {_describe(raw)}")
         item = raw.strip()
-        if item != "console" and item != "email" and not item.startswith("file:"):
-            _fail(spot, f"неизвестный способ вывода {item!r}: console, file:PATH или email")
+        if item != "console" and not item.startswith("file:"):
+            _fail(spot, f"неизвестный способ вывода {item!r}: console или file:PATH")
         if item.startswith("file:") and not item[len("file:") :].strip():
             _fail(spot, "после file: нужен путь")
         items.append(item)
@@ -786,7 +770,7 @@ def _parse_out(section: Mapping[str, Any], where: str) -> tuple[str, ...]:
 
 
 def _parse_delivery(root: Mapping[str, Any]) -> DeliveryConfig:
-    """Разобрать ``delivery``; письмо в ``out`` требует ``email.enabled: true`` (FR-31)."""
+    """Разобрать ``delivery``: способы вывода и параметры файла (FR-29, FR-30)."""
     where = "delivery"
     section = _section(root, where, "")
     _check_keys(section, _DELIVERY_KEYS, where)
@@ -798,27 +782,7 @@ def _parse_delivery(root: Mapping[str, Any]) -> DeliveryConfig:
         format=_str_field(file_section, "format", f"{where}.file", "md", allowed=REPORT_FORMATS),
     )
 
-    email_section = _section(section, "email", where)
-    _check_keys(email_section, _EMAIL_KEYS, f"{where}.email")
-    groups_raw = email_section.get("groups")
-    groups: dict[str, tuple[str, ...]] = {}
-    if groups_raw is not None:
-        groups_spot = f"{where}.email.groups"
-        for group, addresses in _mapping(groups_raw, groups_spot).items():
-            groups[group] = _str_list({group: addresses}, group, groups_spot)
-    email = EmailDelivery(
-        enabled=_bool_field(email_section, "enabled", f"{where}.email", False),
-        subject_prefix=_str_field(email_section, "subject_prefix", f"{where}.email", "[ice-radar]"),
-        groups=groups,
-    )
-
-    out = _parse_out(section, where)
-    if "email" in out and not email.enabled:
-        _fail(
-            f"{where}.out",
-            "вывод email указан, но email.enabled выключен (FR-31)",
-        )
-    return DeliveryConfig(out=out, file=file_delivery, email=email)
+    return DeliveryConfig(out=_parse_out(section, where), file=file_delivery)
 
 
 # --- Провайдеры (FR-03) -------------------------------------------------------
@@ -968,7 +932,6 @@ LOCATION_KEYS: frozenset[str] = frozenset(
         "measurements",
         "thresholds",
         "hazards",
-        "subscribers",
         "notes",
     }
 )
@@ -1068,7 +1031,6 @@ class LocationConfig:
     thresholds: Thresholds
     measurements: tuple[Measurement, ...] = ()
     hazards: tuple[str, ...] = ()
-    subscribers: tuple[str, ...] = ()
     notes: str | None = None
 
     def latest_measurement(self, before: date) -> Measurement | None:
@@ -1113,7 +1075,6 @@ def _parse_location(
         ),
         measurements=_parse_measurements(section, where),
         hazards=_str_list(section, "hazards", where),
-        subscribers=_str_list(section, "subscribers", where),
         notes=None if section.get("notes") is None else _str_field(section, "notes", where),
     )
 
@@ -1406,7 +1367,6 @@ __all__ = [
     "ConfigError",
     "DataConfig",
     "DeliveryConfig",
-    "EmailDelivery",
     "FileDelivery",
     "GeneralConfig",
     "InitialState",

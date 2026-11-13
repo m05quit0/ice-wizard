@@ -336,18 +336,6 @@ def test_run_dry_run_does_not_write_file(
     assert "не записан" in capsys.readouterr().err
 
 
-def test_run_email_output_is_partial(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
-) -> None:
-    """``--out email`` до почты (ICE-45): отчёт готов, письма нет — код 4 (FR-31, FR-35)."""
-    config = _write_config(tmp_path)
-    code = cli.main(["run", "--config", str(config), "--days", "3", "--out", "email"])
-    assert code == cli.EXIT_PARTIAL
-    assert "не отправлен" in capsys.readouterr().err
-    code = cli.main(["run", "--config", str(config), "--days", "3", "--out", "email", "--dry-run"])
-    assert code == cli.EXIT_OK
-
-
 def test_run_unknown_output_is_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
@@ -495,11 +483,3 @@ def test_fetch_without_data_gives_code_three(
     code = cli.main(["fetch", "--config", str(config), "--days", "3"])
     assert code == cli.EXIT_NO_DATA
     assert "заглушка" in capsys.readouterr().err
-
-
-def test_mail_test_waits_for_its_stage(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """``mail-test`` объявлена в 1.9, но включается вместе с почтой (ICE-45): код 1."""
-    config = _write_config(tmp_path)
-    code = cli.main(["mail-test", "--config", str(config)])
-    assert code == cli.EXIT_ERROR
-    assert "ICE-45" in capsys.readouterr().err
