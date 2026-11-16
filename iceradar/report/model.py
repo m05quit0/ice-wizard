@@ -14,7 +14,11 @@
   ряда состояний, минимум/средняя температура и ATDD из часового ряда
   (пропуски не подменяются нулём, P7);
 * паспорт локации (:class:`LocationMeta`) — то, что задано конфигом: точка
-  источника, атрибуция (FR-37) и происхождение начального состояния (FR-32).
+  источника, атрибуция (FR-37) и происхождение начального состояния (FR-32);
+* коридор эмпирических методов (:class:`ModelCorridor`) — толщина в том же
+  целевом моменте, но посчитанная пресетами ``stefan``/``ashton``/``ajne``:
+  ряды пресетов считает конвейер, отчёт берёт из них значение целевого часа
+  (ICE-50, решение Q7).
 
 Порядок строк — порядок отчёта 1.10: рейтинг по FR-26, затем исключённые в
 порядке конфигурации (:func:`build_report` переносит его из :class:`Ranking`).
@@ -28,6 +32,7 @@ from datetime import date, datetime, timezone
 from typing import TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..models import PRESET_MODELS
 from ..providers.base import HourlySeries
 from ..ranking import Ranking, RankingEntry, RankingThresholds
 from ..state import StateSeries
@@ -43,6 +48,7 @@ __all__ = [
     "DailyBreakdown",
     "LocationMeta",
     "LocationReport",
+    "ModelCorridor",
     "Report",
     "ReportError",
     "as_local",
@@ -133,6 +139,48 @@ class DailyBreakdown:
 
 
 @dataclass(frozen=True)
+class ModelCorridor:
+    """Коридор эмпирических методов: та же толщина, но посчитанная пресетами (ICE-50).
+
+    Зачем: ядро (``energy``) учитывает ветер, облачность и снег, а пресеты
+    ``stefan``/``ashton``/``ajne`` — грубее. Их разброс показывает, насколько
+    расчёт зависит от выбора модели (решение Q7): ядро — это расчёт, коридор —
+    мера осторожности. Величины — толщина в *том же* целевом моменте, что у
+    строки ранжирования: сравнивать разные часы нельзя.
+    """
+
+    values: tuple[tuple[str, float], ...]
+    """Имя пресета → толщина в целевом моменте, м; порядок — ``models.PRESET_MODELS``."""
+
+    @property
+    def low_m(self) -> float:
+        """Нижняя граница коридора, м: минимум по пресетам."""
+        return min(value for _, value in self.values)
+
+    @property
+    def high_m(self) -> float:
+        """Верхняя граница коридора, м: максимум по пресетам."""
+        return max(value for _, value in self.values)
+
+    @property
+    def spread_m(self) -> float:
+        """Размах коридора, м: ``high - low``."""
+        return self.high_m - self.low_m
+
+    @property
+    def range_text(self) -> str:
+        """Коридор строкой: ``4.2…6.8 см``; совпадение пресетов — одно значение."""
+        if self.low_m == self.high_m:
+            return cm_text(self.low_m)
+        return f"{cm_value(self.low_m)}…{cm_text(self.high_m)}"
+
+    @property
+    def models_text(self) -> str:
+        """Пресеты с их толщинами: ``stefan 5.1 см, ashton 3.4 см, ajne 4.2 см``."""
+        return ", ".join(f"{name} {cm_text(value)}" for name, value in self.values)
+
+
+@dataclass(frozen=True)
 class LocationReport:
     """Всё, что отчёт знает о локации: результат ранжирования, паспорт и сутки.
 
@@ -157,6 +205,8 @@ class LocationReport:
     first_utc: datetime | None = None
     last_utc: datetime | None = None
     forecast_from: datetime | None = None
+    corridor: ModelCorridor | None = None
+    """Коридор эмпирических методов в целевом моменте (ICE-50); ``None`` — считать не из чего."""
 
     @property
     def location_id(self) -> str:
@@ -197,6 +247,13 @@ class LocationReport:
             return ""
         moments = ", ".join(moment_pair(moment, self.meta.timezone) for moment in self.seams)
         return f"стык архива и прогноза: {moments}"
+
+    @property
+    def corridor_text(self) -> str:
+        """Коридор эмпирических методов строкой для ``md`` (ICE-50); пусто — коридора нет."""
+        if self.corridor is None:
+            return ""
+        return f"{self.corridor.range_text} ({self.corridor.models_text})"
 
 
 @dataclass(frozen=True)
@@ -461,11 +518,14 @@ def build_location_report(
     states: StateSeries,
     entry: RankingEntry,
     forecast_from: datetime | None = None,
+    corridor_states: Mapping[str, StateSeries] | None = None,
 ) -> LocationReport:
     """Собрать строку отчёта по локации (FR-27, FR-32, FR-37).
 
     ``series`` и ``states`` — тот же отрезок времени, что ушёл в ранжирование:
     индексы часов и точек обязаны совпадать, иначе отчёт показал бы чужие числа.
+    ``corridor_states`` — ряды пресетов по тому же отрезку (ICE-50): коридор
+    берётся из них, а не считается здесь, потому что модели считает конвейер.
     """
     if len(series.points) != states.steps:
         raise ReportError(
@@ -484,7 +544,43 @@ def build_location_report(
         first_utc=series.first_utc,
         last_utc=series.last_utc,
         forecast_from=forecast_from,
+        corridor=_corridor(meta, states, entry, corridor_states),
     )
+
+
+def _corridor(
+    meta: LocationMeta,
+    states: StateSeries,
+    entry: RankingEntry,
+    preset_states: Mapping[str, StateSeries] | None,
+) -> ModelCorridor | None:
+    """Взять толщину пресетов в целевом моменте — коридор неопределённости (ICE-50).
+
+    Ряды пресетов обязаны совпадать с рядом прогона по индексам: иначе коридор
+    показал бы толщину другого часа, и разброс читался бы как физика. Целевого
+    момента нет (нет данных или льда) — коридора тоже нет: сравнивать нечего (P7).
+    Пресет без ряда пропускается, но пусть лучше пропуск виден в подписи, чем
+    подставленное число: значение берётся только из посчитанного ряда.
+    """
+    if not preset_states or entry.target_time is None:
+        return None
+    index = entry.target_index
+    if not 0 <= index < states.steps:
+        raise ReportError(
+            f"{meta.location_id}: целевой час {index} вне ряда ({states.steps} шагов)"
+        )
+    values: list[tuple[str, float]] = []
+    for name in PRESET_MODELS:
+        preset = preset_states.get(name)
+        if preset is None:
+            continue
+        if preset.steps != states.steps:
+            raise ReportError(
+                f"{meta.location_id}: ряд пресета {name} — {preset.steps} шагов, "
+                f"у прогона {states.steps}: коридор обязан считаться по тому же ряду"
+            )
+        values.append((name, preset.points[index].h_ice_m))
+    return ModelCorridor(values=tuple(values)) if values else None
 
 
 def build_report(

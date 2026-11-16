@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from iceradar.config import tz_database_available
+from iceradar.models import PRESET_MODELS
 from iceradar.models.base import IceState
 from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
 from iceradar.ranking import (
@@ -40,6 +41,7 @@ from iceradar.ranking import (
     rank_locations,
 )
 from iceradar.report import (
+    CORRIDOR_NOTE,
     DASH,
     DEFAULT_FORMAT,
     DISCLAIMER,
@@ -48,6 +50,7 @@ from iceradar.report import (
     SHORT_REASONS,
     LocationMeta,
     LocationReport,
+    ModelCorridor,
     Report,
     ReportError,
     as_local,
@@ -72,7 +75,7 @@ from iceradar.report import (
 from iceradar.report.console import day_days, day_labels
 from iceradar.report.csv_out import all_days, columns
 from iceradar.snow import SnowParams
-from iceradar.state import integrate
+from iceradar.state import StateSeries, integrate
 from iceradar.units import m_to_cm
 
 UTC = timezone.utc
@@ -119,15 +122,19 @@ class _Case:
     point: str = "станция ВМО 27612"
     initial_state: str = INITIAL
 
-    def rank_input(self) -> RankingInput:
-        """Прогон локации так, как его собирает конвейер: ряд → интегратор → пороги."""
+    def series(self) -> HourlySeries:
+        """Ряд локации: часы от :data:`START` с постоянной температурой и снегом."""
         values = list(self.temps) if self.temps is not None else [self.temp_c] * self.hours
-        series = HourlySeries.from_points(
+        return HourlySeries.from_points(
             [_hour(index, temp, self.snow_kg_m2) for index, temp in enumerate(values)],
             source=ATTRIBUTION,
             kind=SeriesKind.MERGED,
             seams=(START + timedelta(hours=ARCHIVE_HOURS),),
         )
+
+    def rank_input(self) -> RankingInput:
+        """Прогон локации так, как его собирает конвейер: ряд → интегратор → пороги."""
+        series = self.series()
         states = integrate(
             series.to_forcing(),
             model="energy",
@@ -167,13 +174,38 @@ class _Case:
         )
 
 
+def _presets(case: _Case) -> dict[str, StateSeries]:
+    """Ряды пресетов по тому же ряду и тому же старту, что ядро теста (ICE-50).
+
+    Конвейер делает ровно это: те же данные, то же начальное состояние, та же
+    снеговая ветвь — меняется только модель. Разойдись входы, и «коридор»
+    показывал бы разницу входов, а не разницу моделей.
+    """
+    series = case.series()
+    return {
+        name: integrate(
+            series.to_forcing(),
+            model=name,
+            init_state=IceState(h_ice_m=case.h_ice_m),
+            snow=SnowParams(),
+        )
+        for name in PRESET_MODELS
+    }
+
+
 def _report(
     cases: Sequence[_Case],
     *,
     params: RankingParams | None = None,
     generated_at: datetime = GENERATED,
+    corridor: bool = False,
 ) -> Report:
-    """Полный шаг отчёта: ранжирование → подробности → сборка (шаги 6 и 7 конвейера)."""
+    """Полный шаг отчёта: ранжирование → подробности → сборка (шаги 6 и 7 конвейера).
+
+    ``corridor=True`` добавляет к подробностям ряды пресетов — так же, как это
+    делает конвейер (ICE-50); по умолчанию коридора нет, и большинство проверок
+    остаётся про сам отчёт.
+    """
     inputs = [case.rank_input() for case in cases]
     ranking = rank_locations(inputs, params=params)
     by_id = {item.location_id: item for item in inputs}
@@ -187,6 +219,7 @@ def _report(
             states=item.states,
             entry=entry,
             forecast_from=item.forecast_from,
+            corridor_states=_presets(case) if corridor else None,
         )
     return build_report(
         generated_at=generated_at,
@@ -884,3 +917,114 @@ def test_report_without_locations_keeps_disclaimer() -> None:
 
     payload = json.loads(render_json(report))
     assert payload["locations"] == [] and payload["disclaimer"] == DISCLAIMER
+
+
+# --- Коридор эмпирических методов (ICE-50, решение Q7) -------------------------
+
+
+def test_corridor_takes_preset_thickness_at_target_moment() -> None:
+    """Коридор — толщина пресетов в том же целевом часе, что у строки рейтинга (ICE-50)."""
+    report = _report([_Case()], corridor=True)
+    item = report.locations[0]
+    corridor = item.corridor
+    assert corridor is not None
+    assert tuple(name for name, _ in corridor.values) == PRESET_MODELS
+
+    presets = _presets(_Case())
+    for name, value in corridor.values:
+        assert value == pytest.approx(presets[name].points[item.entry.target_index].h_ice_m)
+    assert corridor.low_m == pytest.approx(min(value for _, value in corridor.values))
+    assert corridor.high_m == pytest.approx(max(value for _, value in corridor.values))
+    assert corridor.spread_m == pytest.approx(corridor.high_m - corridor.low_m)
+
+
+def test_corridor_needs_target_moment_and_matching_rows() -> None:
+    """Нет целевого момента — нет коридора; чужой ряд пресета — ошибка сборки (P7)."""
+    blank = _report([_Case(hours=0)], corridor=True).excluded[0]
+    assert blank.corridor is None
+    assert blank.corridor_text == ""
+
+    case = _Case()
+    item = case.rank_input()
+    entry = rank_locations([item]).best
+    assert entry is not None
+    presets = _presets(case)
+    stefan = presets["stefan"]
+    presets["stefan"] = StateSeries(
+        model=stefan.model, step_seconds=stefan.step_seconds, points=stefan.points[:-1]
+    )
+    with pytest.raises(ReportError, match="пресета stefan"):
+        build_location_report(
+            case.meta(),
+            series=item.series,
+            states=item.states,
+            entry=entry,
+            corridor_states=presets,
+        )
+
+
+def test_corridor_absent_without_preset_rows() -> None:
+    """Коридор собирается только из посчитанных рядов: пустого набора мало (P7)."""
+    case = _Case()
+    item = case.rank_input()
+    entry = rank_locations([item]).best
+    assert entry is not None
+    meta = case.meta()
+    plain = build_location_report(meta, series=item.series, states=item.states, entry=entry)
+    assert plain.corridor is None
+
+    empty: dict[str, StateSeries] = {}
+    hollow = build_location_report(
+        meta, series=item.series, states=item.states, entry=entry, corridor_states=empty
+    )
+    assert hollow.corridor is None
+
+
+def test_corridor_texts() -> None:
+    """Диапазон и состав коридора строкой: внутри СИ, в тексте — сантиметры (P1)."""
+    corridor = ModelCorridor(values=(("stefan", 0.042), ("ashton", 0.068), ("ajne", 0.051)))
+    assert corridor.range_text == "4.2…6.8 см"
+    assert corridor.models_text == "stefan 4.2 см, ashton 6.8 см, ajne 5.1 см"
+    assert corridor.spread_m == pytest.approx(0.026)
+
+    same = ModelCorridor(values=(("stefan", 0.05),))
+    assert same.range_text == "5.0 см"
+
+    counted = _report([_Case()], corridor=True).locations[0]
+    assert counted.corridor is not None
+    text = f"{counted.corridor.range_text} ({counted.corridor.models_text})"
+    assert counted.corridor_text == text
+
+
+def test_markdown_shows_corridor_and_note() -> None:
+    """``md``: коридор в карточке локации, оговорка — один раз в подвале (ICE-50)."""
+    report = _report([_Case()], corridor=True)
+    item = report.locations[0]
+    text = render_markdown(report)
+    assert f"- **Коридор эмпирических методов:** {item.corridor_text}" in text
+    assert item.corridor_text != ""
+    assert text.count(CORRIDOR_NOTE) == 1
+
+    silent = render_markdown(_single())
+    assert "Коридор" not in silent
+    assert CORRIDOR_NOTE not in silent
+
+
+def test_json_carries_corridor_and_null_without_it() -> None:
+    """``json``: коридор структурой, а там, где его нет, — ``null`` (ICE-50, FR-30)."""
+    payload = json.loads(render_json(_report([_Case()], corridor=True)))
+    corridor = payload["locations"][0]["corridor"]
+    assert corridor is not None
+    assert set(corridor["models"]) == set(PRESET_MODELS)
+    assert corridor["low_m"] <= corridor["high_m"]
+    assert corridor["spread_m"] == pytest.approx(corridor["high_m"] - corridor["low_m"])
+    assert corridor["note"] == CORRIDOR_NOTE
+
+    assert json.loads(render_json(_single()))["locations"][0]["corridor"] is None
+
+
+def test_console_keeps_rating_format_without_corridor() -> None:
+    """Консоль остаётся форматом 1.10: коридор живёт в ``md`` и ``json`` (ICE-50, Q7)."""
+    report = _report([_Case()], corridor=True)
+    assert report.locations[0].corridor is not None
+    assert "Коридор" not in render_console(report)

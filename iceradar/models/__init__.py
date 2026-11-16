@@ -19,6 +19,7 @@ from .stefan import StefanModel, StefanParams
 __all__ = [
     "MODEL_PARAMS",
     "MODEL_REGISTRY",
+    "PRESET_MODELS",
     "AjneModel",
     "AjneParams",
     "AshtonModel",
@@ -55,6 +56,12 @@ MODEL_PARAMS: dict[str, type[Any]] = {
     "ashton": AshtonParams,
     "stefan": StefanParams,
 }
+
+#: Эмпирические пресеты того же уравнения — «коридор» отчёта (ICE-50, решение Q7).
+#: Порядок фиксирован: он же порядок значений в отчёте. Ядро ``energy`` в коридор
+#: не входит: оно и есть расчёт, а коридор показывает, насколько тот зависит от
+#: выбора модели.
+PRESET_MODELS: tuple[str, ...] = ("stefan", "ashton", "ajne")
 
 
 def create_model(name: str, params: object | None = None) -> IceModel:

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 import yaml
 from iceradar.config import Config, ProviderConfig, parse_config
+from iceradar.models import PRESET_MODELS
 from iceradar.pipeline import (
     PipelineError,
     PipelineNoDataError,
@@ -35,7 +37,7 @@ from iceradar.providers.base import (
     WeatherProvider,
     hour_key,
 )
-from iceradar.report import DASH, Report, render
+from iceradar.report import CORRIDOR_NOTE, DASH, Report, render
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
@@ -284,6 +286,58 @@ def test_report_window_keeps_only_target_days() -> None:
     assert run.entry.h_ice_m > 0.0
     assert run.entry.rank == 1
     assert len(run.series.points) == run.states.steps == row.hours
+
+
+def test_corridor_matches_core_when_model_is_preset() -> None:
+    """Модель прогона — пресет: его число в коридоре равно строке рейтинга (ICE-50, P7)."""
+    data = _data()
+    data["general"]["model"] = "stefan"
+    config = _config(data)
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        clock=_clock(NOW),
+    )
+    run = outcome.runs[0]
+    item = run.report
+    corridor = item.corridor
+    assert corridor is not None
+    assert tuple(name for name, _ in corridor.values) == PRESET_MODELS
+    # Тот же ряд, то же состояние старта, те же параметры — совпадение обязано быть точным.
+    assert dict(corridor.values)["stefan"] == pytest.approx(item.entry.h_ice_m)
+    assert item.entry.h_ice_m == pytest.approx(run.entry.h_ice_m)
+
+
+def test_corridor_reaches_markdown_and_json() -> None:
+    """Коридор доходит до ``md`` и ``json`` прогона, а консоль остаётся 1.10 (ICE-50)."""
+    config = _config()
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        clock=_clock(NOW),
+    )
+    report = _report(outcome)
+    item = report.locations[0]
+    corridor = item.corridor
+    assert corridor is not None
+    assert corridor.low_m <= corridor.high_m
+    assert item.corridor_text == f"{corridor.range_text} ({corridor.models_text})"
+
+    markdown = render(report, format="md")
+    assert f"- **Коридор эмпирических методов:** {item.corridor_text}" in markdown
+    assert CORRIDOR_NOTE in markdown
+
+    payload = json.loads(render(report, format="json"))
+    saved = payload["locations"][0]["corridor"]
+    assert saved is not None
+    assert set(saved["models"]) == set(PRESET_MODELS)
+    assert saved["note"] == CORRIDOR_NOTE
+
+    assert "Коридор" not in render(report, format="console")
 
 
 def test_history_uses_archive_only() -> None:

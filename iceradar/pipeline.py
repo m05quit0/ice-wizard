@@ -21,6 +21,9 @@
 * **Целевое окно ранжирования** (FR-23, FR-24): в ``run`` — стык архива и
   прогноза, в ``history`` — начало запрошенного периода. Окно расчёта при этом
   может начинаться раньше: состояние на начало окна надо чем-то завести.
+* **Коридор неопределённости** (ICE-50, решение Q7): тот же ряд считается ещё и
+  эмпирическими пресетами (``stefan``/``ashton``/``ajne``) — отчёт показывает
+  по ним разброс толщины и тем самым меру осторожности, а не один ответ.
 
 Сбой одной локации не срывает прогон: источник может не ответить по одному
 водоёму (FR-32, FR-35) — локация попадает в :attr:`RunOutcome.failures`, остальные
@@ -31,12 +34,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from .config import Config, LocationConfig, ProviderConfig
-from .models.base import IceState
+from .models import PRESET_MODELS
+from .models.base import Forcing, IceState
 from .onset import find_onset
 from .providers.base import (
     HourlySeries,
@@ -408,6 +412,8 @@ class _Prepared:
     start_estimated: bool
     coverage_limited: bool
     forecast_missing: bool
+    corridor: Mapping[str, StateSeries]
+    """Ряды пресетов по тому же отрезку окна — «коридор» отчёта (ICE-50)."""
 
 
 def _stop_reason(started: datetime, clock: Clock, max_runtime_s: float | None) -> str | None:
@@ -499,6 +505,7 @@ def _assemble(
             states=item.states,
             entry=entries[item.location.id],
             forecast_from=item.forecast_from,
+            corridor_states=item.corridor,
         )
         for item in prepared
     }
@@ -600,15 +607,19 @@ def _prepare(
             forecast_missing = True
             forecast_note = "прогноз не добавил часов: ряд кончается архивом"
             logger.warning("локация %s: %s", location.id, forecast_note)
+    forcing = merged.to_forcing()
     states = integrate(
-        merged.to_forcing(),
+        forcing,
         model=config.model(),
         init_state=state,
         step_seconds=settings.step_seconds,
         melt=config.melt_params() if settings.with_melt else None,
         snow=config.snow_params(location),
     )
-    series, states = _clip(merged, states, settings, location_id=location.id)
+    span = _clip_span(merged, settings, location_id=location.id)
+    series = merged.window(*span)
+    states = _clip_states(states, merged, *span)
+    corridor = _preset_states(config, location, settings, merged, forcing, state, span)
     forecast_from = min(series.seams) if series.seams else None
     meta = LocationMeta(
         location_id=location.id,
@@ -641,6 +652,7 @@ def _prepare(
         start_estimated=seed.estimated,
         coverage_limited=coverage_limited,
         forecast_missing=forecast_missing,
+        corridor=corridor,
     )
 
 
@@ -765,20 +777,14 @@ def _seed_at(
     )
 
 
-def _clip(
-    series: HourlySeries,
-    states: StateSeries,
-    settings: RunSettings,
-    *,
-    location_id: str,
-) -> tuple[HourlySeries, StateSeries]:
-    """Оставить в ряду и состояниях только часы окна отчёта (FR-15, FR-32).
+def _clip_span(
+    series: HourlySeries, settings: RunSettings, *, location_id: str
+) -> tuple[datetime, datetime]:
+    """Границы окна отчёта внутри ряда (FR-15, FR-32).
 
     Разогрев состояния идёт до начала окна и в отчёт не попадает: он говорит о
-    запрошенном периоде. Ряд и состояния режутся по одному списку индексов,
-    поэтому их длины не могут разъехаться (это же проверяет
-    :class:`~iceradar.ranking.RankingInput`). Если в окне нет ни одного часа —
-    «данных нет» (FR-35), а не пустая строка отчёта.
+    запрошенном периоде. Если в окне нет ни одного часа — «данных нет» (FR-35),
+    а не пустая строка отчёта.
     """
     first, last = series.first_utc, series.last_utc
     if first is None or last is None:
@@ -789,12 +795,55 @@ def _clip(
             f"{location_id}: данных за окно {settings.date_text()} нет: ряд покрывает "
             f"{first.date().isoformat()}…{last.date().isoformat()} (UTC)"
         )
+    return start, end
+
+
+def _clip_states(
+    states: StateSeries, series: HourlySeries, start: datetime, end: datetime
+) -> StateSeries:
+    """Состояния часов ``start…end``: часы выбираются по ряду, поэтому длины не разъедутся.
+
+    Так режутся и ядро, и пресеты коридора (ICE-50): индексы состояний остаются
+    индексами часов, а значит целевой час ранжирования указывает на один и тот же
+    момент у всех моделей.
+    """
     indexes = [index for index, point in enumerate(series.points) if start <= point.time_utc <= end]
-    return series.window(start, end), StateSeries(
+    return StateSeries(
         model=states.model,
         step_seconds=states.step_seconds,
         points=tuple(states.points[index] for index in indexes),
     )
+
+
+def _preset_states(
+    config: Config,
+    location: LocationConfig,
+    settings: RunSettings,
+    merged: HourlySeries,
+    forcing: Sequence[Forcing],
+    state: IceState,
+    span: tuple[datetime, datetime],
+) -> dict[str, StateSeries]:
+    """Посчитать эмпирические пресеты по тем же данным — «коридор» отчёта (ICE-50).
+
+    Данные, начальное состояние и параметры берутся те же, что у ядра: коридор
+    обязан отличаться только моделью, иначе разброс показывал бы не выбор модели,
+    а разницу входов. Пресет, совпавший с моделью прогона (``--model stefan``),
+    считается наравне с остальными: тогда его число в коридоре и в строке рейтинга
+    совпадут, и это видно, а не скрыто (P7).
+    """
+    corridor: dict[str, StateSeries] = {}
+    for name in PRESET_MODELS:
+        preset = integrate(
+            forcing,
+            model=config.model(name),
+            init_state=state,
+            step_seconds=settings.step_seconds,
+            melt=config.melt_params() if settings.with_melt else None,
+            snow=config.snow_params(location),
+        )
+        corridor[name] = _clip_states(preset, merged, *span)
+    return corridor
 
 
 def _endpoint_point(provider: ProviderConfig, *, forecast: bool) -> ProviderPoint:

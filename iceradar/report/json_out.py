@@ -16,8 +16,8 @@ import json
 from typing import Any
 
 from ..ranking import RankingNote
-from .model import DailyBreakdown, LocationReport, Report, iso_moment
-from .texts import DISCLAIMER, status_label, target_day_note
+from .model import DailyBreakdown, LocationReport, ModelCorridor, Report, iso_moment
+from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label, target_day_note
 
 __all__ = ["render_json", "report_dict"]
 
@@ -91,6 +91,7 @@ def _location(item: LocationReport) -> dict[str, Any]:
             "archive": meta.archive_attribution,
             "forecast": meta.forecast_attribution,
         },
+        "corridor": _corridor(item.corridor),
         "data": _data(item),
         "daily": [_day(day) for day in item.daily],
     }
@@ -99,6 +100,24 @@ def _location(item: LocationReport) -> dict[str, Any]:
 def _note(note: RankingNote) -> dict[str, str]:
     """Причина исключения или предупреждение: код и текст рядом (FR-25, FR-39)."""
     return {"code": note.code, "text": note.text}
+
+
+def _corridor(corridor: ModelCorridor | None) -> dict[str, Any] | None:
+    """Коридор эмпирических методов в целевом моменте (ICE-50); ``None`` — не считался.
+
+    Границы и разброс лежат рядом с самими значениями: машинному читателю нужны и
+    они (сравнения, графики), и состав коридора — какая модель дала какую толщину.
+    Оговорка идёт тем же полем, что и у человека в ``md`` (FR-38).
+    """
+    if corridor is None:
+        return None
+    return {
+        "low_m": corridor.low_m,
+        "high_m": corridor.high_m,
+        "spread_m": corridor.spread_m,
+        "models": {name: value for name, value in corridor.values},
+        "note": CORRIDOR_NOTE,
+    }
 
 
 def _data(item: LocationReport) -> dict[str, Any]:

@@ -18,7 +18,7 @@ import yaml
 from iceradar.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
 from iceradar.config import Config, ConfigError, load_config, parse_config, tz_database_available
 from iceradar.melt import MeltAwareModel
-from iceradar.models import EnergyModel, StefanModel
+from iceradar.models import PRESET_MODELS, EnergyModel, StefanModel, UnknownModelError
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
 
@@ -570,6 +570,29 @@ def test_preset_model_from_config() -> None:
     model = _parse(data).model()
     assert isinstance(model, StefanModel)
     assert model.params.alpha == pytest.approx(0.7)
+
+
+def test_named_model_builds_preset_alongside_core() -> None:
+    """``model(name=...)`` собирает любую модель реестра — вход «коридора» (ICE-50)."""
+    data = _example()
+    data["models"]["stefan"] = {"alpha": 0.7}
+    data["melt"]["model"] = "degree_day"
+    config = _parse(data)
+    assert isinstance(config.model(), EnergyModel)  # ядро остаётся из ``general.model``
+    stefan = config.model("stefan")
+    assert isinstance(stefan, StefanModel)
+    assert stefan.params.alpha == pytest.approx(0.7)
+    # Порядок состава коридора один и тот же — его задаёт PRESET_MODELS, а не порядок конфига.
+    assert [config.model(name).name for name in PRESET_MODELS] == ["stefan", "ashton", "ajne"]
+    wrapped = config.model("ajne", with_melt=True)
+    assert isinstance(wrapped, MeltAwareModel)
+    assert wrapped.name == "ajne+degree_day"
+
+
+def test_unknown_model_name_is_rejected() -> None:
+    """Незнакомое имя — ошибка: пустые параметры молча подставили бы другую модель (P7)."""
+    with pytest.raises(UnknownModelError, match="неизвестная модель"):
+        _parse(_example()).model("nope")
 
 
 # --- Раздел delivery (FR-29, FR-30) --------------------------------------------

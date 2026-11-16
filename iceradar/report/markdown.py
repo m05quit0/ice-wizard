@@ -23,7 +23,7 @@ from .model import (
     number_text,
     thresholds_line,
 )
-from .texts import DISCLAIMER, status_label
+from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label
 
 __all__ = ["day_table", "md_table", "render_markdown"]
 
@@ -186,6 +186,9 @@ def _location_facts(item: LocationReport) -> list[str]:
         lines.append(_bullet("Лёд в целевой момент", ice))
         snow = f"{cm_text(entry.h_snow_m)}, масса {entry.m_snow_kg_m2:.2f} кг/м²"
         lines.append(_bullet("Снег", snow))
+        corridor = item.corridor_text
+        if corridor:
+            lines.append(_bullet("Коридор эмпирических методов", corridor))
     if meta.provider_id or meta.point:
         provider = meta.provider_id or meta.provider_type
         kind = "" if meta.provider_type in ("", provider) else f" ({meta.provider_type})"
@@ -289,8 +292,10 @@ def _warning_section(report: Report) -> str:
 
 
 def _footer(report: Report) -> str:
-    """Подвал отчёта: дисклеймер FR-38 и атрибуция источников FR-37."""
+    """Подвал отчёта: дисклеймер FR-38, оговорка о коридоре и атрибуция FR-37."""
     lines = ["---", "", DISCLAIMER]
+    if any(item.corridor is not None for item in report.locations):
+        lines.extend(("", CORRIDOR_NOTE))
     attributions = (*report.archive_attributions, *report.forecast_attributions)
     if attributions:
         lines.extend(("", "**Источники данных (FR-37):**", ""))

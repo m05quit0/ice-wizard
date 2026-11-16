@@ -1175,8 +1175,13 @@ class Config:
             snow_cutoff=self.snow.cutoff,
         )
 
-    def model(self, *, with_melt: bool = False) -> IceModel:
-        """Собрать модель: ``general.model`` + ``models.<имя>`` (+ ``melt``, 1.8.D).
+    def model(self, name: str | None = None, *, with_melt: bool = False) -> IceModel:
+        """Собрать модель: ``general.model`` или названную (``models.<имя>``), 1.8.D.
+
+        Без ``name`` берётся модель, выбранная в ``general.model``; с ``name`` —
+        любая из реестра тем же порядком сборки. Второй вход нужен «коридору»
+        отчёта (ICE-50): пресеты ``stefan``/``ashton``/``ajne`` считаются по тем
+        же данным и с теми же параметрами, что ядро.
 
         Без ``with_melt`` возвращается выбранная модель роста: ядру ``energy``
         ветвь таяния не нужна (обе ветви — одно уравнение), пресеты работают как
@@ -1184,16 +1189,20 @@ class Config:
         :class:`~iceradar.melt.MeltAwareModel`: пресеты получают таяние 1.8.D, а
         ядро не меняется численно. Наличие ``melt.model: none`` видно по имени
         модели (``energy+none``) — повод для предупреждения в отчёте.
+
+        Неизвестное имя даёт :class:`~iceradar.models.UnknownModelError`: пустой
+        набор параметров молча подставил бы другую модель (P7).
         """
-        name = self.general.model
-        values = dict(self.models.get(name, {}))
-        if name == "energy":
+        chosen = self.general.model if name is None else name
+        values = dict(self.models.get(chosen, {}))
+        if chosen == "energy":
             values.update(
                 solar=self.melt.solar,
                 albedo_ice=self.melt.albedo_ice,
                 albedo_snow=self.melt.albedo_snow,
             )
-        base = create_model(name, MODEL_PARAMS[name](**values))
+        params_cls = MODEL_PARAMS.get(chosen)
+        base = create_model(chosen, None if params_cls is None else params_cls(**values))
         if not with_melt:
             return base
         return wrap_with_melt(base, self.melt.params())

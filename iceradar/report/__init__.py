@@ -21,6 +21,7 @@ from .model import (
     DailyBreakdown,
     LocationMeta,
     LocationReport,
+    ModelCorridor,
     Report,
     ReportError,
     as_local,
@@ -34,7 +35,7 @@ from .model import (
     number_text,
     thresholds_line,
 )
-from .texts import DISCLAIMER, SHORT_REASONS, status_label, target_day_note
+from .texts import CORRIDOR_NOTE, DISCLAIMER, SHORT_REASONS, status_label, target_day_note
 
 #: Форматы файла отчёта (FR-30): ``md`` — человеку, ``csv``/``json`` — анализу.
 FILE_FORMATS: frozenset[str] = frozenset({"md", "csv", "json"})
@@ -50,6 +51,7 @@ RENDERERS = {
 }
 
 __all__ = [
+    "CORRIDOR_NOTE",
     "DASH",
     "DEFAULT_FORMAT",
     "DISCLAIMER",
@@ -59,6 +61,7 @@ __all__ = [
     "DailyBreakdown",
     "LocationMeta",
     "LocationReport",
+    "ModelCorridor",
     "Report",
     "ReportError",
     "as_local",
