@@ -79,8 +79,10 @@ TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     }
 )
 
-#: Разделы, без которых файл ничего не описывает: источники данных и водоёмы (FR-02, FR-03).
-REQUIRED_KEYS: frozenset[str] = frozenset({"providers", "locations"})
+#: Разделы, без которых файл ничего не описывает: водоёмы (FR-02). Источник данных (FR-03)
+#: описывается внутри локации, поэтому отдельный раздел ``providers`` необязателен: он нужен,
+#: только когда один источник обслуживает несколько водоёмов (ссылка строкой).
+REQUIRED_KEYS: frozenset[str] = frozenset({"locations"})
 
 #: Параметры ``models.energy``, которые пользователь задаёт в разделе ``melt`` (1.8.D).
 #: В ``models.energy`` они не принимаются: у альбедо и солнечного члена одно место.
@@ -788,6 +790,8 @@ def _parse_delivery(root: Mapping[str, Any]) -> DeliveryConfig:
 # --- Провайдеры (FR-03) -------------------------------------------------------
 
 _ENDPOINT_KEYS: frozenset[str] = frozenset({"latitude", "longitude", "code"})
+#: Ключи записи источника: одинаковы и у записи раздела ``providers[]``, и у описания,
+#: вложенного в локацию (``locations[].provider``) — там ``id`` необязателен.
 PROVIDER_KEYS: frozenset[str] = frozenset(
     {
         "id",
@@ -800,8 +804,9 @@ PROVIDER_KEYS: frozenset[str] = frozenset(
     }
 )
 
-#: Имена, которые источник получает из самой записи ``providers[]``: занимать их в
-#: свободном словаре ``options`` нельзя — иначе неясно, какое значение победило.
+#: Имена, которые источник получает из самой записи (раздел ``providers[]`` или описание,
+#: вложенное в локацию): занимать их в свободном словаре ``options`` нельзя — иначе неясно,
+#: какое значение победило.
 #: ``timezone`` здесь нет: ``options.timezone`` осознанно переопределяет общий пояс
 #: станции (``general.timezone``).
 PROVIDER_PARAM_NAMES: frozenset[str] = frozenset(
@@ -878,8 +883,19 @@ class ProviderConfig:
     options: Mapping[str, Any] = field(default_factory=dict)
 
 
-def _parse_provider(raw: object, where: str, declared_types: frozenset[str]) -> ProviderConfig:
-    """Разобрать запись ``providers[]``; тип проверяется по реестру источников (FR-03)."""
+def _parse_provider(
+    raw: object,
+    where: str,
+    declared_types: frozenset[str],
+    *,
+    default_id: str | None = None,
+) -> ProviderConfig:
+    """Разобрать запись источника; тип проверяется по реестру источников (FR-03).
+
+    Одна и та же запись читается и из раздела ``providers[]``, и из описания, вложенного в
+    локацию: у вложенного ``id`` необязателен — без него источник называется по ``id``
+    локации (``default_id``), потому что запись уже привязана к одному водоёму.
+    """
     section = _mapping(raw, where)
     _check_keys(section, PROVIDER_KEYS, where)
     provider_type = _str_field(section, "type", where, required=True)
@@ -898,8 +914,12 @@ def _parse_provider(raw: object, where: str, declared_types: frozenset[str]) -> 
             "имя занято записью источника (id/type/station_code/settlement/archive/forecast "
             "и координаты точек): свободный параметр переименуйте",
         )
+    if section.get("id") is None and default_id is not None:
+        provider_id = default_id
+    else:
+        provider_id = _str_field(section, "id", where, required=True)
     return ProviderConfig(
-        id=_str_field(section, "id", where, required=True),
+        id=provider_id,
         type=provider_type,
         station_code=_str_field(section, "station_code", where, required=True),
         archive=_parse_endpoint(section["archive"], f"{where}.archive"),
@@ -909,6 +929,84 @@ def _parse_provider(raw: object, where: str, declared_types: frozenset[str]) -> 
         ),
         options=options,
     )
+
+
+def _provider_reference(raw: object, where: str) -> str:
+    """Прочитать ссылку локации на запись ``providers[]``: это строка (FR-03, FR-05)."""
+    if not isinstance(raw, str):
+        _fail(
+            where,
+            "ожидалась ссылка на providers[].id (строка) или описание источника (словарь), "
+            f"получено {_describe(raw)}",
+        )
+    text = raw.strip()
+    if not text:
+        _fail(where, "пустая строка вместо ссылки на providers[].id")
+    return text
+
+
+class _ProviderPool:
+    """Источники конфига: раздел ``providers[]`` и описания, вложенные в локации (FR-03).
+
+    Основная форма — источник описан в самой локации (``locations[].provider`` — словарь):
+    у водоёма источник один, отдельная строка ему не нужна. Раздел ``providers`` остаётся
+    для второго случая: одна станция (или один пункт прогноза) обслуживает несколько
+    водоёмов, и тогда локации ссылаются на её ``id`` строкой. Обе формы дают один список
+    :attr:`Config.providers`, а локация после разбора знает только ``id`` источника
+    (:meth:`Config.provider_for`), поэтому дальше по коду разницы между формами нет.
+    """
+
+    def __init__(self, declared_types: frozenset[str]) -> None:
+        self.declared_types = declared_types
+        self._items: list[ProviderConfig] = []
+        self._spots: dict[str, str] = {}
+        self._references: set[str] = set()
+
+    @property
+    def items(self) -> tuple[ProviderConfig, ...]:
+        """Разобранные источники: порядок — как в файле (сначала ``providers[]``)."""
+        return tuple(self._items)
+
+    def add(
+        self, provider: ProviderConfig, where: str, *, reference: bool = False
+    ) -> ProviderConfig:
+        """Добавить источник; повтор ``id`` — ошибка (FR-05).
+
+        ``reference=True`` помечает записи раздела ``providers``: ссылаться строкой можно
+        только на них, поэтому опечатка в ссылке видна сразу, а не «после разбора локации».
+        """
+        previous = self._spots.get(provider.id)
+        if previous is not None:
+            _fail(f"{where}.id", f"дубликат id {provider.id!r} (первый — {previous})")
+        self._spots[provider.id] = where
+        self._items.append(provider)
+        if reference:
+            self._references.add(provider.id)
+        return provider
+
+    def resolve(self, raw: object, where: str, location_id: str) -> str:
+        """Разобрать ``locations[].provider``: словарь — описание, строка — ссылка (FR-03).
+
+        Вложенное описание проходит тот же разбор, что и запись раздела ``providers[]``;
+        без ``id`` источник называется по ``id`` локации.
+        """
+        if isinstance(raw, Mapping):
+            parsed = _parse_provider(raw, where, self.declared_types, default_id=location_id)
+            return self.add(parsed, where).id
+        provider_id = _provider_reference(raw, where)
+        if provider_id not in self._references:
+            if self._references:
+                known = ", ".join(sorted(self._references))
+                _fail(
+                    where,
+                    f"провайдер {provider_id!r} не описан в разделе providers; известны: {known}",
+                )
+            _fail(
+                where,
+                f"провайдер {provider_id!r} не описан в разделе providers: опишите источник прямо "
+                "здесь (словарём) или добавьте раздел providers",
+            )
+        return provider_id
 
 
 # --- Локации (FR-02) ----------------------------------------------------------
@@ -1043,22 +1141,19 @@ def _parse_location(
     raw: object,
     where: str,
     general: GeneralConfig,
-    provider_ids: frozenset[str],
+    providers: _ProviderPool,
     safety: SafetyConfig,
     snow: SnowConfig,
 ) -> LocationConfig:
-    """Разобрать ``locations[]``: диапазоны, ссылка на провайдера и локальные пороги (FR-02)."""
+    """Разобрать ``locations[]``: диапазоны, источник данных и пороги (FR-02, FR-03)."""
     section = _mapping(raw, where)
     _check_keys(section, LOCATION_KEYS, where)
-    provider_id = _str_field(section, "provider", where, required=True)
-    if provider_id not in provider_ids:
-        known = ", ".join(sorted(provider_ids))
-        _fail(
-            f"{where}.provider",
-            f"провайдер {provider_id!r} не описан в разделе providers; известны: {known}",
-        )
+    if section.get("provider") is None:
+        _fail(f"{where}.provider", "обязательное поле 'provider' отсутствует (FR-03)")
+    location_id = _str_field(section, "id", where, required=True)
+    provider_id = providers.resolve(section["provider"], f"{where}.provider", location_id)
     return LocationConfig(
-        id=_str_field(section, "id", where, required=True),
+        id=location_id,
         name=_str_field(section, "name", where, required=True),
         lat=_number_field(section, "lat", where, required=True, minimum=-90.0, maximum=90.0),
         lon=_number_field(section, "lon", where, required=True, minimum=-180.0, maximum=180.0),
@@ -1101,7 +1196,7 @@ class Config:
     source: str = "config.yaml"
 
     def provider(self, provider_id: str) -> ProviderConfig:
-        """Провайдер по ``id``; неизвестный — ошибка конфигурации (ссылка уже проверена)."""
+        """Источник по ``id``: свой у ``providers[]``, у вложенного — ``id`` локации."""
         for item in self.providers:
             if item.id == provider_id:
                 return item
@@ -1115,7 +1210,7 @@ class Config:
         _fail("locations", f"локация {location_id!r} не найдена")
 
     def provider_for(self, location: LocationConfig) -> ProviderConfig:
-        """Провайдер локации (ссылка ``locations[].provider`` → ``providers[].id``)."""
+        """Источник локации: ``locations[].provider`` (вложенное описание или ссылка)."""
         return self.provider(location.provider)
 
     def build_provider(self, provider: ProviderConfig) -> WeatherProvider:
@@ -1264,44 +1359,47 @@ def _parse_models(root: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return parsed
 
 
-def _parse_providers(root: Mapping[str, Any]) -> tuple[ProviderConfig, ...]:
-    """Разобрать ``providers``: непустой список с уникальными ``id`` (FR-03, FR-05)."""
+def _parse_providers(root: Mapping[str, Any]) -> _ProviderPool:
+    """Открыть источники данных: раздел ``providers`` — необязательный список (FR-03).
+
+    Раздел нужен, когда одна станция (или один пункт прогноза) обслуживает несколько
+    водоёмов: тогда локации ссылаются на её ``id`` строкой. Пустой раздел — ошибка
+    (писать его незачем), отсутствующий — нормален: источник описывается в самой локации.
+    """
     where = "providers"
-    declared = frozenset(declared_provider_types())
-    items = _sequence(root[where], where)
+    pool = _ProviderPool(frozenset(declared_provider_types()))
+    raw = root.get(where)
+    if raw is None:
+        return pool
+    items = _sequence(raw, where)
     if not items:
         _fail(where, "список источников данных пуст")
-    parsed: list[ProviderConfig] = []
-    seen: dict[str, int] = {}
-    for index, raw in enumerate(items):
-        provider = _parse_provider(raw, f"{where}[{index}]", declared)
-        if provider.id in seen:
-            _fail(
-                f"{where}[{index}].id",
-                f"дубликат id {provider.id!r} (первый — providers[{seen[provider.id]}])",
-            )
-        seen[provider.id] = index
-        parsed.append(provider)
-    return tuple(parsed)
+    for index, item in enumerate(items):
+        spot = f"{where}[{index}]"
+        pool.add(_parse_provider(item, spot, pool.declared_types), spot, reference=True)
+    return pool
 
 
 def _parse_locations(
     root: Mapping[str, Any],
     general: GeneralConfig,
-    providers: tuple[ProviderConfig, ...],
+    providers: _ProviderPool,
     safety: SafetyConfig,
     snow: SnowConfig,
 ) -> tuple[LocationConfig, ...]:
-    """Разобрать ``locations``: непустой список, уникальные ``id``, ссылки на провайдеров."""
+    """Разобрать ``locations``: непустой список, уникальные ``id``, источники и пороги.
+
+    Источник локации разбирается либо здесь же (вложенное описание), либо находится в
+    разделе ``providers`` по ссылке; после разбора локация знает только ``id`` источника.
+    """
     where = "locations"
     items = _sequence(root[where], where)
     if not items:
         _fail(where, "список водоёмов пуст")
-    provider_ids = frozenset(item.id for item in providers)
     parsed: list[LocationConfig] = []
     seen: dict[str, int] = {}
     for index, raw in enumerate(items):
-        location = _parse_location(raw, f"{where}[{index}]", general, provider_ids, safety, snow)
+        location = _parse_location(raw, f"{where}[{index}]", general, providers, safety, snow)
         if location.id in seen:
             _fail(
                 f"{where}[{index}].id",
@@ -1333,6 +1431,7 @@ def parse_config(data: object, *, source: str = "конфиг") -> Config:
     safety = _parse_safety(root)
     snow = _parse_snow(root)
     providers = _parse_providers(root)
+    locations = _parse_locations(root, general, providers, safety, snow)
     return Config(
         general=general,
         models=_parse_models(root),
@@ -1343,8 +1442,8 @@ def parse_config(data: object, *, source: str = "конфиг") -> Config:
         ranking=_parse_ranking(root),
         safety=safety,
         delivery=_parse_delivery(root),
-        providers=providers,
-        locations=_parse_locations(root, general, providers, safety, snow),
+        providers=providers.items,
+        locations=locations,
         version=version,
         source=source,
     )

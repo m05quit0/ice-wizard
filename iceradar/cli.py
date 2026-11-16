@@ -13,7 +13,10 @@
   (``--out``) и эксплуатация (``--quiet``, ``--debug``, ``--dry-run``, ``--lock``,
   ``--max-runtime``, ``--offline``/``--refresh``).
 * **Вывод** — через :func:`iceradar.report.render`: второй вёрстки отчёта нет (P2).
-  ``console`` печатается в stdout, ``file[:PATH]`` пишется в файл (FR-30).
+  ``console`` печатается в stdout, ``file[:PATH]`` пишется в файл (FR-30). Файлы всегда
+  пишутся в UTF-8, а потоки консоли переводятся в замену непечатаемых символов: русская
+  консоль Windows (cp866/cp1251) не знает «→», «≥» и «…», и печать отчёта падала бы
+  ``UnicodeEncodeError`` вместо вывода (FR-33).
 * **Коды возврата** (FR-35) — ``0`` успех, ``1`` внутренняя ошибка, ``2`` ошибка
   настроек (конфиг, ключи, невозможный по настройкам прогон), ``3`` данных нет,
   ``4`` частичный успех: сбой части локаций, ограниченное покрытие архива или
@@ -678,13 +681,34 @@ def _run_fetch(args: argparse.Namespace) -> int:
     return EXIT_NO_DATA if len(failed) == len(locations) else EXIT_PARTIAL
 
 
+def _make_console_safe() -> None:
+    """Сделать печать в консоль устойчивой к узкой кодировке (FR-33).
+
+    Отчёт и справка содержат знаки вне cp866 и cp1251 («→», «≥», «…»): на русской
+    консоли Windows ``print`` падал бы ``UnicodeEncodeError``, и владелец вместо отчёта
+    получал бы «внутренняя ошибка» (код 1). Потоки переводятся в режим замены
+    непечатаемых символов (``errors="replace"``): недоступный знак печатается как ``?``,
+    остальной текст не меняется — так же поступают README фикстур источников. Поток без
+    ``reconfigure`` (подменён тестами) или уже закрытый пропускается.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (ValueError, OSError):  # поток уже закрыт или не буферизован
+            continue
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа консольной команды; вернуть код возврата процесса (FR-35).
 
     Ошибки настроек, занятая блокировка и непредвиденный сбой превращаются в коды
     2, 1 и 1: команда обязана сказать, что случилось, а не упасть с traceback
-    (FR-33, FR-35).
+    (FR-33, FR-35). Печать заранее приспосабливается к кодировке консоли (FR-33).
     """
+    _make_console_safe()
     parser = build_parser()
     args = parser.parse_args(argv)
     handler = getattr(args, "handler", "")

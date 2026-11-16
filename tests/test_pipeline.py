@@ -72,20 +72,37 @@ def _settings(**overrides: Any) -> RunSettings:
 
 
 def _add_provider(data: dict[str, Any], provider_id: str) -> None:
-    """Добавить запись источника-двойника: тот же тип, другой ``id`` (проверка сбоев FR-32)."""
-    entry = dict(data["providers"][0])
+    """Добавить источник-двойник в раздел ``providers``: тот же тип, другой ``id`` (FR-32).
+
+    Вложенное описание принадлежит одному водоёму, поэтому второй источник (и сбой на нём)
+    описывается в разделе: локация берёт его строкой ``provider: <id>``.
+    """
+    entry = dict(data["locations"][0]["provider"])
     entry["id"] = provider_id
-    data["providers"].append(entry)
+    data.setdefault("providers", []).append(entry)
+
+
+def _share_station(data: dict[str, Any], provider_id: str = "vdnh_shared") -> str:
+    """Вынести источник первой локации в раздел ``providers`` и вернуть его ``id``.
+
+    Так описывается одна станция на несколько водоёмов (FR-03): источник строится один раз,
+    а локации ссылаются на него строкой.
+    """
+    entry = dict(data["locations"][0].pop("provider"))
+    entry["id"] = provider_id
+    data.setdefault("providers", []).append(entry)
+    data["locations"][0]["provider"] = provider_id
+    return provider_id
 
 
 def _add_location(
     data: dict[str, Any],
     *,
+    provider: str,
     location_id: str = "second",
-    provider: str = "moscow_vdnh",
     ice_thickness_m: float | None = None,
 ) -> None:
-    """Добавить вторую локацию: по умолчанию — на ту же станцию (FR-03)."""
+    """Добавить вторую локацию на источник ``provider`` из раздела ``providers`` (FR-03, FR-32)."""
     location = dict(data["locations"][0])
     location.update(id=location_id, name="Второе озеро", provider=provider)
     if ice_thickness_m is not None:
@@ -217,7 +234,7 @@ def test_run_builds_ranked_report() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     )
     assert outcome.generated_at == NOW
@@ -229,7 +246,7 @@ def test_run_builds_ranked_report() -> None:
     assert len(report.locations) == 1
     row = report.locations[0]
     assert row.meta.name == "Озеро Сенеж"
-    assert row.meta.provider_id == "moscow_vdnh"
+    assert row.meta.provider_id == "senezh"
     assert row.meta.provider_type == "rp5"
     assert row.meta.archive_attribution == provider.attribution
     assert report.thresholds.min_ice_m == pytest.approx(config.safety.min_ice_m)
@@ -263,7 +280,7 @@ def test_report_window_keeps_only_target_days() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     ).runs[0]
     row = run.report
@@ -297,7 +314,7 @@ def test_corridor_matches_core_when_model_is_preset() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        provider_factory=_factory({"senezh": _StubProvider()}),
         clock=_clock(NOW),
     )
     run = outcome.runs[0]
@@ -317,7 +334,7 @@ def test_corridor_reaches_markdown_and_json() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        provider_factory=_factory({"senezh": _StubProvider()}),
         clock=_clock(NOW),
     )
     report = _report(outcome)
@@ -351,7 +368,7 @@ def test_history_uses_archive_only() -> None:
         config,
         config.locations,
         settings=settings,
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     )
     assert [call[0] for call in provider.calls] == ["archive"]
@@ -367,9 +384,15 @@ def test_history_uses_archive_only() -> None:
 
 
 def test_two_locations_share_one_station() -> None:
-    """Две локации одной станции: источник строится один раз, рейтинг — по льду (FR-03, FR-26)."""
+    """Две локации одной станции: источник строится один раз, рейтинг — по льду (FR-03, FR-26).
+
+    Одна станция на два водоёма описывается в разделе ``providers``, а локации берут её
+    строкой: у вложенного описания свой ``id`` был бы у каждой локации, и источник строился
+    бы дважды.
+    """
     data = _data()
-    _add_location(data, ice_thickness_m=0.20)
+    shared = _share_station(data)
+    _add_location(data, provider=shared, ice_thickness_m=0.20)
     config = _config(data)
     provider = _StubProvider()
     built: list[str] = []
@@ -381,7 +404,7 @@ def test_two_locations_share_one_station() -> None:
     outcome = run_pipeline(
         config, config.locations, settings=_settings(), provider_factory=factory, clock=_clock(NOW)
     )
-    assert built == ["moscow_vdnh"]  # источник построен один раз на две локации
+    assert built == [shared]  # источник построен один раз на две локации
     assert [call[0] for call in provider.calls] == ["archive", "forecast", "archive", "forecast"]
     rows = _report(outcome).locations
     assert [row.location_id for row in rows] == ["second", "senezh"]
@@ -404,7 +427,7 @@ def test_history_depth_clamps_seed_and_marks_coverage() -> None:
         config,
         config.locations,
         settings=settings,
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     )
     run = outcome.runs[0]
@@ -426,7 +449,7 @@ def test_archive_starting_late_limits_coverage() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     ).runs[0]
     assert provider.calls[0][2] == datetime(2024, 12, 1, tzinfo=UTC)
@@ -443,7 +466,7 @@ def test_short_forecast_clips_the_window() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     ).runs[0]
     assert run.forecast_from == datetime(2025, 1, 10, 10, tzinfo=UTC)
@@ -461,7 +484,7 @@ def test_missing_forecast_keeps_run_alive() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     )
     assert outcome.failures == ()
@@ -493,7 +516,7 @@ def test_failed_location_does_not_stop_run() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": good, "broken": broken}),
+        provider_factory=_factory({"senezh": good, "broken": broken}),
         clock=_clock(NOW),
     )
     assert outcome.partial is True
@@ -518,7 +541,7 @@ def test_no_data_at_all_raises() -> None:
             config,
             config.locations,
             settings=_settings(),
-            provider_factory=_factory({"moscow_vdnh": broken, "broken": broken}),
+            provider_factory=_factory({"senezh": broken, "broken": broken}),
             clock=_clock(NOW),
         )
     assert "данных нет ни по одной" in str(error.value)
@@ -543,7 +566,7 @@ def test_max_runtime_stops_remaining_locations() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider, "second_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider, "second_vdnh": provider}),
         clock=_clock(NOW, NOW + timedelta(seconds=600)),
         max_runtime_s=1.0,
     )
@@ -565,7 +588,7 @@ def test_snow_cutoff_excludes_location_from_ranking() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     )
     row = _report(outcome).locations[0]
@@ -585,7 +608,7 @@ def test_no_melt_switch_keeps_growth_only_model() -> None:
         config,
         config.locations,
         settings=_settings(with_melt=False),
-        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        provider_factory=_factory({"senezh": _StubProvider()}),
         clock=_clock(NOW),
     )
     assert _report(outcome).model == "energy"
@@ -601,7 +624,7 @@ def test_report_renders_in_all_formats() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        provider_factory=_factory({"senezh": _StubProvider()}),
         clock=_clock(NOW),
     )
     for format in ("console", "md", "csv", "json"):
@@ -624,7 +647,7 @@ def test_auto_start_searches_onset() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     )
     run = outcome.runs[0]
@@ -651,7 +674,7 @@ def test_measurement_wins_over_configured_state() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": provider}),
+        provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     ).runs[0]
     assert provider.calls[0][2] == datetime(2024, 12, 20, tzinfo=UTC)
@@ -669,7 +692,7 @@ def test_water_temperature_seed_counts_ice_from_zero() -> None:
         config,
         config.locations,
         settings=_settings(),
-        provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+        provider_factory=_factory({"senezh": _StubProvider()}),
         clock=_clock(NOW),
     ).runs[0]
     assert "вода 0.4 °C" in run.initial_note
@@ -689,6 +712,6 @@ def test_auto_without_onset_is_error() -> None:
             config,
             config.locations,
             settings=_settings(),
-            provider_factory=_factory({"moscow_vdnh": _StubProvider()}),
+            provider_factory=_factory({"senezh": _StubProvider()}),
             clock=_clock(NOW),
         )

@@ -58,7 +58,7 @@ EXAMPLE_CONFIG = Path(__file__).resolve().parent.parent / "config.example.yaml"
 #: Контакт в ``User-Agent``: MET Norway требует его от клиента, без него источник не собирается.
 CONTACT_UA = "ice-radar-test/0.1 (contact@example.org)"
 
-#: Точка прогноза из фикстуры — та же, что в записи ``providers[].forecast`` примера конфига.
+#: Точка прогноза из фикстуры — та же, что в записи ``forecast`` примера конфига.
 FORECAST_LAT = 55.75583
 FORECAST_LON = 37.61778
 
@@ -710,9 +710,9 @@ def _met_no_record(**overrides: Any) -> dict[str, Any]:
 
 
 def _config_with(record: dict[str, Any]) -> Config:
-    """Пример конфига плюс запись источника: так проверяется сборка провайдера (1.6)."""
+    """Пример конфига плюс запись источника в разделе ``providers`` (1.6)."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    data["providers"].append(record)
+    data.setdefault("providers", []).append(record)
     return parse_config(data, source="тест")
 
 

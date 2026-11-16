@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -53,7 +54,7 @@ class _StubProvider:
     type = "stub"
 
     def __init__(
-        self, provider_id: str = "moscow_vdnh", *, fail: bool = False, now: datetime = NOW
+        self, provider_id: str = "senezh", *, fail: bool = False, now: datetime = NOW
     ) -> None:
         self.id = provider_id
         self.attribution = f"заглушка {provider_id}"
@@ -125,10 +126,10 @@ def _write_config(tmp_path: Path, data: dict[str, Any] | None = None) -> Path:
 
 
 def _extra_provider(data: dict[str, Any], provider_id: str) -> None:
-    """Добавить запись источника-двойника: тот же тип, другой ``id`` (FR-03)."""
-    entry = dict(data["providers"][0])
+    """Добавить источник-двойник в раздел ``providers``: тот же тип, другой ``id`` (FR-03)."""
+    entry = dict(data["locations"][0]["provider"])
     entry["id"] = provider_id
-    data["providers"].append(entry)
+    data.setdefault("providers", []).append(entry)
 
 
 def _extra_location(data: dict[str, Any], provider: str, *, location_id: str = "second") -> None:
@@ -143,7 +144,7 @@ def providers(monkeypatch: pytest.MonkeyPatch) -> dict[str, _StubProvider]:
     """Источники по ``id`` записи конфига: заглушки вместо сети и фиксированный момент.
 
     Реестр — обычный словарь: проверка кладёт туда «сломанный» источник заранее,
-    чтобы команда получила его по ``providers[].id`` (FR-03).
+    чтобы команда получила его по ``id`` записи источника (FR-03).
     """
     registry: dict[str, _StubProvider] = {}
 
@@ -227,7 +228,7 @@ def test_run_without_data_gives_code_three(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
     """Данных нет ни по одной локации — код 3 и причина в логе, отчёта нет (FR-35)."""
-    providers["moscow_vdnh"] = _StubProvider(fail=True)
+    providers["senezh"] = _StubProvider(fail=True)
     config = _write_config(tmp_path)
     code = cli.main(["run", "--config", str(config), "--days", "3"])
     captured = capsys.readouterr()
@@ -448,7 +449,7 @@ def test_history_reports_suitable_days(
     out = capsys.readouterr().out
     assert code == cli.EXIT_OK
     assert "суток (лёд ≥ 7.0 см)" in out
-    assert "forecast" not in providers["moscow_vdnh"].calls
+    assert "forecast" not in providers["senezh"].calls
 
 
 def test_history_future_end_is_settings_error(
@@ -478,8 +479,38 @@ def test_fetch_without_data_gives_code_three(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
     """``fetch`` при молчащем источнике — код 3 и причина в логе (FR-35)."""
-    providers["moscow_vdnh"] = _StubProvider(fail=True)
+    providers["senezh"] = _StubProvider(fail=True)
     config = _write_config(tmp_path)
     code = cli.main(["fetch", "--config", str(config), "--days", "3"])
     assert code == cli.EXIT_NO_DATA
     assert "заглушка" in capsys.readouterr().err
+
+
+class _NarrowConsole:
+    """Поток узкой консоли Windows: ``reconfigure`` запоминается, печать не уходит никуда."""
+
+    def __init__(self) -> None:
+        self.reconfigures: list[dict[str, Any]] = []
+
+    def reconfigure(self, **kwargs: Any) -> None:
+        self.reconfigures.append(kwargs)
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        """``print`` может сбросить буфер: у потока-заглушки сбрасывать нечего."""
+
+
+def test_main_adapts_streams_to_narrow_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Русская консоль Windows (cp866/cp1251) не печатает «→» и «≥»: потоки переходят
+    в замену символов и печать не падает (FR-33)."""
+    out = _NarrowConsole()
+    err = _NarrowConsole()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--version"])
+    assert error.value.code == cli.EXIT_OK
+    assert out.reconfigures == [{"errors": "replace"}]
+    assert err.reconfigures == [{"errors": "replace"}]

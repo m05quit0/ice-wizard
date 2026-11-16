@@ -1,8 +1,10 @@
 """Проверки конфигурации: валидный файл, битые конфиги по классу ошибки, наследование порогов.
 
-Схема — 1.6: обязательные разделы ``providers``/``locations``, диапазоны (широта, глубина,
-покрытие), ссылки ``locations[].provider`` → ``providers[].id``, дубликаты ``id``, взаимная
-исключительность вариантов ``initial_state``, неизвестный ключ = ошибка (FR-01…FR-05).
+Схема — 1.6: источник погоды описывается внутри локации (``locations[].provider``), общий
+источник для нескольких водоёмов выносится в необязательный раздел ``providers`` и берётся
+строкой по ``id``; проверяются обязательные разделы и поля, диапазоны (широта, глубина,
+покрытие), дубликаты ``id``, взаимная исключительность вариантов ``initial_state``,
+неизвестный ключ = ошибка (FR-01…FR-05).
 Наследование «глобальное → локальное» (ICE-34): пороги ``safety``/``snow`` переопределяются
 ключом ``thresholds`` локации. Команды ``validate``/``locations`` возвращают код 2 на ошибке.
 """
@@ -59,22 +61,27 @@ def test_example_config_parses() -> None:
     assert config.data.min_coverage == pytest.approx(0.9)
     assert config.ranking.target_day == "last"
     assert config.delivery.out == ("console",)
+    # Источник описан внутри локации и без своего ``id`` называется по ней (FR-03).
+    assert [item.id for item in config.providers] == ["senezh"]
+    assert config.locations[0].provider == "senezh"
 
 
 def test_example_file_loads_from_disk() -> None:
     """Чтение файла: путь попадает в ``source``, вложенные разделы разобраны."""
     config = load_config(EXAMPLE)
     assert config.source.endswith("config.example.yaml")
-    provider = config.provider("moscow_vdnh")
+    location = config.location("senezh")
+    # Вложенный источник без своего ``id`` называется по ``id`` локации (FR-03).
+    assert location.provider == "senezh"
+    provider = config.provider_for(location)
+    assert provider is config.provider("senezh")
     assert provider.type == "rp5"
     assert provider.station_code == "27612"
     assert provider.archive.latitude == pytest.approx(55.83135)
     assert provider.forecast.longitude == pytest.approx(37.61778)
     assert provider.settlement == "Москва (ВДНХ)"
-    location = config.location("senezh")
     assert location.name == "Озеро Сенеж"
     assert location.depth_m == pytest.approx(6.5)
-    assert location.provider == "moscow_vdnh"
     assert location.initial_state.kind == "ice_thickness"
     assert location.initial_state.date is not None
     assert location.initial_state.date.isoformat() == "2024-12-01"
@@ -105,12 +112,12 @@ def test_unknown_location_key_is_error() -> None:
 def test_unknown_provider_endpoint_key_hints_coordinates() -> None:
     """В точке провайдера координаты называются latitude/longitude, а не lat/lon (FR-03)."""
     data = _example()
-    data["providers"][0]["archive"] = {"lat": 55.83, "lon": 37.62}
+    data["locations"][0]["provider"]["archive"] = {"lat": 55.83, "lon": 37.62}
     _rejects(data, "latitude/longitude")
 
 
 def test_missing_required_sections() -> None:
-    """Без ``providers`` и ``locations`` конфиг не описывает ничего (FR-02, FR-03)."""
+    """Без ``locations`` конфиг не описывает ничего (FR-02); раздел ``providers`` необязателен."""
     data = _example()
     del data["locations"]
     _rejects(data, "обязательные разделы отсутствуют")
@@ -141,21 +148,28 @@ def test_unsupported_schema_version() -> None:
 
 
 def test_duplicate_provider_id() -> None:
-    """Дубликат ``providers[].id`` — ошибка (FR-05)."""
+    """Повтор ``id`` источника — ошибка, даже когда одна запись в разделе, а вторая вложена."""
     data = _example()
-    data["providers"].append(dict(data["providers"][0]))
+    data["locations"][0]["provider"]["id"] = "vdnh_shared"
+    data["providers"] = [dict(data["locations"][0]["provider"])]
     _rejects(data, "дубликат id")
 
 
 def test_duplicate_location_id() -> None:
-    """Дубликат ``locations[].id`` — ошибка (FR-05)."""
+    """Дубликат ``locations[].id`` — ошибка (FR-05).
+
+    Источник вынесен в раздел, поэтому проверка не спотыкается раньше о повтор ``id``
+    самого источника: две локации ссылаются на одну запись.
+    """
     data = _example()
+    data["providers"] = [dict(data["locations"][0].pop("provider"), id="vdnh_shared")]
+    data["locations"][0]["provider"] = "vdnh_shared"
     data["locations"].append(dict(data["locations"][0]))
     _rejects(data, "дубликат id")
 
 
 def test_unknown_provider_reference() -> None:
-    """``locations[].provider`` обязан ссылаться на ``providers[].id`` (FR-05)."""
+    """Ссылка ``locations[].provider`` строкой на неописанный источник — ошибка (FR-05)."""
     data = _example()
     data["locations"][0]["provider"] = "не_описан"
     _rejects(data, "не описан в разделе providers")
@@ -164,8 +178,47 @@ def test_unknown_provider_reference() -> None:
 def test_unknown_provider_type() -> None:
     """Тип источника вне объявленных схемой — ошибка (1.6)."""
     data = _example()
-    data["providers"][0]["type"] = "rp5x"
+    data["locations"][0]["provider"]["type"] = "rp5x"
     _rejects(data, "неизвестный тип источника")
+
+
+# --- Источник внутри локации (FR-03) ------------------------------------------
+
+
+def test_example_keeps_provider_inside_location() -> None:
+    """Пример конфига не заводит раздел ``providers``: источник — часть водоёма (FR-03)."""
+    assert "providers" not in _example()
+    config = _parse(_example())
+    assert [item.id for item in config.providers] == ["senezh"]
+    assert config.locations[0].provider == "senezh"
+
+
+def test_nested_provider_may_declare_own_id() -> None:
+    """Вложенный источник может задать своё ``id`` — локация ссылается на него по нему (FR-03)."""
+    data = _example()
+    data["locations"][0]["provider"]["id"] = "station_27612"
+    config = _parse(data)
+    assert config.location("senezh").provider == "station_27612"
+    assert config.provider("station_27612").station_code == "27612"
+
+
+def test_missing_provider_in_location_is_error() -> None:
+    """Без ``locations[].provider`` неясно, откуда брать погоду (FR-02, FR-03)."""
+    data = _example()
+    del data["locations"][0]["provider"]
+    _rejects(data, "обязательное поле 'provider' отсутствует")
+
+
+def test_shared_provider_serves_two_locations() -> None:
+    """Общий источник двух водоёмов берётся строкой и строится один раз (FR-03)."""
+    data = _example()
+    data["providers"] = [dict(data["locations"][0].pop("provider"), id="vdnh_shared")]
+    data["locations"][0]["provider"] = "vdnh_shared"
+    data["locations"].append(dict(data["locations"][0], id="second", name="Второе озеро"))
+    config = _parse(data)
+    assert [item.id for item in config.providers] == ["vdnh_shared"]
+    assert [location.provider for location in config.locations] == ["vdnh_shared", "vdnh_shared"]
+    assert config.provider_for(config.location("second")) is config.provider("vdnh_shared")
 
 
 # --- Диапазоны и типы (FR-05) -------------------------------------------------
@@ -249,8 +302,11 @@ def test_boolean_and_number_types() -> None:
     _rejects(data, "ожидалось число")
 
 
+@pytest.mark.skipif(
+    tz_database_available(), reason="есть база зон IANA: работает строгая проверка (см. ниже)"
+)
 def test_timezone_format() -> None:
-    """Строка, не похожая на зону IANA, отвергается даже без базы зон (FR-06)."""
+    """Без базы зон зона проверяется хотя бы по формату (FR-06)."""
     data = _example()
     data["general"]["timezone"] = "не зона"
     _rejects(data, "не похожа на зону IANA")
@@ -677,12 +733,12 @@ def test_cli_validate_exits_two_on_broken_config(
 def test_cli_locations_prints_locations_and_providers(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """``iceradar locations`` печатает водоёмы, провайдеров и пороги (FR-35)."""
+    """``iceradar locations`` печатает водоёмы, их источники и пороги (FR-35)."""
     code = main(["locations", "--config", str(EXAMPLE)])
     captured = capsys.readouterr()
     assert code == EXIT_OK
     assert "senezh — Озеро Сенеж" in captured.out
-    assert "moscow_vdnh (rp5, станция 27612)" in captured.out
+    assert "senezh (rp5, станция 27612)" in captured.out
     assert "55.83135/37.62204" in captured.out
     assert "замер 2024-12-01: 0.08 м" in captured.out
     assert "пороги: лёд 0.07 м" in captured.out

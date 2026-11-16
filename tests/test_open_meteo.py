@@ -51,7 +51,7 @@ UTC = timezone.utc
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "open_meteo"
 EXAMPLE_CONFIG = Path(__file__).resolve().parent.parent / "config.example.yaml"
 
-#: Точка архива из фикстуры — та же, что в записи ``providers[].archive``.
+#: Точка архива из фикстуры — та же, что в записи ``archive`` источника примера конфига.
 ARCHIVE_LAT = 55.83135
 ARCHIVE_LON = 37.62204
 
@@ -525,7 +525,7 @@ def test_forecast_requires_forecast_coordinates() -> None:
 def test_provider_is_built_from_config() -> None:
     """Конфигурация собирает источник: точки ``archive``/``forecast`` из записи (1.6, FR-03)."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    data["providers"].append(
+    data.setdefault("providers", []).append(
         {
             "id": "senezh_open_meteo",
             "type": PROVIDER_TYPE,

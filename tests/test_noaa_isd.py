@@ -927,9 +927,9 @@ def _isd_record(**overrides: Any) -> dict[str, Any]:
 
 
 def _config_with(record: dict[str, Any]) -> Config:
-    """Пример конфига плюс запись источника: так проверяется сборка провайдера (1.6)."""
+    """Пример конфига плюс запись источника в разделе ``providers`` (1.6)."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    data["providers"].append(record)
+    data.setdefault("providers", []).append(record)
     return parse_config(data, source="тест")
 
 

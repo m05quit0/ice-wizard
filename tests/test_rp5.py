@@ -20,7 +20,7 @@ from typing import cast
 import pytest
 import requests
 import yaml
-from iceradar.config import ConfigError, parse_config
+from iceradar.config import ConfigError, parse_config, tz_database_available
 from iceradar.providers import (
     PROVIDER_REGISTRY,
     NoDataError,
@@ -1044,14 +1044,25 @@ def test_fixed_offset_is_used_without_iana_database() -> None:
 
 
 def test_provider_is_built_from_config() -> None:
-    """Конфигурация собирает источник: станция, пояс и свободные ``options`` (FR-03, 1.6)."""
+    """Конфигурация собирает источник: станция и подпись источника (FR-03, 1.6)."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    data["providers"][0]["options"] = {"timezone_offset_hours": 3}
     config = parse_config(data, source="тест")
-    provider = config.build_provider(config.provider("moscow_vdnh"))
+    provider = config.build_provider(config.provider("senezh"))
     assert isinstance(provider, Rp5Provider)
     assert provider.station_code == "27612"
     assert "27612" in provider.attribution
+
+
+@pytest.mark.skipif(
+    tz_database_available(), reason="есть база зон IANA: пояс берётся из зоны станции"
+)
+def test_timezone_offset_is_used_without_iana_database() -> None:
+    """Без базы зон пояс станции задаётся сдвигом ``options.timezone_offset_hours`` (FR-03)."""
+    data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    data["locations"][0]["provider"]["options"] = {"timezone_offset_hours": 3}
+    config = parse_config(data, source="тест")
+    provider = config.build_provider(config.provider("senezh"))
+    assert isinstance(provider, Rp5Provider)
     assert provider.timezone.utcoffset(None) == timedelta(hours=3)
 
 
@@ -1059,9 +1070,9 @@ def test_forecast_town_id_comes_from_options() -> None:
     """``options.town_id`` доходит из конфигурации до источника: прогноз и без названия (FR-03)."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     # Сдвиг задаётся явно: базы зон IANA (tzdata) в окружении тестов может не быть.
-    data["providers"][0]["options"] = {"town_id": "5483", "timezone_offset_hours": 3}
+    data["locations"][0]["provider"]["options"] = {"town_id": "5483", "timezone_offset_hours": 3}
     config = parse_config(data, source="тест")
-    provider = config.build_provider(config.provider("moscow_vdnh"))
+    provider = config.build_provider(config.provider("senezh"))
     assert isinstance(provider, Rp5Provider)
     assert provider.town_id == "5483"
 
@@ -1070,12 +1081,12 @@ def test_forecast_page_name_comes_from_options() -> None:
     """``options.rp5_page`` доходит из конфигурации до источника: имя страницы пункта (FR-06)."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     # Сдвиг задаётся явно: базы зон IANA (tzdata) в окружении тестов может не быть.
-    data["providers"][0]["options"] = {
+    data["locations"][0]["provider"]["options"] = {
         "rp5_page": MOSCOW_PAGE,
         "timezone_offset_hours": 3,
     }
     config = parse_config(data, source="тест")
-    provider = config.build_provider(config.provider("moscow_vdnh"))
+    provider = config.build_provider(config.provider("senezh"))
     assert isinstance(provider, Rp5Provider)
     assert provider.page == MOSCOW_PAGE
 
@@ -1083,6 +1094,6 @@ def test_forecast_page_name_comes_from_options() -> None:
 def test_options_cannot_take_record_names() -> None:
     """Служебные имена записи в ``options`` запрещены: иначе неясно, что победило."""
     data = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    data["providers"][0]["options"] = {"station_code": "12345"}
+    data["locations"][0]["provider"]["options"] = {"station_code": "12345"}
     with pytest.raises(ConfigError, match=r"options\.station_code"):
         parse_config(data, source="тест")

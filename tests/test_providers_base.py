@@ -304,7 +304,7 @@ class _FakeProvider:
 
 
 def test_unknown_provider_type_is_reported() -> None:
-    """Неизвестный ``providers[].type`` — ошибка с подсказкой (FR-03, FR-05)."""
+    """Неизвестный тип источника — ошибка с подсказкой (FR-03, FR-05)."""
     with pytest.raises(UnknownProviderError, match="неизвестный тип провайдера"):
         create_provider("такого-нет")
 
