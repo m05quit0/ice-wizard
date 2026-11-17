@@ -73,7 +73,10 @@ delivery:
   out: [console]                 # console | file:PATH
   file:
     path: reports/ice-radar-{date}.md
-    format: md                   # md | csv | json
+    format: md                   # md | csv | json | pdf
+    # Шрифт с кириллицей для PDF (ICE-74): у базовых шрифтов PDF её нет, поэтому в файл
+    # вкладывается подмножество системного TrueType. Пусто — шрифт ищется среди системных сам.
+    font: ""                     # например C:/Windows/Fonts/arial.ttf
 
 locations:
   # Источник данных описан внутри локации (FR-03): у водоёма он один, поэтому отдельная

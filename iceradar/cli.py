@@ -491,7 +491,10 @@ def _write_report(
     ``{date}`` в пути заменяется последними сутками окна отчёта; суффикс пути
     выбирает формат (``report.csv``), иначе берётся ``delivery.file.format``.
     У ``md`` вместе с отчётом пишутся картинки-спутники (ICE-73), а в самом
-    отчёте остаётся относительная ссылка на них.
+    отчёте остаётся относительная ссылка на них. ``pdf`` (ICE-74) отдаёт байты и
+    пишется в ``wb`` как есть: текст в него уже вложен сжатыми потоками, и
+    перекодировка по дороге испортила бы файл. Шрифт PDF берётся из
+    ``delivery.file.font``, а без него ищется системный (Q17).
     ``--dry-run`` оставляет файлы незаписанными: команда только говорит, куда они
     легли бы, и картинок тоже не рисует.
     """
@@ -503,10 +506,15 @@ def _write_report(
     note = ""
     if format == "md":
         note, images = _write_images(report, path)
-    text = render(report, format=format, images=images)
     if path.parent != Path("."):
         path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text if text.endswith("\n") else f"{text}\n", encoding="utf-8", newline="\n")
+    result = render(report, format=format, images=images, font=config.delivery.file.font)
+    if isinstance(result, bytes):
+        path.write_bytes(result)
+    else:
+        path.write_text(
+            result if result.endswith("\n") else f"{result}\n", encoding="utf-8", newline="\n"
+        )
     return f"отчёт записан: {path}{note}"
 
 

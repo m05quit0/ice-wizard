@@ -951,16 +951,18 @@ def test_render_dispatch_and_unknown_format() -> None:
     """``render`` отдаёт текст по имени формата; чужой формат — ошибка настроек (FR-30, FR-35)."""
     report = _single()
     assert DEFAULT_FORMAT == "md"
-    assert FILE_FORMATS == frozenset({"md", "csv", "json"})
-    assert RENDERERS.keys() == FILE_FORMATS
+    assert FILE_FORMATS == frozenset({"md", "csv", "json", "pdf"})
+    # ``pdf`` — единственный формат без текстового рендера: он отдаёт байты и проверяется
+    # как файл в ``tests/test_report_pdf.py`` (файлу нужен системный шрифт с кириллицей, Q17).
+    assert RENDERERS.keys() == FILE_FORMATS - {"pdf"}
     assert render(report) == render_markdown(report)
     assert render(report, format="md") == render_markdown(report)
     assert render(report, format="console") == render_console(report)
     assert render(report, format="csv") == render_csv(report)
     assert render(report, format="json") == render_json(report)
-    with pytest.raises(ReportError, match="неизвестный формат отчёта 'pdf'"):
-        render(report, format="pdf")
-    with pytest.raises(ReportError, match="console, csv, json, md"):
+    with pytest.raises(ReportError, match="неизвестный формат отчёта 'html'"):
+        render(report, format="html")
+    with pytest.raises(ReportError, match="console, csv, json, md, pdf"):
         render(report, format="")
 
 

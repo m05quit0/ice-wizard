@@ -254,6 +254,22 @@ def _str_field(
     return text
 
 
+def _optional_str_field(section: Mapping[str, Any], key: str, where: str) -> str | None:
+    """Прочитать необязательную строку: пустое значение значит «не задано».
+
+    Отличается от :func:`_str_field` намеренно: там пустая строка — ошибка, потому что
+    поле по смыслу обязательно (путь отчёта, формат файла), а здесь пустое значение
+    законно и означает «выбрать самому» — шрифт PDF ищется среди системных (ICE-74, Q17).
+    """
+    if key not in section or section[key] is None:
+        return None
+    spot = f"{where}.{key}"
+    raw = section[key]
+    if not isinstance(raw, str):
+        _fail(spot, f"ожидалась строка, получено {_describe(raw)}")
+    return raw.strip() or None
+
+
 def _bool_field(section: Mapping[str, Any], key: str, where: str, default: bool = False) -> bool:
     """Прочитать флаг: принимаются только ``true``/``false`` YAML, числа — нет."""
     if key not in section or section[key] is None:
@@ -731,16 +747,24 @@ def _resolve_thresholds(
 #: которого берётся рендер, — второй список неизбежно разошёлся бы (Q11).
 REPORT_FORMATS: frozenset[str] = FILE_FORMATS
 
-_FILE_KEYS: frozenset[str] = frozenset({"path", "format"})
+_FILE_KEYS: frozenset[str] = frozenset({"path", "format", "font"})
 _DELIVERY_KEYS: frozenset[str] = frozenset({"out", "file"})
 
 
 @dataclass(frozen=True)
 class FileDelivery:
-    """Вывод в файл: путь с подстановкой ``{date}`` и формат (FR-30)."""
+    """Вывод в файл: путь с подстановкой ``{date}``, формат и шрифт PDF (FR-30).
+
+    ``font`` — путь к TrueType-файлу с кириллицей для формата ``pdf`` (ICE-74, Q17):
+    у четырнадцати базовых шрифтов PDF её нет, поэтому в файл вкладывается
+    подмножество системного шрифта. Пусто (по умолчанию) — шрифт ищется среди
+    системных сам (:func:`~iceradar.report.truetype.load_font`): на другой машине
+    он найдётся по своему пути, и конфиг переезжает без правок.
+    """
 
     path: str = "reports/ice-radar-{date}.md"
     format: str = "md"
+    font: str | None = None
 
 
 @dataclass(frozen=True)
@@ -782,6 +806,7 @@ def _parse_delivery(root: Mapping[str, Any]) -> DeliveryConfig:
     file_delivery = FileDelivery(
         path=_str_field(file_section, "path", f"{where}.file", "reports/ice-radar-{date}.md"),
         format=_str_field(file_section, "format", f"{where}.file", "md", allowed=REPORT_FORMATS),
+        font=_optional_str_field(file_section, "font", f"{where}.file"),
     )
 
     return DeliveryConfig(out=_parse_out(section, where), file=file_delivery)

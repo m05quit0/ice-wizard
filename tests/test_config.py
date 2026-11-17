@@ -655,13 +655,48 @@ def test_unknown_model_name_is_rejected() -> None:
 
 
 def test_delivery_file_format_and_out() -> None:
-    """Формат файла — md/csv/json, способ вывода — из объявленного набора (FR-30)."""
+    """Формат файла — md/csv/json/pdf, способ вывода — из объявленного набора (FR-30)."""
     data = _example()
-    data["delivery"]["file"]["format"] = "pdf"
+    data["delivery"]["file"]["format"] = "html"
     _rejects(data, "неизвестное значение")
     data = _example()
     data["delivery"]["out"] = ["telegram"]
     _rejects(data, "неизвестный способ вывода")
+
+
+def test_delivery_accepts_pdf_and_font_path() -> None:
+    """``pdf`` разрешён, а ``font`` — путь к шрифту с кириллицей (ICE-74, Q17)."""
+    data = _example()
+    data["delivery"]["file"]["format"] = "pdf"
+    data["delivery"]["file"]["font"] = "C:/Windows/Fonts/arial.ttf"
+    config = _parse(data)
+    assert config.delivery.file.format == "pdf"
+    assert config.delivery.file.font == "C:/Windows/Fonts/arial.ttf"
+
+
+def test_delivery_empty_font_means_system_search() -> None:
+    """Пустой ``font`` — не путь к файлу, а «искать шрифт самому» (ICE-74, Q17).
+
+    Так конфиг переезжает на другую машину без правок: в примере ключ объявлен пустой
+    строкой, а в :class:`FileDelivery` пустое значение хранится как ``None``.
+    """
+    data = _example()
+    assert data["delivery"]["file"]["font"] == ""
+    assert _parse(data).delivery.file.font is None
+
+
+def test_delivery_file_unknown_key_is_error() -> None:
+    """Опечатка в ``delivery.file`` видна сразу: неизвестный ключ — ошибка (FR-01)."""
+    data = _example()
+    data["delivery"]["file"]["shrift"] = "arial.ttf"
+    _rejects(data, "неизвестный ключ")
+
+
+def test_delivery_font_must_be_a_string() -> None:
+    """``font`` — строка, а не список и не число: путь к файлу один (FR-01)."""
+    data = _example()
+    data["delivery"]["file"]["font"] = ["arial.ttf"]
+    _rejects(data, "delivery.file.font")
 
 
 # --- Файл как источник: ошибки чтения и синтаксиса ----------------------------

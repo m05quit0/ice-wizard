@@ -28,7 +28,9 @@ from iceradar.providers.base import (
     SeriesKind,
     hour_key,
 )
+from iceradar.report.pdf import PDF_HEADER, page_count
 from iceradar.report.png import PNG_SIGNATURE
+from iceradar.report.truetype import FontError, load_font
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
@@ -106,6 +108,17 @@ def _clock(*moments: datetime) -> Callable[[], datetime]:
         return state["last"]
 
     return now
+
+
+# --- Шрифт для PDF -------------------------------------------------------------
+
+
+def _system_font() -> str:
+    """Путь годного системного шрифта — тот же, что найдёт и сам рендер (ICE-74, Q17)."""
+    try:
+        return str(load_font().path)
+    except FontError:  # в системе нет TrueType с кириллицей — проверять нечего
+        pytest.skip("в системе нет TrueType-шрифта с кириллицей")
 
 
 # --- Конфиг и подстановки -------------------------------------------------------
@@ -196,6 +209,30 @@ def test_run_writes_csv_by_suffix(tmp_path: Path, providers: dict[str, _StubProv
     first_line = target.read_text(encoding="utf-8").splitlines()[0]
     assert code == cli.EXIT_OK
     assert first_line.startswith("location_id")
+
+
+def test_run_writes_pdf_with_embedded_font(
+    tmp_path: Path, providers: dict[str, _StubProvider]
+) -> None:
+    """``pdf`` пишется байтами, шрифт берётся по ``delivery.file.font`` (ICE-74, FR-30).
+
+    В файл вкладывается подмножество системного TrueType, поэтому запись — байты, а не
+    текст: путь ``.pdf`` не должен проходить через ``write_text`` (иначе половина файла
+    испортится). Картинок-спутников у ``pdf`` нет — графики ICE-73 в нём векторные.
+    """
+    data = _data()
+    font = _system_font()
+    data["delivery"]["file"]["font"] = font
+    config = _write_config(tmp_path, data)
+    target = tmp_path / "reports" / "ice-{date}.pdf"
+    code = cli.main(["run", "--config", str(config), "--days", "3", "--out", f"file:{target}"])
+    written = tmp_path / "reports" / f"ice-{THREE_DAY_END.isoformat()}.pdf"
+    body = written.read_bytes()
+    assert code == cli.EXIT_OK
+    assert body.startswith(PDF_HEADER)
+    assert page_count(body) >= 1
+    assert f"/BaseFont /{load_font(font).base_font()}".encode("ascii") in body
+    assert not (tmp_path / "reports" / "img").exists()
 
 
 def test_run_quiet_keeps_stdout_empty(

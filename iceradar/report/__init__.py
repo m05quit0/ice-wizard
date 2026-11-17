@@ -1,10 +1,11 @@
-"""Отчёт (шаг 7 конвейера 1.8.F): консоль, ``md``, ``csv`` и ``json`` (FR-27…FR-38).
+"""Отчёт (шаг 7 конвейера 1.8.F): консоль, ``md``, ``csv``, ``json`` и ``pdf`` (FR-27…FR-38).
 
 Пакет делит работу на слои: :mod:`~iceradar.report.model` собирает данные отчёта из
 ранжирования и паспортов локаций, :mod:`~iceradar.report.texts` держит формулировки
 (дисклеймер FR-38, короткие подписи статусов), а рендереры превращают данные в
-текст нужного формата. Точка входа — :func:`render`: по имени формата отдаётся
-готовый текст, который доставка (ICE-44) печатает или пишет в файл.
+нужный результат. Точка входа — :func:`render`: по имени формата отдаётся готовый
+текст (``md``/``csv``/``json``) или байты (``pdf``) — доставка (ICE-44) печатает или
+пишет их в файл.
 
 Здесь же лежит список форматов (:data:`FILE_FORMATS`): схема конфигурации берёт
 его как ``delivery.file.format`` — один источник правды по форматам (Q11).
@@ -13,6 +14,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from .chart import Chart, Track, build_chart, chart_name, chart_png
 from .console import render_console, render_table
@@ -39,6 +41,7 @@ from .model import (
     number_text,
     thresholds_line,
 )
+from .pdf import render_pdf
 from .texts import (
     CHART_NOTE,
     CORRIDOR_NOTE,
@@ -48,13 +51,16 @@ from .texts import (
     target_day_note,
 )
 
-#: Форматы файла отчёта (FR-30): ``md`` — человеку, ``csv``/``json`` — анализу.
-FILE_FORMATS: frozenset[str] = frozenset({"md", "csv", "json"})
+#: Форматы файла отчёта (FR-30): ``md`` — человеку, ``csv``/``json`` — анализу,
+#: ``pdf`` — тому же человеку, но страницами: его печатают и пересылают как файл.
+FILE_FORMATS: frozenset[str] = frozenset({"md", "csv", "json", "pdf"})
 
 #: Формат по умолчанию: ``delivery.file.format`` и ``--out file:PATH`` без суффикса.
 DEFAULT_FORMAT = "md"
 
-#: Рендереры форматов: имя формата → функция «отчёт → текст» (FR-30).
+#: Рендереры текстовых форматов: имя формата → функция «отчёт → текст» (FR-30).
+#: ``pdf`` здесь нет намеренно: он отдаёт байты, а не текст, и вызывается отдельно
+#: (см. :func:`render`) — приведение байт к строке испортило бы половину файла.
 RENDERERS = {
     "md": render_markdown,
     "csv": render_csv,
@@ -96,6 +102,7 @@ __all__ = [
     "render_csv",
     "render_json",
     "render_markdown",
+    "render_pdf",
     "render_table",
     "report_dict",
     "status_label",
@@ -105,9 +112,13 @@ __all__ = [
 
 
 def render(
-    report: Report, *, format: str = DEFAULT_FORMAT, images: Mapping[str, str] | None = None
-) -> str:
-    """Текст отчёта в нужном формате (FR-30).
+    report: Report,
+    *,
+    format: str = DEFAULT_FORMAT,
+    images: Mapping[str, str] | None = None,
+    font: str | Path | None = None,
+) -> str | bytes:
+    """Отчёт в нужном формате: текст для ``md``/``csv``/``json``, байты для ``pdf`` (FR-30).
 
     ``console`` — не формат файла, а способ вывода, но рендер консоли живёт здесь
     же, чтобы ``cli.py`` (ICE-44) не собирал отчёт двумя разными путями.
@@ -115,6 +126,10 @@ def render(
     относительно файла отчёта. В ``csv``/``json``/консоли графиков нет (FR-30):
     это машинные и текстовые каналы, ссылка на картинку в них не имеет смысла, а
     сама картинка живёт рядом с ``md``.
+    ``pdf`` идёт мимо :data:`RENDERERS`, потому что отдаёт байты: файл пишется в
+    ``wb``, а графики ICE-73 рисуются в нём векторно — картинок-спутников у ``pdf``
+    нет, поэтому ``images`` ему не нужны. ``font`` — путь к системному TrueType
+    (``delivery.file.font``): без него шрифт с кириллицей ищется сам (Q17).
     Неизвестный формат — ошибка настроек, а не пустой файл: молча терять отчёт
     нельзя (FR-35, код 2 разберёт вызывающий).
     """
@@ -122,8 +137,10 @@ def render(
         return render_console(report)
     if format == "md":
         return render_markdown(report, images=images)
+    if format == "pdf":
+        return render_pdf(report, font=font)
     renderer = RENDERERS.get(format)
     if renderer is None:
-        known = ", ".join(sorted((*RENDERERS, "console")))
+        known = ", ".join(sorted((*RENDERERS, "console", "pdf")))
         raise ReportError(f"неизвестный формат отчёта {format!r}: ожидается {known}")
     return renderer(report)

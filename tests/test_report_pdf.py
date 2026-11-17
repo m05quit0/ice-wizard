@@ -1,0 +1,429 @@
+"""Проверки отчёта в PDF: настоящий файл, страницы A4, кириллица и вложенный шрифт (ICE-74).
+
+Формат проверяется как файл, а не как картинка: подпись ``%PDF``, метка ``%%EOF``, счёт
+страниц по объектам ``/Type /Page``, лист A4 в ``/MediaBox`` и потоки после
+``zlib.decompress``. Главное обещание Q17 — кириллица словами, а не ромбиками — читается
+через карту ``ToUnicode``: :func:`~iceradar.report.pdf.stream_text` переводит коды страниц
+обратно в текст, и в нём стоят имена водоёмов, подписи отчёта, дисклеймер FR-38 и
+атрибуция FR-37. Отдельно проверяется, что знаков ``?`` на месте букв нет: они появились
+бы, разойдись карта ``ToUnicode`` с содержимым страниц.
+
+Ошибки шрифта — тоже часть обещания: нет файла или в шрифте нет кириллицы, значит
+поднимается понятное ``FontError`` с путём и списком знаков (FR-35, код 2), а не страница
+из пустых клеток. Для этого собирается подмножество из одной латиницы.
+
+Вёрстка здесь не пересчитывается: страницы собирает :mod:`iceradar.report.pdf` из того же
+текста ``md``, что отдаёт :func:`render_markdown` (P2), поэтому проверки идут по готовому
+файлу — так, как его прочитает просмотрщик PDF.
+"""
+
+from __future__ import annotations
+
+import re
+import zlib
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from iceradar.models import PRESET_MODELS
+from iceradar.models.base import IceState
+from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
+from iceradar.ranking import RankingInput, RankingThresholds, rank_locations
+from iceradar.report import (
+    CORRIDOR_NOTE,
+    DISCLAIMER,
+    LocationMeta,
+    LocationReport,
+    Report,
+    build_chart,
+    build_location_report,
+    build_report,
+    render,
+    render_markdown,
+    render_pdf,
+)
+from iceradar.report.pdf import PDF_HEADER, page_count, stream_text
+from iceradar.report.truetype import SUBSTITUTES, FontError, load_font, subset
+from iceradar.snow import SnowParams
+from iceradar.state import StateSeries, integrate
+
+UTC = timezone.utc
+START = datetime(2025, 1, 1, tzinfo=UTC)
+GENERATED = datetime(2025, 1, 5, 6, tzinfo=UTC)
+ARCHIVE_HOURS = 48
+FORECAST_HOURS = 96
+MOSCOW = "Europe/Moscow"
+ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
+FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на источник обязательна)"
+INITIAL = "замер 2024-12-01 (9 см)"
+POINT = "станция ВМО 27612"
+
+#: Локации отчёта: их имена обязаны оказаться на страницах словами (FR-32).
+PLACES: tuple[tuple[str, str], ...] = (
+    ("senezh", "Озеро Сенеж"),
+    ("ivan", "Иваньковское вдхр"),
+    ("pirogovo", "Пироговское вдхр"),
+    ("kazanka", "Озеро Казанка"),
+    ("kavgolovskoe", "Кавголовское озеро"),
+    ("engozero", "Энгозеро"),
+)
+
+#: Колонтитул страницы: по нему страницы и разделяются между собой (ICE-74).
+_PAGE_BREAK = re.compile(r"стр\. \d+ из \d+")
+
+#: Поток PDF по границам ``stream``/``endstream`` — та же разметка, что у писателя.
+_STREAM = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class _Case:
+    """Локация отчёта: ряд для ранжирования и паспорт для страницы (FR-27, FR-32)."""
+
+    location_id: str
+    name: str
+    h_ice_m: float = 0.10
+    temp_c: float = -10.0
+    hours: int = ARCHIVE_HOURS + FORECAST_HOURS
+
+    def series(self) -> HourlySeries:
+        """Часовой ряд от :data:`START`: ровный мороз, стык архива с прогнозом на 48 ч."""
+        points = [
+            HourlyPoint(
+                time_utc=START + timedelta(hours=index),
+                temp_c=self.temp_c,
+                wind_ms=3.0,
+                cloud_fraction=0.5,
+            )
+            for index in range(self.hours)
+        ]
+        return HourlySeries.from_points(
+            points,
+            source=ATTRIBUTION,
+            kind=SeriesKind.MERGED,
+            seams=(START + timedelta(hours=ARCHIVE_HOURS),),
+        )
+
+    def states(self) -> StateSeries:
+        """Ряд состояний: та же модель и тот же старт, что у конвейера (1.8.D)."""
+        return integrate(
+            self.series().to_forcing(),
+            model="energy",
+            init_state=IceState(h_ice_m=self.h_ice_m),
+            snow=SnowParams(),
+        )
+
+    def rank_input(self) -> RankingInput:
+        """Вход ранжирования: ряд, состояния, пороги и начало прогноза (FR-26)."""
+        return RankingInput(
+            location_id=self.location_id,
+            name=self.name,
+            series=self.series(),
+            states=self.states(),
+            thresholds=RankingThresholds(),
+            forecast_from=START + timedelta(hours=ARCHIVE_HOURS),
+            timezone=MOSCOW,
+        )
+
+    def meta(self) -> LocationMeta:
+        """Паспорт локации: источник, точка, атрибуции и старт сезона (FR-32, FR-37)."""
+        return LocationMeta(
+            location_id=self.location_id,
+            name=self.name,
+            timezone=MOSCOW,
+            provider_id="rp5",
+            provider_type="rp5",
+            point=POINT,
+            archive_attribution=ATTRIBUTION,
+            forecast_attribution=FORECAST_ATTRIBUTION,
+            initial_state=INITIAL,
+        )
+
+
+def _presets(case: _Case) -> dict[str, StateSeries]:
+    """Ряды пресетов по тому же ряду и тому же старту: коридор — разница моделей (ICE-50)."""
+    series = case.series()
+    return {
+        name: integrate(
+            series.to_forcing(),
+            model=name,
+            init_state=IceState(h_ice_m=case.h_ice_m),
+            snow=SnowParams(),
+        )
+        for name in PRESET_MODELS
+    }
+
+
+def _report(*, places: int = 3, corridor: bool = True) -> Report:
+    """Отчёт по нескольким локациям — так же, как его собирает конвейер (шаги 6 и 7).
+
+    ``places`` берёт первые локации списка :data:`PLACES`, поэтому и короткий, и
+    «длинный» отчёт собираются одним и тем же кодом: разница только в числе водоёмов.
+    """
+    cases: list[_Case] = []
+    for index, (location_id, name) in enumerate(PLACES[:places]):
+        cases.append(
+            _Case(
+                location_id,
+                name,
+                h_ice_m=0.10 - 0.01 * index,
+                temp_c=-8.0 - index,
+            )
+        )
+    inputs = [case.rank_input() for case in cases]
+    ranking = rank_locations(inputs)
+    by_id = {item.location_id: item for item in inputs}
+    details: dict[str, LocationReport] = {}
+    for entry in ranking.entries:
+        case = next(item for item in cases if item.location_id == entry.location_id)
+        item = by_id[entry.location_id]
+        details[entry.location_id] = build_location_report(
+            case.meta(),
+            series=item.series,
+            states=item.states,
+            entry=entry,
+            forecast_from=item.forecast_from,
+            corridor_states=_presets(case) if corridor else None,
+        )
+    return build_report(
+        generated_at=GENERATED,
+        model="energy",
+        step_seconds=3600.0,
+        ranking=ranking,
+        thresholds=RankingThresholds(),
+        details=details,
+        model_params={"h_bulk_w_m2k": 2.0},
+    )
+
+
+def _empty_report() -> Report:
+    """Отчёт без локаций: страница всё равно обязана быть читаемой и с дисклеймером."""
+    return Report(
+        generated_at=GENERATED,
+        model="energy",
+        step_seconds=3600.0,
+        target_day="last",
+        thresholds=RankingThresholds(),
+        locations=(),
+    )
+
+
+# --- Разбор готового файла ------------------------------------------------------
+
+
+def _skeleton(data: bytes) -> bytes:
+    """Файл без потоков: словари объектов, перекрёстная таблица и метка конца.
+
+    Слова ищутся здесь, а не в сырых байтах: в сжатом потоке случайно может встретиться
+    любая последовательность, и проверка «слова нет» стала бы лотереей.
+    """
+    return _STREAM.sub(b"", data)
+
+
+def _unpacked(data: bytes) -> tuple[bytes, ...]:
+    """Разжатые потоки файла: в них видно текст и графику, а не сжатые байты."""
+    return tuple(zlib.decompress(part) for part in _STREAM.findall(data))
+
+
+def _page_texts(data: bytes) -> tuple[str, ...]:
+    """Текст по страницам: границей служит колонтитул следующей страницы.
+
+    В колонтитуле идут момент расчёта, номер страницы и водоём, а за ними — дисклеймер,
+    атрибуция и текст самой страницы (см. ``_content``), поэтому кусок после ``N``-го
+    колонтитула и есть ``N``-я страница.
+    """
+    return tuple(_PAGE_BREAK.split(stream_text(data))[1:])
+
+
+def _system_font() -> str:
+    """Путь годного системного шрифта — тот же, что найдёт и сам рендер (ICE-74, Q17)."""
+    try:
+        return str(load_font().path)
+    except FontError:  # в системе нет TrueType с кириллицей — проверять нечего
+        pytest.skip("в системе нет TrueType-шрифта с кириллицей")
+
+
+# --- Файл: подпись, страницы A4 и метка конца (ICE-74, FR-30) --------------------
+
+
+def test_pdf_is_a_real_file_with_pages() -> None:
+    """Файл — настоящий PDF: подпись, каталог, страницы и метка конца (ICE-74)."""
+    data = render_pdf(_report())
+    total = page_count(data)
+    skeleton = _skeleton(data)
+    assert data.startswith(PDF_HEADER)
+    assert data.rstrip().endswith(b"%%EOF")
+    assert b"/Type /Catalog" in skeleton and b"/Type /Pages" in skeleton
+    assert b"startxref" in skeleton
+    assert total >= 2  # отчёт по трём локациям на одну страницу не влезает
+    assert f"/Count {total}".encode("ascii") in skeleton  # счёт /Pages сходится
+    assert len(_page_texts(data)) == total
+
+
+def test_two_runs_give_the_same_bytes() -> None:
+    """Ни времени сборки, ни идентификатора: два прогона одного отчёта совпадают (NFR-8)."""
+    report = _report()
+    data = render_pdf(report)
+    assert render_pdf(report) == data
+    skeleton = _skeleton(data)
+    assert b"/Info" not in skeleton and b"/ID" not in skeleton
+
+
+def test_render_gives_bytes_for_pdf() -> None:
+    """``render(format="pdf")`` отдаёт байты: файл пишется в ``wb`` без перекодировок (FR-30)."""
+    report = _report(places=1)
+    font = _system_font()
+    data = render(report, format="pdf", font=font)
+    assert isinstance(data, bytes)
+    assert data.startswith(PDF_HEADER)
+    assert data == render_pdf(report, font=font)
+
+
+def test_every_page_is_a4_with_header_and_footer() -> None:
+    """Страницы A4, а колонтитул и подвал — на каждой: дисклеймер FR-38 постранично."""
+    data = render_pdf(_report())
+    total = page_count(data)
+    pages = _page_texts(data)
+    assert data.count(b"/MediaBox [0 0 595.28 841.89]") == total
+    assert len(pages) == total
+    assert _PAGE_BREAK.findall(stream_text(data)) == [
+        f"стр. {number} из {total}" for number in range(1, total + 1)
+    ]
+    # Оговорка FR-38 и атрибуция FR-37 стоят на каждой странице, а не только на последней.
+    opening = " ".join(DISCLAIMER.split()[:6])
+    with_corridor = CORRIDOR_NOTE.split()[0]
+    for page in pages:
+        assert opening in page
+        assert "rp5.ru" in page
+        assert with_corridor in page  # коридор посчитан, оговорка Q7 обязательна
+    names = [name for _, name in PLACES[:3]]
+    text = stream_text(data)
+    for name in names:
+        assert name in text
+
+
+def test_empty_report_still_has_a_page() -> None:
+    """Локаций нет — страница всё равно собирается: подписи и дисклеймер на месте (P7)."""
+    data = render_pdf(_empty_report())
+    assert page_count(data) == 1
+    text = stream_text(data)
+    assert "?" not in text  # ни одного знака без карты ToUnicode
+    assert DISCLAIMER.split()[0] in text
+
+
+def _unmarked(text: str) -> str:
+    """Текст ``md`` без разметки — в том виде, в каком его печатает PDF (``_plain``).
+
+    Сравнивать форматы можно только в одном виде: ``md`` несёт ``**`` и обратные
+    кавычки, а на странице их нет — PDF снимает разметку перед вёрсткой.
+    """
+    return text.replace("**", "").replace("`", "")
+
+
+def test_pages_hold_the_same_report_as_markdown() -> None:
+    """Содержимое — тот же отчёт, что ``md``: заголовки локаций те же слова (FR-32, P2)."""
+    report = _report(places=2)
+    text = stream_text(render_pdf(report))
+    headings = [
+        _unmarked(line[4:])
+        for line in render_markdown(report).splitlines()
+        if line.startswith("### ")
+    ]
+    assert headings
+    for heading in headings:
+        assert heading in text
+
+
+def test_table_separator_is_not_printed_as_data() -> None:
+    """Строка разметки ``|---|`` задаёт шапку таблицы, а не строку данных (1.10)."""
+    text = stream_text(render_pdf(_report(places=1)))
+    # Ячейка разделителя — сплошные дефисы с двоеточием по краю; в данных таких
+    # заборов нет, а вот строка разметки в тексте отчёта выглядела бы именно так.
+    assert not re.search(r"-{3,}", text)
+    assert not re.search(r"[-:]{4,}", text)
+
+
+def test_charts_are_drawn_as_vectors() -> None:
+    """Графики ICE-73 в PDF векторные: ни картинок, ни форм в файле нет (FR-30)."""
+    report = _report(places=1)
+    assert build_chart(report.locations[0]) is not None
+    data = render_pdf(report)
+    body = b"\n".join(_unpacked(data))
+    assert b"/Image" not in data and b"/XObject" not in data
+    assert re.search(rb"q [0-9.]+ 0 0 -[0-9.]+ ", body)  # сцена перевёрнута по y
+    assert b" re f" in body  # заливки графика на месте
+
+
+def test_streams_are_deflated_and_numbers_are_plain() -> None:
+    """Потоки жмутся ``zlib``, а числа в них пишутся без экспоненты (ICE-74, 7.3.8)."""
+    data = render_pdf(_report(places=1))
+    streams = _unpacked(data)
+    assert len(streams) == len(_STREAM.findall(data)) == data.count(b"/Filter /FlateDecode")
+    content = [part for part in streams if b"Tj" in part]
+    assert content  # потоки страниц различимы по операторам текста
+    assert len(content) == page_count(data)
+    for part in content:
+        assert not re.search(rb"[0-9]e[-+][0-9]", part)
+
+
+# --- Шрифт: подмножество, карта ``ToUnicode`` и вложенная программа (Q17) -------
+
+
+def test_font_is_embedded_as_a_subset() -> None:
+    """Шрифт вложен подмножеством: ``FontFile2``, тег ``ICERAD+`` и карта ``ToUnicode``."""
+    font = load_font(_system_font())
+    data = render_pdf(_report(places=1))
+    skeleton = _skeleton(data)
+    assert data.count(b"/FontFile2") == 1 and data.count(b"/ToUnicode") == 1
+    assert b"/Subtype /Type0" in skeleton and b"/Subtype /CIDFontType2" in skeleton
+    assert b"/Encoding /Identity-H" in skeleton and b"/CIDToGIDMap /Identity" in skeleton
+    assert f"/BaseFont /{font.base_font()}".encode("ascii") in skeleton
+    programs = [
+        part for part in _unpacked(data) if part[:4] == b"\x00\x01\x00\x00" and b"glyf" in part
+    ]
+    assert len(programs) == 1  # вложена одна программа, и это настоящий TrueType
+
+
+def test_font_from_config_path_reaches_the_file() -> None:
+    """``delivery.file.font`` доходит до файла: в PDF стоит именно этот шрифт (ICE-74)."""
+    path = _system_font()
+    name = load_font(path).base_font()
+    data = render_pdf(_report(places=1), font=path)
+    assert f"/BaseFont /{name}".encode("ascii") in data
+    assert name.startswith("ICERAD+")  # тег подмножества из ISO 32000-1, 9.6.4
+
+
+def test_to_unicode_map_leads_to_cyrillic() -> None:
+    """Карта ``ToUnicode`` ведёт к русским буквам: текст из PDF читается словами (Q17)."""
+    body = b"\n".join(_unpacked(render_pdf(_report(places=1))))
+    pairs = re.findall(rb"<([0-9A-F]{4})> <([0-9A-F]{4})>", body)
+    assert pairs
+    letters = {bytes.fromhex(value.decode("ascii")).decode("utf-16-be") for _, value in pairs}
+    assert set(PLACES[0][1]) <= letters  # имя водоёма на странице есть по буквам
+    codes = [code for code, _ in pairs]
+    assert len(codes) == len(set(codes))  # у знака подмножества ровно один код
+
+
+def test_system_font_covers_the_report_text() -> None:
+    """Системный шрифт знает все знаки отчёта или имеет им двойника (Q17, P7)."""
+    face = load_font(_system_font())
+    missing = [
+        char for char in face.missing(render_markdown(_report(places=1))) if char.isprintable()
+    ]
+    assert [char for char in missing if char not in SUBSTITUTES] == []
+
+
+def test_missing_font_file_is_a_clear_error(tmp_path: Path) -> None:
+    """Файла шрифта нет — понятная ошибка с путём, а не страница из пустых клеток (FR-35)."""
+    missing = tmp_path / "нет-такого.ttf"
+    with pytest.raises(FontError, match="не найден"):
+        render_pdf(_report(places=1), font=missing)
+
+
+def test_font_without_cyrillic_is_rejected(tmp_path: Path) -> None:
+    """Шрифт без кириллицы отвергается: отчёт не превращается в пустые клетки (Q17)."""
+    program = subset(load_font(_system_font()), "Ice report 2025").program
+    latin = tmp_path / "latin-only.ttf"
+    latin.write_bytes(program)
+    with pytest.raises(FontError, match="кириллиц"):
+        render_pdf(_report(places=1), font=latin)
