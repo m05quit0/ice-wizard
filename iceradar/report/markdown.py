@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from .console import day_days, day_labels
 from .model import (
@@ -69,10 +69,16 @@ def _line(
     return "| " + " | ".join(padded) + " |"
 
 
-def render_markdown(report: Report) -> str:
-    """Полный ``md``-отчёт: шапка, рейтинг, подробности, разделы и подвал."""
+def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) -> str:
+    """Полный ``md``-отчёт: шапка, рейтинг, подробности, карточки и подвал.
+
+    ``images`` — картинки-спутники: ``location_id`` → путь относительно самого
+    ``md`` (ICE-73). Путь относительный, потому что отчёт с картинками
+    пересылают целиком, каталогом: абсолютный путь у чужого читателя сломался бы,
+    а картинки живут рядом с отчётом в подкаталоге ``img``.
+    """
     blocks = [_title(report), _rating(report)]
-    details = _details(report)
+    details = _details(report, images or {})
     if details:
         blocks.append(details)
     excluded = _section("ИСКЛЮЧЕНЫ", report.exclusion_lines)
@@ -150,23 +156,27 @@ def _rating(report: Report) -> str:
     return "\n".join(("## Рейтинг", "", md_table(header, rows)))
 
 
-def _details(report: Report) -> str:
-    """Раздел «Водоёмы»: карточка каждой локации с сутками (FR-32, 1.10)."""
+def _details(report: Report, images: Mapping[str, str]) -> str:
+    """Раздел «Водоёмы»: карточка каждой локации с графиком и сутками (FR-32, 1.10)."""
     if not report.locations:
         return ""
-    blocks = ["## Водоёмы", *(_location(item) for item in report.locations)]
-    return "\n\n".join(blocks)
+    cards = (
+        _location(item, images.get(item.location_id, "")) for item in report.locations
+    )
+    return "\n\n".join(("## Водоёмы", *cards))
 
 
-def _location(item: LocationReport) -> str:
-    """Карточка локации: место, величины, провайдер, данные и атрибуция (FR-32, FR-37)."""
+def _location(item: LocationReport, image: str) -> str:
+    """Карточка локации: место, величины, картинка, провайдер, данные и атрибуция (FR-32)."""
     meta = item.meta
     entry = item.entry
     title = f"### {item.rank_text}. {item.name} (`{item.location_id}`)"
     if entry.rank is None:
         title = f"### {item.name} (`{item.location_id}`) — вне рейтинга"
     lines = [title, "", *_location_facts(item), ""]
-    lines.append(f"#### Сутки целевого окна ({meta.timezone})")
+    if image:
+        lines.extend((f"![График: {item.name}]({image})", ""))
+    lines.append(f"#### Сутки окна ({meta.timezone})")
     lines.append("")
     lines.append(day_table(item.daily))
     return "\n".join(lines)
@@ -252,6 +262,7 @@ def day_table(days: Sequence[DailyBreakdown]) -> str:
         "Снег, кг/м²",
         "T мин, °C",
         "T сред, °C",
+        "T макс, °C",
         "ATDD, °C·сут",
         "Часов",
     )
@@ -264,6 +275,7 @@ def day_table(days: Sequence[DailyBreakdown]) -> str:
             f"{day.m_snow_kg_m2:.2f}",
             DASH if day.temp_min_c is None else f"{day.temp_min_c:.1f}",
             DASH if day.temp_avg_c is None else f"{day.temp_avg_c:.1f}",
+            DASH if day.temp_max_c is None else f"{day.temp_max_c:.1f}",
             f"{day.atdd_c_day:.2f}",
             f"{day.hours} из 24",
         )

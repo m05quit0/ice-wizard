@@ -16,7 +16,9 @@
   ``console`` печатается в stdout, ``file[:PATH]`` пишется в файл (FR-30). Файлы всегда
   пишутся в UTF-8, а потоки консоли переводятся в замену непечатаемых символов: русская
   консоль Windows (cp866/cp1251) не знает «→», «≥» и «…», и печать отчёта падала бы
-  ``UnicodeEncodeError`` вместо вывода (FR-33).
+  ``UnicodeEncodeError`` вместо вывода (FR-33). У ``md`` рядом с отчётом кладутся
+  графики водоёмов (ICE-73): ``img/<имя отчёта>/<location_id>.png``, ссылки в отчёте
+  относительные — отчёт с картинками пересылают одним каталогом.
 * **Коды возврата** (FR-35) — ``0`` успех, ``1`` внутренняя ошибка, ``2`` ошибка
   настроек (конфиг, ключи, невозможный по настройкам прогон), ``3`` данных нет,
   ``4`` частичный успех: сбой части локаций, ограниченное покрытие архива или
@@ -52,7 +54,7 @@ from .pipeline import (
 )
 from .providers.base import ProviderError, SeriesError
 from .ranking import RankingError, TargetDay
-from .report import FILE_FORMATS, Report, render
+from .report import FILE_FORMATS, Report, chart_name, chart_png, render
 from .selfcheck import run_selfcheck
 
 __all__ = [
@@ -83,6 +85,9 @@ FILE_PREFIX = "file:"
 
 #: Способы вывода без параметров (FR-29): путь файла берётся из конфига (FR-30).
 BARE_OUTPUTS: frozenset[str] = frozenset({"console", "file"})
+
+#: Подкаталог картинок рядом с отчётом: ``reports/img/<имя отчёта>/*.png`` (ICE-73).
+IMAGES_DIR = "img"
 
 #: Подпись ключа ``--config``: она одинакова у всех команд.
 CONFIG_HELP = "путь к конфигурации (YAML)"
@@ -485,16 +490,52 @@ def _write_report(
 
     ``{date}`` в пути заменяется последними сутками окна отчёта; суффикс пути
     выбирает формат (``report.csv``), иначе берётся ``delivery.file.format``.
-    ``--dry-run`` оставляет файл незаписанным: команда только говорит, куда бы он лёг.
+    У ``md`` вместе с отчётом пишутся картинки-спутники (ICE-73), а в самом
+    отчёте остаётся относительная ссылка на них.
+    ``--dry-run`` оставляет файлы незаписанными: команда только говорит, куда они
+    легли бы, и картинок тоже не рисует.
     """
     path = Path(path_template.replace("{date}", day.isoformat()))
+    format = _file_format(str(path), config)
     if dry_run:
         return f"dry-run: {path} не записан"
-    text = render(report, format=_file_format(str(path), config))
+    images: dict[str, str] = {}
+    note = ""
+    if format == "md":
+        note, images = _write_images(report, path)
+    text = render(report, format=format, images=images)
     if path.parent != Path("."):
         path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text if text.endswith("\n") else f"{text}\n", encoding="utf-8", newline="\n")
-    return f"отчёт записан: {path}"
+    return f"отчёт записан: {path}{note}"
+
+
+def _write_images(report: Report, path: Path) -> tuple[str, dict[str, str]]:
+    """Нарисовать графики водоёмов рядом с отчётом и вернуть ссылки для ``md`` (ICE-73).
+
+    Каталог — ``img/<имя отчёта без суффикса>`` в том же месте, где лежит сам
+    отчёт: у штатного пути ``reports/ice-radar-2025-01-04.md`` это
+    ``reports/img/ice-radar-2025-01-04/``. Так отчёт и картинки пересылают одним
+    каталогом, а ссылки в ``md`` остаются относительными — они не сломаются у
+    чужого читателя (это и есть «легко отчуждаемые» картинки).
+    Имя файла — ``<location_id>.png``: латиница без пробелов, чтобы файл
+    открывался где угодно.
+    """
+    drawn: list[tuple[str, str, bytes]] = []
+    for item in report.locations:
+        data = chart_png(item, model=report.model)
+        if data is None:
+            continue  # у локации нет суток с данными: пустой график не рисуем (P7)
+        drawn.append((item.location_id, chart_name(item), data))
+    if not drawn:
+        return "", {}
+    folder = path.parent / IMAGES_DIR / path.stem
+    folder.mkdir(parents=True, exist_ok=True)
+    links: dict[str, str] = {}
+    for location_id, name, data in drawn:
+        (folder / name).write_bytes(data)
+        links[location_id] = f"{IMAGES_DIR}/{path.stem}/{name}"
+    return f"; графики: {folder} ({len(drawn)})", links
 
 
 def _settings(

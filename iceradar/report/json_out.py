@@ -137,7 +137,7 @@ def _data(item: LocationReport) -> dict[str, Any]:
 
 
 def _day(day: DailyBreakdown) -> dict[str, Any]:
-    """Сутки отчёта: величины и число часов, что были в ряду (P7)."""
+    """Сутки отчёта: величины, что были в ряду, и число часов (P7)."""
     return {
         "day": day.day.isoformat(),
         "h_ice_m": day.h_ice_m,
@@ -146,6 +146,9 @@ def _day(day: DailyBreakdown) -> dict[str, Any]:
         "h_snow_m": day.h_snow_m,
         "temp_min_c": day.temp_min_c,
         "temp_avg_c": day.temp_avg_c,
+        "temp_max_c": day.temp_max_c,
+        "wind_ms": day.wind_ms,
+        "cloud_fraction": day.cloud_fraction,
         "atdd_c_day": day.atdd_c_day,
         "hours": day.hours,
         "gaps": day.gaps,

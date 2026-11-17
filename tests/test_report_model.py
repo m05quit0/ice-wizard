@@ -157,6 +157,7 @@ class _Case:
                 if self.forecast_from_hour is None
                 else START + timedelta(hours=self.forecast_from_hour)
             ),
+            timezone=self.timezone,
         )
 
     def meta(self) -> LocationMeta:
@@ -380,24 +381,47 @@ def test_build_report_requires_matching_rows() -> None:
 # --- Сутки, качество ряда и тексты (FR-27, FR-32, FR-37) ----------------------
 
 
-def test_daily_breakdown_follows_target_window() -> None:
-    """Сутки отчёта — сутки прогноза: их считает ранжирование, отчёт их дополняет (FR-27)."""
+def test_daily_breakdown_covers_report_window() -> None:
+    """Сутки отчёта — всё окно в поясе локации: их же показывает график (FR-27, ICE-73).
+
+    Окно отчёта задано сутками UTC, а сутки разбивки календарные в поясе водоёма:
+    крайние сутки попадают в окно частично, и это видно по числу часов.
+    """
     case = _Case()
     states = case.rank_input().states
     item = _single(case).locations[0]
     start = item.entry.h_ice_start_m
     assert start is not None
     assert start == pytest.approx(states.points[ARCHIVE_HOURS - 1].h_ice_m)
-    assert [row.day for row in item.daily] == [date(2025, 1, 4), date(2025, 1, 5)]
-    assert [row.hours for row in item.daily] == [24, 24]
-    assert [row.gaps for row in item.daily] == [0, 0]
-    assert [row.h_ice_m for row in item.daily] == [value for _, value in item.entry.h_ice_daily_m]
-    first, second = item.daily
+    assert [row.day for row in item.daily] == [
+        date(2025, 1, 1),
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+        date(2025, 1, 4),
+        date(2025, 1, 5),
+        date(2025, 1, 6),
+    ]
+    # Крайние сутки неполные: окно начинается и кончается по UTC, а сутки — по
+    # московской полуночи (первый час ряда — 03:00 MSK, последний — 02:00 MSK).
+    assert [row.hours for row in item.daily] == [21, 24, 24, 24, 24, 3]
+    assert [row.gaps for row in item.daily] == [3, 0, 0, 0, 0, 21]
+    target = {row.day: row for row in item.daily}
+    for day, value in item.entry.h_ice_daily_m:
+        assert target[day].h_ice_m == pytest.approx(value)
+    first = target[date(2025, 1, 4)]
+    second = target[date(2025, 1, 5)]
     assert first.dh_m is not None and second.dh_m is not None
-    assert first.dh_m == pytest.approx(first.h_ice_m - start)
+    assert first.dh_m == pytest.approx(
+        first.h_ice_m - target[date(2025, 1, 3)].h_ice_m
+    )
     assert second.dh_m == pytest.approx(second.h_ice_m - first.h_ice_m)
+    # Первым суткам окна прирост сравнивать не с чем: ряда до них нет (P7).
+    assert item.daily[0].dh_m is None
     assert first.temp_min_c == pytest.approx(-10.0)
     assert first.temp_avg_c == pytest.approx(-10.0)
+    assert first.temp_max_c == pytest.approx(-10.0)
+    assert first.wind_ms == pytest.approx(3.0)
+    assert first.cloud_fraction == pytest.approx(0.5)
     assert first.atdd_c_day == pytest.approx(0.0)
     assert first.m_snow_kg_m2 == pytest.approx(0.0)
     assert first.h_snow_m == pytest.approx(0.0)
@@ -414,13 +438,16 @@ def test_daily_temperature_keeps_gaps_visible() -> None:
     assert item.gap_hours == 0
     assert item.no_temp_hours == 6
     assert item.coverage == pytest.approx(1.0 - 6 / (ARCHIVE_HOURS + FORECAST_HOURS))
-    first = item.daily[0]
-    assert first.hours == 24
-    assert first.gaps == 0
-    # Заполнение пропуска нулём дало бы среднюю -15.0 °C: проверяем, что его нет.
-    assert first.temp_min_c == pytest.approx(-20.0)
-    assert first.temp_avg_c == pytest.approx(-20.0)
-    assert first.atdd_c_day == pytest.approx(0.0)
+    # Часы без температуры приходятся на сутки окна 04.01 (МСК): три часа ещё -10 °C,
+    # шесть часов без измерения, пятнадцать часов -20 °C.
+    day = next(row for row in item.daily if row.day == date(2025, 1, 4))
+    assert day.hours == 24
+    assert day.gaps == 0
+    assert day.temp_min_c == pytest.approx(-20.0)
+    assert day.temp_max_c == pytest.approx(-10.0)
+    # Подстановка нуля вместо шести пропусков дала бы среднюю -13.75 °C — её нет (P7).
+    assert day.temp_avg_c == pytest.approx((-30.0 - 300.0) / 18.0)
+    assert day.atdd_c_day == pytest.approx(0.0)
     assert item.data_text == "120 ч, покрытие 95%, без температуры 6 ч"
 
 
@@ -457,10 +484,20 @@ def test_report_shows_missing_hours() -> None:
     assert item.no_temp_hours == 0
     assert item.coverage == pytest.approx(1.0 - 6 / (ARCHIVE_HOURS + FORECAST_HOURS))
     assert item.data_text == "114 ч, покрытие 95%, пропусков 6"
-    assert [row.day for row in item.daily] == [date(2025, 1, 4), date(2025, 1, 5)]
-    assert [row.hours for row in item.daily] == [18, 24]
-    assert [row.gaps for row in item.daily] == [6, 0]
-    assert [row.h_ice_m for row in item.daily] == [value for _, value in entry.h_ice_daily_m]
+    # Пропали часы прогноза: неполные сутки видны в разбивке, а не спрятаны (P7).
+    # Пояс здесь UTC (паспорт без зоны), поэтому сутки совпадают с сутками окна.
+    assert [row.day for row in item.daily] == [
+        date(2025, 1, 1),
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+        date(2025, 1, 4),
+        date(2025, 1, 5),
+    ]
+    assert [row.hours for row in item.daily] == [24, 24, 24, 18, 24]
+    assert [row.gaps for row in item.daily] == [0, 0, 0, 6, 0]
+    known = {row.day: row.h_ice_m for row in item.daily}
+    for day, value in entry.h_ice_daily_m:
+        assert known[day] == pytest.approx(value)
     assert item.first_utc == START
     assert item.last_utc == START + timedelta(hours=ARCHIVE_HOURS + FORECAST_HOURS - 1)
 
@@ -637,7 +674,8 @@ def test_console_report_has_header_table_and_footer() -> None:
     assert lines[3] == f"Старт: {INITIAL}"
 
     days = day_days(report)
-    assert days == (date(2025, 1, 4), date(2025, 1, 5))
+    # Сутки окна — в поясе локации: целевой момент — 02:00 MSK следующих суток.
+    assert days == (date(2025, 1, 4), date(2025, 1, 5), date(2025, 1, 6))
     header = next(line for line in lines if "Водоём" in line)
     assert header.split() == ["#", "Водоём", "Лёд", "сегодня", *day_labels(days), "Снег", "Статус"]
 
@@ -724,10 +762,12 @@ def test_markdown_carries_details_and_sources() -> None:
     assert "## Рейтинг" in text
     assert "## Водоёмы" in text
     assert "### 1. Озеро Сенеж (`senezh`)" in text
-    assert f"#### Сутки целевого окна ({MOSCOW})" in text
+    # Сутки — окна целиком (архив и прогноз), шкала — пояс локации (ICE-73).
+    assert f"#### Сутки окна ({MOSCOW})" in text
     assert "Лёд сегодня, см" in text
     assert "Сутки | Лёд, см" in text  # шапка суточной таблицы несёт единицы
-    assert "| 2025-01-04" in text and "| 2025-01-05" in text
+    assert "T макс, °C" in text
+    assert "| 2025-01-01" in text and "| 2025-01-05" in text and "| 2025-01-06" in text
     assert "24 из 24" in text
 
     entry = report.ranked[0].entry
@@ -740,6 +780,18 @@ def test_markdown_carries_details_and_sources() -> None:
     assert DISCLAIMER in text
 
 
+def test_markdown_links_chart_images() -> None:
+    """``md`` ссылается на картинки-спутники относительными путями (ICE-73)."""
+    report = _single()
+    link = "img/ice-radar-2025-01-04/senezh.png"
+    text = render_markdown(report, images={"senezh": link})
+    assert f"![График: Озеро Сенеж]({link})" in text
+    # Без картинок ссылки нет вовсе: пустая картинка хуже её отсутствия (P7).
+    assert "![" not in render_markdown(report)
+    assert "![" not in render(report, format="csv")
+    assert "![" not in render(report, format="json")
+
+
 def test_csv_has_columns_and_si_values() -> None:
     """``csv``: строка на локацию, величины в СИ, сутки отдельными столбцами (FR-30, P1)."""
     report = _report([_Case(), _Case(location_id="blank", name="Озеро Пустое", hours=0)])
@@ -749,21 +801,23 @@ def test_csv_has_columns_and_si_values() -> None:
     header = rows[0]
     assert tuple(header) == columns(report)
     assert header[:3] == ["location_id", "name", "rank"]
+    # Столбцы суток покрывают всё окно отчёта — те же сутки, что в ``md`` и на графике.
+    assert all_days(report)[0] == date(2025, 1, 1)
+    assert all_days(report)[-1] == date(2025, 1, 6)
     assert header[-4:] == [
-        "h_ice_2025-01-04",
-        "dh_2025-01-04",
         "h_ice_2025-01-05",
         "dh_2025-01-05",
+        "h_ice_2025-01-06",
+        "dh_2025-01-06",
     ]
-    assert all_days(report) == (date(2025, 1, 4), date(2025, 1, 5))
     assert len(rows) == 3  # заголовок и по строке на локацию
     assert all(len(row) == len(header) for row in rows)
 
     item = report.ranked[0]
     start, entry = item.entry.h_ice_start_m, item.entry
     assert start is not None
-    day_ice, day_dh = entry.ice_on(date(2025, 1, 4)), item.daily[0].dh_m
-    assert day_ice is not None and day_dh is not None
+    day = next(row for row in item.daily if row.day == date(2025, 1, 4))
+    assert day.dh_m is not None
     good = dict(zip(header, rows[1], strict=True))
     assert good["location_id"] == "senezh" and good["name"] == "Озеро Сенеж"
     assert good["rank"] == "1" and good["status"] == "OK"
@@ -777,8 +831,8 @@ def test_csv_has_columns_and_si_values() -> None:
     assert good["data_gap_hours"] == "0" and good["data_no_temp_hours"] == "0"
     assert good["archive_attribution"] == ATTRIBUTION
     assert good["forecast_attribution"] == FORECAST_ATTRIBUTION
-    assert good["h_ice_2025-01-04"] == number_text(day_ice)
-    assert good["dh_2025-01-04"] == number_text(day_dh)
+    assert good["h_ice_2025-01-04"] == number_text(day.h_ice_m)
+    assert good["dh_2025-01-04"] == number_text(day.dh_m)
 
     blank = dict(zip(header, rows[2], strict=True))
     assert blank["location_id"] == "blank" and blank["rank"] == ""
@@ -865,10 +919,23 @@ def test_json_carries_structure_and_nulls() -> None:
     assert first["data"]["coverage"] == pytest.approx(1.0)
     assert first["data"]["seams"] == ["2025-01-04T00:00:00+00:00"]
     days = {day["day"]: day for day in first["daily"]}
-    assert list(days) == ["2025-01-04", "2025-01-05"]
+    assert list(days) == [
+        "2025-01-01",
+        "2025-01-02",
+        "2025-01-03",
+        "2025-01-04",
+        "2025-01-05",
+        "2025-01-06",
+    ]
+    # Крайние сутки окна неполные (окно задано по UTC, сутки — по МСК), и это видно.
+    assert days["2025-01-01"]["hours"] == 21 and days["2025-01-01"]["dh_m"] is None
+    assert days["2025-01-06"]["hours"] == 3
     assert days["2025-01-05"]["hours"] == 24 and days["2025-01-05"]["gaps"] == 0
     assert days["2025-01-05"]["temp_min_c"] == pytest.approx(-10.0)
-    assert days["2025-01-05"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
+    assert days["2025-01-05"]["temp_max_c"] == pytest.approx(-10.0)
+    assert days["2025-01-05"]["wind_ms"] == pytest.approx(3.0)
+    assert days["2025-01-05"]["cloud_fraction"] == pytest.approx(0.5)
+    assert days["2025-01-06"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
 
     assert blank["rank"] is None and blank["is_ranked"] is False
     assert blank["status"] == "EXCLUDED"

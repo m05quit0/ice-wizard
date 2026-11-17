@@ -53,11 +53,12 @@ BASE_COLUMNS: tuple[str, ...] = (
 def all_days(report: Report) -> tuple[date, ...]:
     """Сутки, попавшие хоть в одну строку отчёта, по возрастанию (устойчиво, NFR-8).
 
-    Не путать с :func:`iceradar.report.model.day_columns`: тот выбирает, какие
-    сутки показать человеку; здесь — все сутки выгрузки, чтобы столбцы ``h_ice_*``
-    были одинаковы во всех строках файла.
+    Берутся сутки разбивки отчёта — всё окно (архив и прогноз), а не только
+    целевое окно: столбцы ``h_ice_*`` обязаны покрывать те же сутки, что таблица
+    ``md`` и график (ICE-73). Не путать с :func:`iceradar.report.model.day_columns`:
+    тот выбирает, какие сутки показать человеку в консольной таблице.
     """
-    days = {day for item in report.locations for day, _ in item.entry.h_ice_daily_m}
+    days = {row.day for item in report.locations for row in item.daily}
     return tuple(sorted(days))
 
 
@@ -112,10 +113,9 @@ def row_for(item: LocationReport, days: Iterable[date]) -> tuple[str, ...]:
     )
     daily: list[str] = []
     for day in days:
-        value = entry.ice_on(day)
-        daily.append(_number(value))
-        item_day = next((row for row in item.daily if row.day == day), None)
-        daily.append(_number(None if item_day is None else item_day.dh_m))
+        row = next((item_day for item_day in item.daily if item_day.day == day), None)
+        daily.append(_number(None if row is None else row.h_ice_m))
+        daily.append(_number(None if row is None else row.dh_m))
     return base + tuple(daily)
 
 

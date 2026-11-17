@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..models import PRESET_MODELS
 from ..providers.base import HourlySeries
-from ..ranking import Ranking, RankingEntry, RankingThresholds
+from ..ranking import Ranking, RankingEntry, RankingThresholds, local_zone
 from ..state import StateSeries
 from ..units import SECONDS_PER_HOUR, atdd_k_s, k_s_to_c_day, m_to_cm
 from .texts import target_day_note
@@ -46,6 +46,7 @@ __all__ = [
     "NAME_WIDTH",
     "STATUS_WIDTH",
     "DailyBreakdown",
+    "DailyCorridor",
     "LocationMeta",
     "LocationReport",
     "ModelCorridor",
@@ -113,7 +114,14 @@ class LocationMeta:
 
 @dataclass(frozen=True)
 class DailyBreakdown:
-    """Сутки отчёта (FR-32): толщина, снег и температура за сутки UTC."""
+    """Сутки отчёта (FR-32): толщина, снег, температура, ветер и облачность.
+
+    Сутки — календарные в поясе локации (:attr:`LocationMeta.timezone`), те же,
+    что считает ранжирование (``h_ice_daily_m``): столбцы ``+N`` консольной
+    таблицы, сутки ``md``/``csv``/``json`` и график обязаны говорить об одних
+    сутках. Набор суток — всё окно отчёта (архив и прогноз): графику нужна общая
+    ось дат со стыком, а не только прогнозная часть.
+    """
 
     day: date
     h_ice_m: float
@@ -126,7 +134,16 @@ class DailyBreakdown:
     h_snow_m: float
     temp_min_c: float | None
     temp_avg_c: float | None
-    atdd_c_day: float
+    temp_max_c: float | None = None
+    """Дневной максимум температуры, °C; ``None`` — часов с температурой не было (P7)."""
+
+    wind_ms: float | None = None
+    """Средняя за сутки скорость ветра, м/с; ``None`` — ветра в ряду не было (P7)."""
+
+    cloud_fraction: float | None = None
+    """Средняя за сутки облачность, доля 0…1 (P1); ``None`` — облачности не было (P7)."""
+
+    atdd_c_day: float = 0.0
     """Градусо-сутки оттепели за сутки, °C·сут — по часам, что есть в ряду (P7)."""
 
     hours: int = 0
@@ -136,6 +153,25 @@ class DailyBreakdown:
     def gaps(self) -> int:
         """Сколько часов суток в ряду отсутствует."""
         return HOURS_PER_DAY - self.hours
+
+
+@dataclass(frozen=True)
+class DailyCorridor:
+    """Полоса коридора пресетов на сутки — то, что рисует график (ICE-73, FR-40).
+
+    Коридор в отчёте — толщина пресетов в целевом моменте (FR-40); на графике он
+    растёт во времени, поэтому нужны границы каждых суток. ``low_m``/``high_m`` —
+    минимум и максимум пресетов на конец суток в поясе локации.
+    """
+
+    day: date
+    low_m: float
+    high_m: float
+
+    @property
+    def spread_m(self) -> float:
+        """Размах полосы за сутки, м."""
+        return self.high_m - self.low_m
 
 
 @dataclass(frozen=True)
@@ -191,6 +227,14 @@ class LocationReport:
 
     entry: RankingEntry
     meta: LocationMeta
+    thresholds: RankingThresholds = field(default_factory=RankingThresholds)
+    """Пороги самой локации (``locations[].thresholds`` — ICE-34).
+
+    Не то же, что пороги прогона в шапке отчёта: локация может быть строже или
+    мягче общей настройки, и график обязан подписать те пороги, по которым она
+    получила свой статус (FR-39).
+    """
+
     daily: tuple[DailyBreakdown, ...] = ()
     hours: int = 0
     """Сколько часов в часовом ряду прогона (FR-10)."""
@@ -207,6 +251,13 @@ class LocationReport:
     forecast_from: datetime | None = None
     corridor: ModelCorridor | None = None
     """Коридор эмпирических методов в целевом моменте (ICE-50); ``None`` — считать не из чего."""
+
+    corridor_daily: tuple[DailyCorridor, ...] = ()
+    """Коридор пресетов по суткам окна — полоса на графике (ICE-73, FR-40).
+
+    В ``md``/``csv``/``json`` его нет: FR-40 задаёт коридор в целевом моменте, а
+    суточные границы нужны только картинке, чтобы полоса росла во времени.
+    """
 
     @property
     def location_id(self) -> str:
@@ -471,38 +522,45 @@ def _check_order(locations: Sequence[LocationReport]) -> None:
 
 
 def _daily_breakdown(
-    days: Sequence[tuple[date, float]],
     series: HourlySeries,
     states: StateSeries,
-    start_h_ice_m: float | None,
+    timezone: str,
 ) -> tuple[DailyBreakdown, ...]:
     """Собрать сутки отчёта по ряду и состояниям (FR-27, FR-32).
 
-    Сутки берутся те же, что посчитало ранжирование (``entry.h_ice_daily_m``),
-    поэтому столбцы «+N» таблицы и разбивка в ``md`` не разъезжаются. Температура
-    суток — по часам, что есть в ряду: пропуски не подменяются нулём (P7), и
-    ``hours < 24`` показывает, что сутки неполные.
+    Сутки — календарные в поясе локации и покрывают всё окно ряда (архив и
+    прогноз): так сутки ``md``/``csv``/``json``, столбцы ``+N`` ранжирования и
+    график считаются по одной шкале, а картинка получает общую ось дат со стыком.
+    Температура, ветер и облачность суток считаются по часам, что есть в ряду:
+    пропуски не подменяются нулём (P7), а ``hours < 24`` показывает, что сутки
+    неполные. Толщина и снег берутся на последний час суток — он и есть итог
+    суток, как в ``h_ice_daily_m``.
     """
+    zone = local_zone(timezone)
     by_day: dict[date, list[int]] = {}
     for index, hour in enumerate(series.points):
-        by_day.setdefault(hour.time_utc.date(), []).append(index)
+        by_day.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
     rows: list[DailyBreakdown] = []
-    previous = start_h_ice_m
-    for day, h_ice_m in days:
-        indexes = by_day.get(day, [])
-        temps = [
-            float(temp) for index in indexes if (temp := series.points[index].temp_c) is not None
-        ]
-        snow_index = indexes[-1] if indexes else None
+    previous: float | None = None
+    for day in sorted(by_day):
+        indexes = by_day[day]
+        last = indexes[-1]
+        h_ice_m = states.points[last].h_ice_m
+        temps = _values(series.points[index].temp_c for index in indexes)
+        winds = _values(series.points[index].wind_ms for index in indexes)
+        clouds = _values(series.points[index].cloud_fraction for index in indexes)
         rows.append(
             DailyBreakdown(
                 day=day,
                 h_ice_m=h_ice_m,
                 dh_m=None if previous is None else h_ice_m - previous,
-                m_snow_kg_m2=0.0 if snow_index is None else states.points[snow_index].m_snow_kg_m2,
-                h_snow_m=0.0 if snow_index is None else states.points[snow_index].h_snow_m,
+                m_snow_kg_m2=states.points[last].m_snow_kg_m2,
+                h_snow_m=states.points[last].h_snow_m,
                 temp_min_c=min(temps) if temps else None,
                 temp_avg_c=sum(temps) / len(temps) if temps else None,
+                temp_max_c=max(temps) if temps else None,
+                wind_ms=sum(winds) / len(winds) if winds else None,
+                cloud_fraction=sum(clouds) / len(clouds) if clouds else None,
                 atdd_c_day=k_s_to_c_day(atdd_k_s(temps, SECONDS_PER_HOUR)),
                 hours=len(indexes),
             )
@@ -511,12 +569,52 @@ def _daily_breakdown(
     return tuple(rows)
 
 
+def _values(values: Iterable[float | None]) -> list[float]:
+    """Числа из ряда величин без пропусков: ``None`` — не измерение и не ноль (P7)."""
+    return [float(value) for value in values if value is not None]
+
+
+def _daily_corridor(
+    series: HourlySeries,
+    timezone: str,
+    preset_states: Mapping[str, StateSeries] | None,
+) -> tuple[DailyCorridor, ...]:
+    """Границы коридора пресетов на конец каждых суток окна (ICE-73, FR-40).
+
+    Полоса на графике обязана считаться по тем же рядам, что коридор отчёта:
+    ряды пресетов приходят из конвейера и совпадают с рядом прогона по индексам,
+    иначе разброс показывал бы разницу входов, а не моделей. Пресет без ряда
+    пропускается: пусть лучше полоса будет по двум методам, чем по выдуманным
+    числам (P7). Нет рядов вовсе — нет и полосы.
+    """
+    if not preset_states:
+        return ()
+    for name, preset in preset_states.items():
+        if preset.steps != len(series.points):
+            raise ReportError(
+                f"ряд пресета {name} — {preset.steps} шагов, у прогона {len(series.points)}: "
+                "коридор обязан считаться по тому же ряду"
+            )
+    zone = local_zone(timezone)
+    indexes: dict[date, list[int]] = {}
+    for index, hour in enumerate(series.points):
+        indexes.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
+    rows: list[DailyCorridor] = []
+    for day in sorted(indexes):
+        last = indexes[day][-1]
+        values = [preset.points[last].h_ice_m for preset in preset_states.values()]
+        rows.append(DailyCorridor(day=day, low_m=min(values), high_m=max(values)))
+    return tuple(rows)
+
+
+
 def build_location_report(
     meta: LocationMeta,
     *,
     series: HourlySeries,
     states: StateSeries,
     entry: RankingEntry,
+    thresholds: RankingThresholds | None = None,
     forecast_from: datetime | None = None,
     corridor_states: Mapping[str, StateSeries] | None = None,
 ) -> LocationReport:
@@ -524,6 +622,7 @@ def build_location_report(
 
     ``series`` и ``states`` — тот же отрезок времени, что ушёл в ранжирование:
     индексы часов и точек обязаны совпадать, иначе отчёт показал бы чужие числа.
+    ``thresholds`` — пороги самой локации (1.6, ICE-34): по умолчанию глобальные.
     ``corridor_states`` — ряды пресетов по тому же отрезку (ICE-50): коридор
     берётся из них, а не считается здесь, потому что модели считает конвейер.
     """
@@ -532,10 +631,13 @@ def build_location_report(
             f"{meta.location_id}: в ряду данных {len(series.points)} ч, "
             f"в ряду состояний {states.steps} — ряды обязаны совпадать по индексам"
         )
+    daily = _daily_breakdown(series, states, meta.timezone)
+    _check_daily_scale(meta, entry, daily)
     return LocationReport(
         entry=entry,
         meta=meta,
-        daily=_daily_breakdown(entry.h_ice_daily_m, series, states, entry.h_ice_start_m),
+        thresholds=thresholds if thresholds is not None else RankingThresholds(),
+        daily=daily,
         hours=series.hours,
         coverage=series.coverage,
         gap_hours=series.missing_hours,
@@ -545,7 +647,33 @@ def build_location_report(
         last_utc=series.last_utc,
         forecast_from=forecast_from,
         corridor=_corridor(meta, states, entry, corridor_states),
+        corridor_daily=_daily_corridor(series, meta.timezone, corridor_states),
     )
+
+
+def _check_daily_scale(
+    meta: LocationMeta, entry: RankingEntry, daily: Sequence[DailyBreakdown]
+) -> None:
+    """Сверить сутки отчёта с сутками ранжирования (FR-27): шкала суток одна.
+
+    Ранжирование считает толщину по суткам в поясе локации и отдаёт её столбцами
+    таблицы; отчёт строит те же сутки по ряду. Разойдись они — столбцы ``+N`` и
+    разбивка показывали бы разные дни, и заметить это можно было бы только
+    глазами. Расхождение — ошибка сборки, а не повод напечатать что придётся (P7).
+    """
+    for day, value in entry.h_ice_daily_m:
+        row = next((item for item in daily if item.day == day), None)
+        if row is None:
+            raise ReportError(
+                f"{meta.location_id}: суток {day.isoformat()} нет в разбивке отчёта, "
+                "а ранжирование их посчитало"
+            )
+        if row.h_ice_m != value:
+            raise ReportError(
+                f"{meta.location_id}: толщина на конец суток {day.isoformat()} — "
+                f"{row.h_ice_m!r} в отчёте и {value!r} в ранжировании: "
+                "шкала суток разошлась"
+            )
 
 
 def _corridor(

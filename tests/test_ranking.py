@@ -75,6 +75,7 @@ def _run(
     comfortable_ice_m: float = 0.10,
     snow_max_m: float = 0.05,
     hazards: tuple[str, ...] = (),
+    timezone: str = "UTC",
 ) -> RankingInput:
     """Прогон локации так, как его собирает конвейер 1.8.F: ряд → интегратор → пороги."""
     if temps is None:
@@ -96,6 +97,7 @@ def _run(
         forecast_from=(
             None if forecast_from_hour is None else START + timedelta(hours=forecast_from_hour)
         ),
+        timezone=timezone,
     )
 
 
@@ -155,13 +157,62 @@ def test_target_offset_beyond_forecast_keeps_last_hour() -> None:
     assert target_index(hours, "+3d", forecast_from=forecast_from) == 191
 
 
-def test_target_date_uses_last_hour_of_utc_day() -> None:
-    """``date:ДАТА`` — последний час этих суток UTC (FR-24)."""
+def test_target_date_defaults_to_utc_day() -> None:
+    """``date:ДАТА`` без пояса — последний час этих суток UTC (FR-24)."""
     result = rank_locations([_run()], params=RankingParams(target_day="date:2025-01-05"))
     entry = result.best
     assert entry is not None
     assert entry.target_time == datetime(2025, 1, 5, 23, tzinfo=UTC)
     assert entry.target_index == 5 * 24 - 1
+    assert entry.target_day == date(2025, 1, 5)
+
+
+def test_target_date_follows_location_timezone() -> None:
+    """``date:ДАТА`` — сутки в поясе локации: у Москвы они кончаются на три часа раньше (ICE-73)."""
+    result = rank_locations(
+        [_run(timezone="Europe/Moscow")], params=RankingParams(target_day="date:2025-01-05")
+    )
+    entry = result.best
+    assert entry is not None
+    # 05.01 20:00 UTC — это 05.01 23:00 MSK: последний час московских суток.
+    assert entry.target_time == datetime(2025, 1, 5, 20, tzinfo=UTC)
+    assert entry.target_index == 5 * 24 - 4
+    assert entry.target_day == date(2025, 1, 5)
+    with pytest.raises(RankingError, match="Europe/Moscow"):
+        rank_locations(
+            [_run(hours=4 * 24, timezone="Europe/Moscow")],
+            params=RankingParams(target_day="date:2025-01-06"),
+        )
+
+
+def test_daily_ice_uses_location_timezone() -> None:
+    """Сутки разбивки — календарные в поясе локации, а не UTC (ICE-73, FR-27).
+
+    Целевое окно начинается в 03:00 МСК, поэтому московских суток в окне больше:
+    первые сутки окна короче, а последний час UTC попадает в следующие сутки МСК.
+    """
+    item = _run(timezone="Europe/Moscow")
+    utc = rank_locations([_run()]).best
+    moscow = rank_locations([item]).best
+    assert utc is not None and moscow is not None
+    assert [day for day, _ in utc.h_ice_daily_m] == [
+        date(2025, 1, 8),
+        date(2025, 1, 9),
+        date(2025, 1, 10),
+        date(2025, 1, 11),
+    ]
+    assert [day for day, _ in moscow.h_ice_daily_m] == [
+        date(2025, 1, 8),
+        date(2025, 1, 9),
+        date(2025, 1, 10),
+        date(2025, 1, 11),
+        date(2025, 1, 12),
+    ]
+    # Толщина на конец суток — в последнем часе суток: 08.01 МСК кончается в 20:00 UTC,
+    # это 20-й час целевого окна (окно открывается в 00:00 UTC 08.01).
+    assert moscow.h_ice_daily_m[0][1] == pytest.approx(
+        item.states.points[ARCHIVE_HOURS + 20].h_ice_m
+    )
 
 
 def test_target_date_outside_series_is_error() -> None:

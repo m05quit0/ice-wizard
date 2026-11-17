@@ -28,6 +28,7 @@ from iceradar.providers.base import (
     SeriesKind,
     hour_key,
 )
+from iceradar.report.png import PNG_SIGNATURE
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
@@ -323,10 +324,48 @@ def test_run_offline_and_refresh_keys(
     assert "--refresh" in captured.err
 
 
+def test_run_writes_chart_images_next_to_markdown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
+) -> None:
+    """``md``-отчёт приходит с графиками в ``img/<имя отчёта>/`` (ICE-73).
+
+    Картинки лежат рядом с отчётом подкаталогом, а ссылки в отчёте относительные:
+    отчёт с графиками пересылают одним каталогом, и у чужого читателя они
+    открываются (FR-30).
+    """
+    config = _write_config(tmp_path)
+    target = tmp_path / "reports" / "ice-{date}.md"
+    code = cli.main(["run", "--config", str(config), "--days", "3", "--out", f"file:{target}"])
+    written = tmp_path / "reports" / f"ice-{THREE_DAY_END.isoformat()}.md"
+    folder = written.parent / "img" / written.stem
+    assert code == cli.EXIT_OK
+    assert written.exists()
+    assert sorted(path.name for path in folder.glob("*.png")) == ["senezh.png"]
+    image = folder / "senezh.png"
+    assert image.read_bytes().startswith(PNG_SIGNATURE)
+    text = written.read_text(encoding="utf-8")
+    assert f"![График: Озеро Сенеж](img/{written.stem}/senezh.png)" in text
+    assert f"графики: {folder}" in capsys.readouterr().err
+
+
+def test_run_writes_no_images_for_machine_formats(
+    tmp_path: Path, providers: dict[str, _StubProvider]
+) -> None:
+    """``csv``/``json`` и консоль картинок не получают (ICE-73: график — только у ``md``)."""
+    config = _write_config(tmp_path)
+    target = tmp_path / "reports" / "ice.csv"
+    code = cli.main(
+        ["run", "--config", str(config), "--days", "3", "--out", f"console,file:{target}"]
+    )
+    assert code == cli.EXIT_OK
+    assert target.exists()
+    assert not (tmp_path / "reports" / "img").exists()
+
+
 def test_run_dry_run_does_not_write_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
-    """``--dry-run``: отчёт посчитан, файла нет, в логе — куда бы он лёг (FR-29)."""
+    """``--dry-run``: отчёт посчитан, файлов и картинок нет, в логе — куда бы он лёг (FR-29)."""
     config = _write_config(tmp_path)
     target = tmp_path / "reports" / "ice-{date}.md"
     code = cli.main(
@@ -334,6 +373,7 @@ def test_run_dry_run_does_not_write_file(
     )
     assert code == cli.EXIT_OK
     assert not target.exists()
+    assert not (tmp_path / "reports" / "img").exists()
     assert "не записан" in capsys.readouterr().err
 
 

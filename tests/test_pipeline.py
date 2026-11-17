@@ -272,8 +272,12 @@ def test_run_builds_ranked_report() -> None:
     assert row.meta.forecast_attribution == provider.attribution
 
 
-def test_report_window_keeps_only_target_days() -> None:
-    """В отчёт попадает окно ``run``, а разогрев состояния до окна — нет (FR-15)."""
+def test_report_window_covers_whole_run_window() -> None:
+    """В отчёт попадает окно ``run`` целиком, а разогрев состояния до окна — нет (FR-15, ICE-73).
+
+    Сутки разбивки — календарные в поясе локации, а окно задано сутками UTC:
+    крайние сутки окна попадают в разбивку частично, и это видно по числу часов.
+    """
     config = _config()
     provider = _StubProvider()
     run = run_pipeline(
@@ -293,7 +297,9 @@ def test_report_window_keeps_only_target_days() -> None:
         datetime(2025, 1, 10, tzinfo=UTC).date(),
         datetime(2025, 1, 11, tzinfo=UTC).date(),
         datetime(2025, 1, 12, tzinfo=UTC).date(),
+        datetime(2025, 1, 13, tzinfo=UTC).date(),
     ]
+    assert [day.hours for day in row.daily] == [21, 24, 24, 3]
     # Состояние заведено за 40 суток до окна — ранжирование видит те же часы, что отчёт.
     assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
     assert run.start_estimated is False
@@ -597,8 +603,9 @@ def test_snow_cutoff_excludes_location_from_ranking() -> None:
     assert row.entry.exclusions
     assert row.daily[-1].h_snow_m > config.snow.max_depth_m
     # Статистика суток про снег не знает и считает только лёд (A-9): вне рейтинга локация
-    # оказывается по причине в строке рейтинга, а не по счётчику суток.
-    assert outcome.runs[0].day_stats().text() == "3 из 3 суток (лёд ≥ 7.0 см)"
+    # оказывается по причине в строке рейтинга, а не по счётчику суток. Сутки целевого
+    # окна — календарные в поясе локации: их четыре, а не три (ICE-73).
+    assert outcome.runs[0].day_stats().text() == "4 из 4 суток (лёд ≥ 7.0 см)"
 
 
 def test_no_melt_switch_keeps_growth_only_model() -> None:

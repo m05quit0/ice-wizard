@@ -504,6 +504,7 @@ def _assemble(
             series=item.series,
             states=item.states,
             entry=entries[item.location.id],
+            thresholds=item.ranking_input.thresholds,
             forecast_from=item.forecast_from,
             corridor_states=item.corridor,
         )
@@ -646,6 +647,7 @@ def _prepare(
             thresholds=location.thresholds.ranking(),
             hazards=location.hazards,
             forecast_from=forecast_from,
+            timezone=location.timezone,
         ),
         state_start=state_start,
         forecast_from=forecast_from,

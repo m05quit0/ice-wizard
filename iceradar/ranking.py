@@ -7,7 +7,7 @@ FR-24…FR-26:
 
 1. **Целевой момент** (FR-24): ``last`` — последний час ряда (последние сутки
    прогноза), ``+Nd`` — через N суток от начала прогноза, ``date:ГГГГ-ММ-ДД`` —
-   конкретная дата; толщина берётся в найденный час.
+   конкретная дата в поясе локации; толщина берётся в найденный час.
 2. **Жёсткие фильтры** (FR-25): лёд ниже порога, ``snow_blocked`` (FR-23),
    недостаточное покрытие данными, активное таяние за последние сутки, оттепель в
    целевом окне. Локация не попадает в рейтинг, но остаётся в отчёте вместе с
@@ -22,6 +22,10 @@ ATDD, морозные и тёплые часы, и на нём же прове�
 целевом окне»). Если начало прогноза не задано, окном считается весь ряд.
 «Последние сутки» для FR-25 — это 24 часа, заканчивающиеся целевым часом
 (:data:`THAWING_WINDOW_HOURS`): при более коротком ряде берётся весь ряд.
+
+Сутки разбивки (:attr:`RankingEntry.h_ice_daily_m`) и разбор ``date:`` —
+календарные в поясе локации (:func:`local_zone`), а не UTC: сутки у водоёма
+кончаются в его полночь, и отчёт, график и выгрузки обязаны считать их одинаково.
 """
 
 from __future__ import annotations
@@ -29,8 +33,9 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .providers.base import HourlyPoint, HourlySeries, hour_key
 from .snow import DEFAULT_MAX_DEPTH_M, SNOW_CUTOFFS
@@ -65,6 +70,7 @@ __all__ = [
     "RankingThresholds",
     "TargetDay",
     "TargetKind",
+    "local_zone",
     "rank_locations",
     "sort_key",
     "target_index",
@@ -175,7 +181,7 @@ class TargetDay:
     """Сколько суток от начала прогноза (только для :attr:`TargetKind.OFFSET`)."""
 
     day: date | None = None
-    """Календарная дата по UTC (только для :attr:`TargetKind.DATE`)."""
+    """Календарная дата в поясе локации (только для :attr:`TargetKind.DATE`)."""
 
     @classmethod
     def parse(cls, value: str) -> TargetDay:
@@ -201,6 +207,26 @@ class TargetDay:
         if self.kind is TargetKind.DATE and self.day is not None:
             return f"date:{self.day.isoformat()}"
         return DEFAULT_TARGET_DAY
+
+
+# --- Пояс локации -------------------------------------------------------------
+
+
+def local_zone(name: str | None) -> tzinfo:
+    """Пояс локации по имени IANA; нет базы зон — UTC (NFR-5, NFR-8).
+
+    Сутки отчёта календарные, поэтому их границы надо на что-то опереть: пояс
+    берётся из ``locations[].timezone`` (он же ``LocationMeta.timezone``). В
+    Windows без пакета ``tzdata`` базы зон может не быть вовсе — тогда сутки
+    считаются по UTC, то есть ровно так, как отчёт и печатает время: выдумывать
+    местное смещение вслепую нельзя (P7), а падать из-за окружения — тем более.
+    """
+    if not name:
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return timezone.utc
 
 
 # --- Параметры, пороги и вход ранжирования ------------------------------------
@@ -282,6 +308,13 @@ class RankingInput:
     forecast_from: datetime | None = None
     """Первый час прогноза, UTC; ``None`` — начало прогноза неизвестно (весь ряд — окно)."""
 
+    timezone: str = "UTC"
+    """Пояс локации (``locations[].timezone``): в нём считаются сутки разбивки.
+
+    Сутки — календарные в поясе водоёма, а не UTC: в поясе владельца сутки
+    кончаются в его полночь, и «лёд на конец суток» — это про неё (FR-24…FR-27).
+    """
+
     def __post_init__(self) -> None:
         if len(self.series.points) != self.states.steps:
             raise RankingError(
@@ -312,9 +345,18 @@ class RankingEntry:
     """Момент целевого часа, UTC; ``None`` — данных нет и момента тоже."""
 
     h_ice_daily_m: tuple[tuple[date, float], ...] = ()
-    """Толщина льда на конец каждых суток UTC целевого окна (FR-27: «по суткам прогноза»)."""
+    """Толщина льда на конец каждых суток целевого окна (FR-27: «по суткам прогноза»).
+
+    Сутки — календарные в поясе локации (:attr:`timezone`), а не UTC: ровно те же,
+    что в суточной разбивке отчёта и на графике, поэтому столбцы ``+N`` и сутки
+    отчёта не разъезжаются даже у водоёма с поясом, отличным от UTC.
+    """
+
+    timezone: str = "UTC"
+    """Пояс локации (``locations[].timezone``): в нём считаются сутки разбивки."""
 
     dh_24h_m: float | None = None
+
     """Прирост льда за последние сутки до целевого момента, м; ``None`` — ряда не хватило."""
 
     h_ice_start_m: float | None = None
@@ -360,7 +402,7 @@ class RankingEntry:
         return m_to_mm(self.h_ice_m)
 
     def ice_on(self, day: date) -> float | None:
-        """Толщина льда на конец суток ``day`` (UTC); ``None`` — таких суток в окне нет."""
+        """Толщина льда на конец суток ``day`` в поясе локации; ``None`` — таких суток нет."""
         for item, value in self.h_ice_daily_m:
             if item == day:
                 return value
@@ -368,8 +410,10 @@ class RankingEntry:
 
     @property
     def target_day(self) -> date | None:
-        """Сутки UTC целевого момента (FR-24); ``None`` — момента нет (данных не хватило)."""
-        return None if self.target_time is None else self.target_time.date()
+        """Сутки целевого момента в поясе локации (FR-24); ``None`` — момента нет."""
+        if self.target_time is None:
+            return None
+        return self.target_time.astimezone(local_zone(self.timezone)).date()
 
 
 @dataclass(frozen=True)
@@ -413,6 +457,7 @@ def target_index(
     target_day: str | TargetDay,
     *,
     forecast_from: datetime | None = None,
+    timezone: str | None = None,
 ) -> int:
     """Индекс целевого часа ряда (FR-24).
 
@@ -420,15 +465,18 @@ def target_index(
     * ``+Nd`` — первый час не раньше «начала прогноза + N суток»; если прогноз
       короче, берётся последний час (отчёт при этом показывает фактический момент,
       поэтому подмена не остаётся незамеченной);
-    * ``date:ГГГГ-ММ-ДД`` — последний час этих суток UTC; даты нет в ряду —
-      :class:`RankingError` с покрытым интервалом: это уже ошибка настроек, а не
-      причина исключения локации.
+    * ``date:ГГГГ-ММ-ДД`` — последний час этих суток в поясе локации; даты нет в
+      ряду — :class:`RankingError` с покрытым интервалом: это уже ошибка настроек,
+      а не причина исключения локации.
 
     ``forecast_from`` — начало прогноза, от которого отсчитывается ``+Nd``; без
-    него отсчёт идёт от первого часа ряда.
+    него отсчёт идёт от первого часа ряда. ``timezone`` — пояс локации
+    (:func:`local_zone`): сутки те же, что в суточной разбивке отчёта, поэтому
+    ``date:`` выбирает тот же день, что читатель видит в столбцах и на графике.
     """
     if not hours:
         raise RankingError("ряд пуст: целевой момент не определить")
+    zone = local_zone(timezone)
     target = TargetDay.parse(target_day) if isinstance(target_day, str) else target_day
     if target.kind is TargetKind.LAST:
         return len(hours) - 1
@@ -441,12 +489,17 @@ def target_index(
         return len(hours) - 1
     if target.day is None:
         raise RankingError("целевой день вида date: собран без даты")
-    matching = [index for index, hour in enumerate(hours) if hour.time_utc.date() == target.day]
+    matching = [
+        index
+        for index, hour in enumerate(hours)
+        if hour.time_utc.astimezone(zone).date() == target.day
+    ]
     if not matching:
-        first, last = hours[0].time_utc.date(), hours[-1].time_utc.date()
+        first = hours[0].time_utc.astimezone(zone).date()
+        last = hours[-1].time_utc.astimezone(zone).date()
         raise RankingError(
             f"в ряду нет часов за {target.day.isoformat()}: ряд покрывает "
-            f"{first.isoformat()}…{last.isoformat()} (UTC)"
+            f"{first.isoformat()}…{last.isoformat()} ({timezone or 'UTC'})"
         )
     return matching[-1]
 
@@ -535,17 +588,24 @@ def _window_start(hours: Sequence[HourlyPoint], forecast_from: datetime | None) 
 
 
 def _daily_ice(
-    hours: Sequence[HourlyPoint], points: Sequence[StatePoint], start: int
+    hours: Sequence[HourlyPoint],
+    points: Sequence[StatePoint],
+    start: int,
+    *,
+    timezone: str = "UTC",
 ) -> tuple[tuple[date, float], ...]:
-    """Толщина льда на конец каждых суток UTC целевого окна (FR-27, колонки «+1 … +7»).
+    """Толщина льда на конец каждых суток целевого окна (FR-27, колонки «+1 … +7»).
 
-    Часы идут по возрастанию времени, поэтому последнее значение суток и есть итог
-    суток. Часов без данных в списке нет вовсе: у пропуска берётся соседний час, а не
-    выдуманный ноль (P7).
+    Сутки — календарные в поясе локации (``timezone``), как и вся суточная
+    разбивка отчёта: столбцы таблицы, сутки ``md``/``csv``/``json`` и график
+    обязаны говорить про одни и те же сутки. Часы идут по возрастанию времени,
+    поэтому последнее значение суток и есть итог суток. Часов без данных в списке
+    нет вовсе: у пропуска берётся соседний час, а не выдуманный ноль (P7).
     """
+    zone = local_zone(timezone)
     daily: dict[date, float] = {}
     for index in range(start, len(points)):
-        daily[hours[index].time_utc.date()] = points[index].h_ice_m
+        daily[hours[index].time_utc.astimezone(zone).date()] = points[index].h_ice_m
     return tuple(daily.items())
 
 
@@ -570,12 +630,15 @@ def _evaluate(item: RankingInput, params: RankingParams, target: TargetDay) -> R
             h_ice_m=0.0,
             target_index=0,
             target_time=None,
+            timezone=item.timezone,
             coverage=coverage,
             hazards=item.hazards,
             exclusions=(RankingNote(EXCLUSION_NO_DATA, _TEXT_NO_DATA),),
         )
     points = item.states.points
-    index = target_index(hours, target, forecast_from=item.forecast_from)
+    index = target_index(
+        hours, target, forecast_from=item.forecast_from, timezone=item.timezone
+    )
     point = points[index]
     window_from = _window_start(hours, item.forecast_from)
     filter_from = min(window_from, index)
@@ -646,7 +709,8 @@ def _evaluate(item: RankingInput, params: RankingParams, target: TargetDay) -> R
         h_ice_m=point.h_ice_m,
         target_index=index,
         target_time=hours[index].time_utc,
-        h_ice_daily_m=_daily_ice(hours, points, window_from),
+        h_ice_daily_m=_daily_ice(hours, points, window_from, timezone=item.timezone),
+        timezone=item.timezone,
         dh_24h_m=dh_24h,
         h_ice_start_m=points[window_from - 1].h_ice_m if window_from > 0 else None,
         m_snow_kg_m2=point.m_snow_kg_m2,
