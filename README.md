@@ -1,4 +1,4 @@
-# ice-radar
+# ice-wizard
 
 Прогноз и ранжирование мест для катания на естественном льду по погодным архивам и прогнозам.
 
@@ -18,20 +18,20 @@
 ## Статус
 
 Ранняя разработка: требования, физика и план зафиксированы, создаётся каркас пакета. Работает ядро —
-единицы СИ, модели роста и таяния льда, пошаговый интегратор и самопроверка `iceradar selfcheck`;
+единицы СИ, модели роста и таяния льда, пошаговый интегратор и самопроверка `icewizard selfcheck`;
 реализованы начало сезона (остывание воды и три стратегии даты ледостава), таяние (то же уравнение
 с обратным знаком для ядра и градусо-сутки тепла для пресетов) и снег на льду (масса слоя, плотность
 с уплотнением, теплоизоляция, правило «сначала тает снег», отсечка по глубине); готовы слой данных
 (единый часовой ряд в СИ со временем UTC, разрывы и стыки источников, реестр провайдеров по типу),
-работа с конфигурацией (строгая проверка схемы, `iceradar validate`, `iceradar locations`) и три
+работа с конфигурацией (строгая проверка схемы, `icewizard validate`, `icewizard locations`) и три
 источника погоды — rp5.ru (архив фактических наблюдений по номеру станции и прогноз по пункту),
 архив с прогнозом Open-Meteo по координатам и прогноз MET Norway (тоже по координатам, без архива).
 Ранжирование водоёмов и отчёт реализованы: целевой момент `last`/`+Nd`/`date:`, жёсткие фильтры с
 причинами исключения, порядок по толщине льда и вывод в консоль, `md`, `csv` и `json` с атрибуцией
 источников и дисклеймером; в `md` и `json` отчёт показывает ещё и «коридор» неопределённости — ту же
 толщину, посчитанную пресетами `stefan`/`ashton`/`ajne` на тех же данных, с оговоркой о природе этого
-разброса. Прогон подключён к командной строке: `iceradar run` и `iceradar history`
-считают отчёт из архива и прогноза, `iceradar fetch` показывает, что отдаёт источник, а коды
+разброса. Прогон подключён к командной строке: `icewizard run` и `icewizard history`
+считают отчёт из архива и прогноза, `icewizard fetch` показывает, что отдаёт источник, а коды
 возврата (0, 1, 2, 3, 4) пригодны для автоматизации. Проведена первая сверка расчёта с реальными
 наблюдениями: четыре сезона двух озёр по открытым рядам SMHI (толщина льда и даты ледостава), числа
 и оговорки — в разделе «Ограничения». Кэша данных пока нет: ключи
@@ -64,7 +64,7 @@
 
 ```powershell
 python -m venv venv
-.\venv\Scripts\pip.exe install -e .            # пакет и консольная команда iceradar
+.\venv\Scripts\pip.exe install -e .            # пакет и консольная команда icewizard
 .\venv\Scripts\pip.exe install -e ".[dev]"     # то же + pytest, ruff, mypy
 ```
 
@@ -74,12 +74,12 @@ python -m venv venv
 
 | Команда | Назначение |
 | --- | --- |
-| `iceradar run` | архив → расчёт → прогноз → ранжирование → отчёт |
-| `iceradar history` | реконструкция прошедшего периода только по архиву, без прогноза |
-| `iceradar fetch` | что источник отдаёт по окну прогона (кэш данных ещё не готов) |
-| `iceradar locations` | список водоёмов и источников из конфига |
-| `iceradar validate` | проверка конфига (код возврата 2 при ошибке) |
-| `iceradar selfcheck` | прогон внутренних эталонов (те же, что проверяет `tools/verify_sources.py`) |
+| `icewizard run` | архив → расчёт → прогноз → ранжирование → отчёт |
+| `icewizard history` | реконструкция прошедшего периода только по архиву, без прогноза |
+| `icewizard fetch` | что источник отдаёт по окну прогона (кэш данных ещё не готов) |
+| `icewizard locations` | список водоёмов и источников из конфига |
+| `icewizard validate` | проверка конфига (код возврата 2 при ошибке) |
+| `icewizard selfcheck` | прогон внутренних эталонов (те же, что проверяет `tools/verify_sources.py`) |
 
 Коды возврата `run` и `history`: `0` — отчёт собран; `1` — внутренняя ошибка; `2` — ошибка настроек
 (конфиг, ключи); `3` — данных нет; `4` — частичный успех: часть локаций без данных, ограниченное
@@ -87,12 +87,12 @@ python -m venv venv
 при `--debug` печатается полный traceback.
 
 ```powershell
-iceradar validate --config config.yaml
-iceradar run --config config.yaml
-iceradar run --location senezh --days 3 --model energy
-iceradar run --start-date 2024-11-15 --days 10 --out console,file:reports/ice-{date}.md
-iceradar history --from 2024-11-01 --to 2024-12-31 --location senezh --out file:reports/history.csv
-iceradar run --config config.yaml --quiet --lock --out file:reports/{date}.md
+icewizard validate --config config.yaml
+icewizard run --config config.yaml
+icewizard run --location senezh --days 3 --model energy
+icewizard run --start-date 2024-11-15 --days 10 --out console,file:reports/ice-{date}.md
+icewizard history --from 2024-11-01 --to 2024-12-31 --location senezh --out file:reports/history.csv
+icewizard run --config config.yaml --quiet --lock --out file:reports/{date}.md
 ```
 
 Вывод `--out` комбинируется (по умолчанию берётся `delivery.out` из конфига): `console` —
@@ -124,8 +124,8 @@ iceradar run --config config.yaml --quiet --lock --out file:reports/{date}.md
 `locations[1].depth_m`.
 
 ```powershell
-iceradar validate --config config.yaml    # проверка конфига; код возврата 2 при ошибке
-iceradar locations --config config.yaml   # водоёмы, источники данных, пороги
+icewizard validate --config config.yaml    # проверка конфига; код возврата 2 при ошибке
+icewizard locations --config config.yaml   # водоёмы, источники данных, пороги
 ```
 
 Пороги пригодности задаются один раз в корне (`safety`, `snow`) и при необходимости уточняются для
@@ -409,7 +409,7 @@ NOAA ISD — независимый архив наблюдений и толь�
 Структура репозитория (создаётся поэтапно):
 
 ```
-iceradar/            пакет: конфиг, провайдеры, модели, отчёты, CLI
+icewizard/            пакет: конфиг, провайдеры, модели, отчёты, CLI
   config.py          чтение и проверка YAML-конфигурации, наследование порогов локации
   melt.py            таяние: то же уравнение (conductive), градусо-сутки (degree_day), none
   models/            модели роста и таяния льда: ядро energy и пресеты Åjne/Ashton/Stefan
@@ -432,7 +432,7 @@ iceradar/            пакет: конфиг, провайдеры, модел�
   snow.py            снег на льду: масса слоя, плотность и уплотнение, теплоизоляция, таяние первым
   state.py           пошаговый интегратор: часовой ряд СИ → ряд состояний льда и снега
 config.example.yaml  пример конфигурации (СИ)
-pyproject.toml       зависимости, консольная команда iceradar, настройки линтеров
+pyproject.toml       зависимости, консольная команда icewizard, настройки линтеров
 tools/               вспомогательные скрипты для разработки
 tests/               тесты (pytest); fixtures/ — выдержки ответов источников для разбора
 reports/             выходные отчёты (в git не попадают)

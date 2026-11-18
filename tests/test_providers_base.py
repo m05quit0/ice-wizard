@@ -12,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
-from iceradar.models.base import Forcing
-from iceradar.providers import (
+from icewizard.models.base import Forcing
+from icewizard.providers import (
     PROVIDER_REGISTRY,
     HourlyPoint,
     HourlySeries,
@@ -26,7 +26,7 @@ from iceradar.providers import (
     create_provider,
     merge_series,
 )
-from iceradar.state import integrate
+from icewizard.state import integrate
 
 UTC = timezone.utc
 MOSCOW = timezone(timedelta(hours=3))

@@ -14,9 +14,9 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from iceradar.models.base import IceState
-from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
-from iceradar.ranking import (
+from icewizard.models.base import IceState
+from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
+from icewizard.ranking import (
     EXCLUSION_COVERAGE_LOW,
     EXCLUSION_ICE_BELOW_MIN,
     EXCLUSION_NO_DATA,
@@ -39,9 +39,9 @@ from iceradar.ranking import (
     sort_key,
     target_index,
 )
-from iceradar.snow import SnowParams
-from iceradar.state import integrate
-from iceradar.units import m_to_cm
+from icewizard.snow import SnowParams
+from icewizard.state import integrate
+from icewizard.units import m_to_cm
 
 UTC = timezone.utc
 START = datetime(2025, 1, 1, tzinfo=UTC)

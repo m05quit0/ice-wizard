@@ -22,11 +22,11 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from iceradar.config import tz_database_available
-from iceradar.models import PRESET_MODELS
-from iceradar.models.base import IceState
-from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
-from iceradar.ranking import (
+from icewizard.config import tz_database_available
+from icewizard.models import PRESET_MODELS
+from icewizard.models.base import IceState
+from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
+from icewizard.ranking import (
     EXCLUSION_ICE_BELOW_MIN,
     EXCLUSION_NO_DATA,
     WARNING_MELT_24H,
@@ -40,7 +40,7 @@ from iceradar.ranking import (
     RankingThresholds,
     rank_locations,
 )
-from iceradar.report import (
+from icewizard.report import (
     CORRIDOR_NOTE,
     DASH,
     DEFAULT_FORMAT,
@@ -72,11 +72,11 @@ from iceradar.report import (
     target_day_note,
     thresholds_line,
 )
-from iceradar.report.console import day_days, day_labels
-from iceradar.report.csv_out import all_days, columns
-from iceradar.snow import SnowParams
-from iceradar.state import StateSeries, integrate
-from iceradar.units import m_to_cm
+from icewizard.report.console import day_days, day_labels
+from icewizard.report.csv_out import all_days, columns
+from icewizard.snow import SnowParams
+from icewizard.state import StateSeries, integrate
+from icewizard.units import m_to_cm
 
 UTC = timezone.utc
 START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -664,7 +664,7 @@ def test_console_report_has_header_table_and_footer() -> None:
     lines = text.splitlines()
 
     head = lines[0]
-    assert head.startswith("ice-radar | расчёт: 2025-01-04 06:00 UTC")
+    assert head.startswith("ice-wizard | расчёт: 2025-01-04 06:00 UTC")
     assert f"модель: {report.model}" in head
     assert "шаг: 1 ч" in head
     assert head.endswith(f"цель: {report.target_text}")
@@ -753,7 +753,7 @@ def test_markdown_carries_details_and_sources() -> None:
     report = _single()
     text = render_markdown(report)
     assert text.endswith("\n")
-    assert text.startswith("# ice-radar — отчёт о толщине льда (2025-01-04)\n")
+    assert text.startswith("# ice-wizard — отчёт о толщине льда (2025-01-04)\n")
     assert f"- **Модель:** {report.model}, шаг 1 ч" in text
     assert f"- **Целевой день:** {report.target_text}" in text
     assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text
@@ -783,7 +783,7 @@ def test_markdown_carries_details_and_sources() -> None:
 def test_markdown_links_chart_images() -> None:
     """``md`` ссылается на картинки-спутники относительными путями (ICE-73)."""
     report = _single()
-    link = "img/ice-radar-2025-01-04/senezh.png"
+    link = "img/ice-wizard-2025-01-04/senezh.png"
     text = render_markdown(report, images={"senezh": link})
     assert f"![График: Озеро Сенеж]({link})" in text
     # Без картинок ссылки нет вовсе: пустая картинка хуже её отсутствия (P7).

@@ -10,11 +10,11 @@ from __future__ import annotations
 from itertools import pairwise
 
 import pytest
-from iceradar.models import AjneModel, EnergyModel
-from iceradar.models.ajne import surface_conductance_w_m2k
-from iceradar.models.base import Forcing, IceState
-from iceradar.state import integrate
-from iceradar.units import SECONDS_PER_HOUR
+from icewizard.models import AjneModel, EnergyModel
+from icewizard.models.ajne import surface_conductance_w_m2k
+from icewizard.models.base import Forcing, IceState
+from icewizard.state import integrate
+from icewizard.units import SECONDS_PER_HOUR
 
 
 def _hours(count: int, temp_c: float, wind_ms: float, cloud_fraction: float) -> list[Forcing]:

@@ -1,7 +1,7 @@
 """Проверки командной строки (1.9): ``run``/``history``/``fetch``, ключи и коды возврата.
 
 Сеть и «сейчас» в проверках не участвуют: источник — заглушка, момент прогона
-подменяется (``iceradar.cli.utc_now``), конфиг — пример ``config.example.yaml`` (1.6).
+подменяется (``icewizard.cli.utc_now``), конфиг — пример ``config.example.yaml`` (1.6).
 Коды возврата проверяются по FR-35: ``0`` — успех, ``1`` — внутренняя ошибка,
 ``2`` — ошибка настроек, ``3`` — данных нет, ``4`` — частичный успех.
 """
@@ -16,10 +16,10 @@ from typing import Any
 
 import pytest
 import yaml
-from iceradar import cli
-from iceradar.config import Config, ProviderConfig
-from iceradar.pipeline import RunOutcome, run_pipeline
-from iceradar.providers.base import (
+from icewizard import cli
+from icewizard.config import Config, ProviderConfig
+from icewizard.pipeline import RunOutcome, run_pipeline
+from icewizard.providers.base import (
     HourlyPoint,
     HourlySeries,
     NoDataError,
@@ -28,9 +28,9 @@ from iceradar.providers.base import (
     SeriesKind,
     hour_key,
 )
-from iceradar.report.pdf import PDF_HEADER, page_count
-from iceradar.report.png import PNG_SIGNATURE
-from iceradar.report.truetype import FontError, load_font
+from icewizard.report.pdf import PDF_HEADER, page_count
+from icewizard.report.png import PNG_SIGNATURE
+from icewizard.report.truetype import FontError, load_font
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
@@ -197,7 +197,7 @@ def test_run_writes_file_with_date_in_name(
     )
     written = tmp_path / "reports" / f"ice-{THREE_DAY_END.isoformat()}.md"
     assert code == cli.EXIT_OK
-    assert written.read_text(encoding="utf-8").startswith("# ice-radar")
+    assert written.read_text(encoding="utf-8").startswith("# ice-wizard")
     assert str(written) in capsys.readouterr().err
 
 
@@ -433,7 +433,7 @@ def test_lock_is_refused_while_file_is_held(
     """Занятая блокировка не даёт наложить запуск: код 1 и путь к файлу (FR-34)."""
     config = _write_config(tmp_path)
     lock = Path(f"{config}.lock")
-    lock.write_text("iceradar 0.1.0; pid 1\n", encoding="utf-8")
+    lock.write_text("icewizard 0.1.0; pid 1\n", encoding="utf-8")
     code = cli.main(["run", "--config", str(config), "--days", "3", "--lock"])
     err = capsys.readouterr().err
     assert code == cli.EXIT_ERROR

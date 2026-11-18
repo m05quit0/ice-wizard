@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from iceradar.units import (
+from icewizard.units import (
     MM_PER_HOUR_TO_M_PER_S,
     atdd_k_s,
     celsius_to_fahrenheit,

@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 
 import pytest
 import requests
-from iceradar.providers import ProviderError
-from iceradar.providers.http import (
+from icewizard.providers import ProviderError
+from icewizard.providers.http import (
     DEFAULT_RETRIES,
     DEFAULT_TIMEOUT_S,
     DEFAULT_USER_AGENT,
@@ -183,13 +183,13 @@ def test_retries_are_at_least_one() -> None:
 def test_default_user_agent_is_ascii() -> None:
     """``User-Agent`` по умолчанию — ASCII: заголовки HTTP кириллицу не несут (FR-35)."""
     assert DEFAULT_USER_AGENT.isascii()
-    assert DEFAULT_USER_AGENT.startswith("ice-radar/")
+    assert DEFAULT_USER_AGENT.startswith("ice-wizard/")
 
 
 def test_non_ascii_user_agent_is_rejected() -> None:
     """Кириллица в ``User-Agent`` — ошибка настройки, а не обрыв запроса внутри ``http.client``."""
     with pytest.raises(ValueError, match="User-Agent"):
-        Fetcher(user_agent="ice-radar/0.1 (прогноз льда)")
+        Fetcher(user_agent="ice-wizard/0.1 (прогноз льда)")
 
 
 def test_optional_text_returns_none_for_missing_resource() -> None:

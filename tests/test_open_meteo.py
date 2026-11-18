@@ -19,8 +19,8 @@ from typing import Any, cast
 import pytest
 import requests
 import yaml
-from iceradar.config import parse_config
-from iceradar.providers import (
+from icewizard.config import parse_config
+from icewizard.providers import (
     PLANNED_PROVIDER_TYPES,
     PROVIDER_REGISTRY,
     HourlySeries,
@@ -34,8 +34,8 @@ from iceradar.providers import (
     create_provider,
     declared_provider_types,
 )
-from iceradar.providers.http import Fetcher
-from iceradar.providers.open_meteo import (
+from icewizard.providers.http import Fetcher
+from icewizard.providers.open_meteo import (
     ARCHIVE_URL,
     FORECAST_URL,
     HOURLY_VARIABLES,

@@ -17,10 +17,10 @@ from typing import Any
 
 import pytest
 import yaml
-from iceradar.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
-from iceradar.config import Config, ConfigError, load_config, parse_config, tz_database_available
-from iceradar.melt import MeltAwareModel
-from iceradar.models import PRESET_MODELS, EnergyModel, StefanModel, UnknownModelError
+from icewizard.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
+from icewizard.config import Config, ConfigError, load_config, parse_config, tz_database_available
+from icewizard.melt import MeltAwareModel
+from icewizard.models import PRESET_MODELS, EnergyModel, StefanModel, UnknownModelError
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
 
@@ -743,7 +743,7 @@ def _rejects_file(path: Path, expected: str) -> None:
 
 
 def test_cli_validate_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
-    """``iceradar validate`` на примере конфига: код 0 и сводка (FR-05)."""
+    """``icewizard validate`` на примере конфига: код 0 и сводка (FR-05)."""
     code = main(["validate", "--config", str(EXAMPLE)])
     captured = capsys.readouterr()
     assert code == EXIT_OK
@@ -768,7 +768,7 @@ def test_cli_validate_exits_two_on_broken_config(
 def test_cli_locations_prints_locations_and_providers(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """``iceradar locations`` печатает водоёмы, их источники и пороги (FR-35)."""
+    """``icewizard locations`` печатает водоёмы, их источники и пороги (FR-35)."""
     code = main(["locations", "--config", str(EXAMPLE)])
     captured = capsys.readouterr()
     assert code == EXIT_OK
@@ -783,7 +783,7 @@ def test_cli_locations_prints_locations_and_providers(
 def test_cli_locations_exits_two_on_broken_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``iceradar locations`` на битом конфиге — тоже код 2 (FR-35)."""
+    """``icewizard locations`` на битом конфиге — тоже код 2 (FR-35)."""
     broken = tmp_path / "config.yaml"
     broken.write_text("providers: []\nlocations: []\n", encoding="utf-8")
     assert main(["locations", "--config", str(broken)]) == EXIT_CONFIG_ERROR

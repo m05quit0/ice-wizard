@@ -1,0 +1,900 @@
+"""Вёрстка графика водоёма: дорожки, шкалы, пороги и подписи (ICE-73, FR-30, FR-40).
+
+Один график на водоём. По оси абсцисс — даты окна отчёта (архив и прогноз: стык
+отмечен, прогнозная часть подсвечена), а разноплановые величины показаны
+дорожками — общая ось дат, у каждой дорожки своя подписанная шкала:
+
+1. температура, °C — суточный максимум и ночной минимум с заливкой между ними и
+   отдельной линией 0 °C;
+2. толщина, см — лёд и снег ступенями, поверх — горизонтальные линии порогов
+   «катание» (``safety.min_ice_m``), «комфорт» (``safety.comfortable_ice_m``) и
+   «отсечка снега» (``snow.max_depth_m``) с подписями, а если коридор пресетов
+   посчитан — его полоса (FR-40);
+3. ветер, м/с — линией;
+4. облачность, % — заливкой 0…100 %.
+
+Вёрстка ничего не считает (P2): все величины приходят из готового отчёта
+(:class:`~icewizard.report.model.DailyBreakdown` и :class:`DailyCorridor`), а здесь
+только шкалы, координаты и подписи. Пропуск не превращается в ноль (P7): сутки
+без величины рвут линию, а не тянут её к нулю, и разрыв виден на картинке.
+
+Результат сборки — сцена примитивов (:mod:`icewizard.report.raster`): пиксели,
+шрифт и запись файла живут там, а здесь — что где стоит. Поэтому ту же сцену
+сможет напечатать векторный вывод (ICE-74), а тесты проверяют вёрстку числами,
+не разбирая картинку по точкам.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from math import ceil, floor, log10
+
+from ..ranking import local_zone
+from . import font
+from .model import DailyBreakdown, LocationReport, cm_value, moment_pair
+from .raster import WHITE, Band, Color, Line, Point, Polygon, Primitive, Rect, Text, paint
+from .texts import CHART_NOTE
+
+__all__ = [
+    "Chart",
+    "Track",
+    "build_chart",
+    "chart_name",
+    "chart_png",
+]
+
+#: Сколько пикселей отведено одним суткам, если места хватает, и минимум при длинном окне.
+DAY_WIDTH = 34
+DAY_WIDTH_MIN = 9
+#: Предел ширины области данных: длинный период сжимает сутки, а не растягивает файл.
+PLOT_WIDTH_MAX = 3600
+
+#: Поля картинки: слева подписи шкал, справа подписи величин, снизу подписи дат.
+MARGIN_LEFT = 50
+MARGIN_RIGHT = 104
+#: Строка имени водоёма (кегль 2) и строка шапки с фактами расчёта, пиксели.
+HEADER_TITLE_Y = 8
+HEADER_TEXT_Y = 34
+TRACK_GAP = 12
+#: Отступ данных от краёв дорожки, чтобы точка не липла к рамке.
+TRACK_PAD = 6
+#: Минимальная ширина области данных (подписи дат должны читаться) и предел для длинных окон.
+PLOT_WIDTH_MIN = 320
+#: Сколько места нужно подписи даты ``ДД.ММ``, чтобы не слипнуться с соседней.
+LABEL_MIN_WIDTH = 46
+
+#: Высоты дорожек вместе со строкой их подписи, пиксели.
+TEMPERATURE_HEIGHT = 122
+THICKNESS_HEIGHT = 158
+WIND_HEIGHT = 98
+CLOUD_HEIGHT = 98
+
+#: Подписи дорожек: что на них смотреть (FR-30: у каждой дорожки своя шкала).
+TEMPERATURE_TITLE = "ТЕМПЕРАТУРА, °C"
+TEMPERATURE_LEGEND = "МАКС И МИН СУТОК, ЗАЛИВКА — РАЗБРОС, ПУНКТИР — 0 °C"
+THICKNESS_TITLE = "ТОЛЩИНА, СМ"
+THICKNESS_LEGEND = "ЛЁД — ЖИРНАЯ ЛИНИЯ И ЗАЛИВКА, СНЕГ — ТОНКАЯ, ПОЛОСА — КОРИДОР ПРЕСЕТОВ"
+WIND_TITLE = "ВЕТЕР, М/С"
+WIND_LEGEND = "СРЕДНЯЯ ЗА СУТКИ СКОРОСТЬ"
+CLOUD_TITLE = "ОБЛАЧНОСТЬ, %"
+CLOUD_LEGEND = "СРЕДНЯЯ ЗА СУТКИ ДОЛЯ НЕБА"
+
+#: Палитра: тёмное — посчитанное, светлое — подложки, цвета порогов различимы между собой.
+INK: Color = (28, 32, 38)
+MUTED: Color = (118, 126, 136)
+GRID: Color = (223, 229, 236)
+AXIS: Color = (152, 160, 170)
+FORECAST_BAND: Color = (240, 247, 255)
+ICE_FILL: Color = (198, 220, 243)
+ICE: Color = (28, 84, 156)
+SNOW: Color = (108, 168, 214)
+TEMP_BAND: Color = (255, 232, 199)
+TEMP_MAX: Color = (190, 100, 20)
+TEMP_MIN: Color = (34, 102, 172)
+WIND: Color = (34, 128, 104)
+CLOUD_FILL: Color = (216, 221, 230)
+CLOUD: Color = (100, 108, 120)
+CORRIDOR_BAND: Color = (255, 246, 206)
+CORRIDOR_BORDER: Color = (196, 170, 66)
+CORRIDOR_TEXT: Color = (138, 114, 30)
+THRESHOLD_MIN: Color = (198, 50, 50)
+THRESHOLD_COMFORT: Color = (24, 138, 70)
+THRESHOLD_SNOW: Color = (146, 58, 166)
+SEAM: Color = (176, 92, 28)
+
+
+@dataclass(frozen=True)
+class Track:
+    """Дорожка графика: своя шкала, своя подпись и своя область рисования.
+
+    ``low``/``high`` — границы шкалы (уже округлённые до «круглых» чисел),
+    ``ticks`` — деления, ``scale`` — множитель перевода величины в единицы
+    подписи (1/м → см), ``decimals`` — сколько знаков после запятой показывать.
+    """
+
+    title: str
+    legend: str
+    top: float
+    bottom: float
+    low: float
+    high: float
+    ticks: tuple[float, ...]
+    scale: float = 1.0
+    decimals: int = 0
+
+    @property
+    def plot_top(self) -> float:
+        """Верх области данных: под строкой подписи дорожки."""
+        return self.top + font.LINE + 5
+
+    @property
+    def y_top(self) -> float:
+        """Верх шкалы внутри дорожки (с отступом от рамки)."""
+        return self.plot_top + TRACK_PAD
+
+    @property
+    def y_bottom(self) -> float:
+        """Низ шкалы внутри дорожки (с отступом от рамки)."""
+        return self.bottom - TRACK_PAD
+
+    def y(self, value: float) -> float:
+        """Координата величины: чем больше значение, тем выше точка на картинке."""
+        if self.high == self.low:
+            return (self.y_top + self.y_bottom) / 2
+        share = (value - self.low) / (self.high - self.low)
+        return self.y_bottom - share * (self.y_bottom - self.y_top)
+
+    def tick_text(self, value: float) -> str:
+        """Подпись деления в единицах дорожки: ``-20``, ``7.0``, ``50``."""
+        return _number(value * self.scale, self.decimals)
+
+
+@dataclass(frozen=True)
+class Chart:
+    """Готовая сцена графика: что рисовать (пиксели считает :mod:`icewizard.report.raster`).
+
+    ``days`` — сутки окна отчёта по возрастанию; каждым суткам отведён свой
+    столбец шириной :attr:`day_width`, поэтому ``x_of`` даёт границу столбца, а
+    линия ряда идёт ступенями. ``forecast_x`` — координата стыка архива и
+    прогноза (``None`` — прогноза в окне не было): правее него всё подсвечено.
+    """
+
+    title: str
+    subtitle: tuple[str, ...]
+    footer: tuple[str, ...]
+    days: tuple[date, ...]
+    day_width: float
+    x_left: float
+    x_right: float
+    forecast_x: float | None
+    tracks: tuple[Track, ...]
+    primitives: tuple[Primitive, ...]
+    width: int
+    height: int
+    background: Color = WHITE
+
+    def x_of(self, index: int) -> float:
+        """Левая граница столбца суток по индексу: ``index == 0`` — начало оси."""
+        return self.x_left + index * self.day_width
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        """Все подписи картинки — по ним проверяется, что шрифт их покрывает."""
+        return tuple(prim.text for prim in self.primitives if isinstance(prim, Text))
+
+
+def chart_name(item: LocationReport) -> str:
+    """Имя файла картинки локации: ``<location_id>.png`` (ICE-73).
+
+    Идентификатор латиницей и без пробелов: файл кладут рядом с отчётом, а имя
+    локации в нём может быть русским и с пробелами — такому файлу не место в
+    ссылке и в чужой файловой системе.
+    """
+    return f"{item.location_id}.png"
+
+
+def chart_png(item: LocationReport, *, model: str = "") -> bytes | None:
+    """Картинка локации готовым ``png``; ``None`` — суток с данными нет.
+
+    Пустой график не рисуется: у локации без часов нет ни одной величины, и
+    пустая ось сказала бы «здесь ничего нет» вместо «данных нет» — это уже
+    сказано в отчёте (P7).
+    """
+    chart = build_chart(item, model=model)
+    if chart is None:
+        return None
+    return paint(chart, source=f"ice-wizard {chart.width}×{chart.height}")
+
+
+
+class _Scene:
+    """Сборщик примитивов: раскладка осей и порядок рисования в одном месте.
+
+    Порядок добавления и есть порядок рисования: подложки, сетка, дни, дорожки с
+    данными, подписи. Класс нужен, чтобы отрисовка дорожек не таскала по
+    параметрам одни и те же числа раскладки — ширину суток и границы области
+    данных.
+    """
+
+    def __init__(
+        self,
+        days: tuple[date, ...],
+        day_width: float,
+        x_left: float,
+        rows: Mapping[date, DailyBreakdown],
+    ) -> None:
+        self.days = days
+        self.day_width = day_width
+        self.x_left = x_left
+        self.rows = rows
+        self.parts: list[Primitive] = []
+
+    def series(self, getter: Callable[[DailyBreakdown], float | None]) -> list[float | None]:
+        """Величина по столбцам оси: суток нет в отчёте — величины тоже нет (P7).
+
+        Именно здесь пропуск становится ``None``: список величин идёт по столбцам
+        оси, а не по строкам отчёта, поэтому выпавшие сутки рвут линию, а не
+        сдвигают её влево и не закрывают дыру соседями.
+        """
+        return [
+            None if (row := self.rows.get(day)) is None else getter(row) for day in self.days
+        ]
+
+    @property
+    def x_right(self) -> float:
+        """Правая граница области данных."""
+        return self.x_left + self.day_width * len(self.days)
+
+    def x(self, index: int) -> float:
+        """Левая граница столбца суток по индексу."""
+        return self.x_left + index * self.day_width
+
+    def add(self, *parts: Primitive) -> None:
+        """Добавить фигуры в сцену: они рисуются после уже добавленных."""
+        self.parts.extend(parts)
+
+
+def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
+    """Собрать сцену графика локации по готовому отчёту (ICE-73).
+
+    Величины берутся из суток отчёта (``item.daily``) и коридора пресетов по
+    суткам (``item.corridor_daily``): вёрстка ничего не пересчитывает, только
+    раскладывает по шкалам (P2). Суток нет — картинки нет: пустая ось с
+    подписями врала бы, что все величины нулевые (P7).
+    """
+    if not item.daily:
+        return None
+    rows = {row.day: row for row in item.daily}
+    days = _axis_days(item.daily)
+    width_of_day = _day_width(len(days))
+    scene = _Scene(days, width_of_day, float(MARGIN_LEFT), rows)
+    width = int(round(scene.x_right + MARGIN_RIGHT))
+    forecast_x = _forecast_x(item, scene)
+    target = _target_row(item)
+    subtitle = _subtitle(item, model, width)
+    footer = _footer_lines(item, width)
+    tracks = _tracks(item, scene, HEADER_TEXT_Y + len(subtitle) * font.LINE + 10)
+    plot_top = tracks[0].plot_top
+    plot_bottom = tracks[-1].bottom
+    height = int(round(plot_bottom + 26 + len(footer) * font.LINE + 6))
+
+    _draw_header(scene, item, subtitle)
+    if forecast_x is not None:
+        scene.add(Rect(forecast_x, plot_top, scene.x_right, plot_bottom, FORECAST_BAND))
+    _draw_days(scene, plot_top, plot_bottom)
+    _draw_frames(scene, tracks)
+    _draw_temperature(scene, tracks[0])
+    _draw_thickness(scene, item, tracks[1], target)
+    _draw_wind(scene, tracks[2])
+    _draw_cloud(scene, tracks[3])
+    _draw_right_labels(scene, item, tracks, target)
+    _draw_forecast_line(scene, forecast_x, plot_top, plot_bottom)
+    _draw_footer(scene, footer, plot_bottom)
+    return Chart(
+        title=item.name,
+        subtitle=subtitle,
+        footer=footer,
+        days=days,
+        day_width=width_of_day,
+        x_left=scene.x_left,
+        x_right=scene.x_right,
+        forecast_x=forecast_x,
+        tracks=tracks,
+        primitives=tuple(scene.parts),
+        width=width,
+        height=height,
+    )
+
+
+def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...]:
+    """Собрать дорожки со своими шкалами: температура, толщина, ветер, облачность.
+
+    ``top`` — где начинается первая дорожка (ниже шапки), дальше они идут вниз с
+    промежутком. Границы шкал считаются по самим величинам ряда плюс пороги и
+    коридор: ось обязана вместить всё, что на дорожке нарисовано, иначе линия
+    порога ушла бы за кадр. Порядок дорожек — порядок FR-30: сначала температура.
+    """
+    thresholds = item.thresholds
+    temps = [
+        *scene.series(lambda row: row.temp_min_c),
+        *scene.series(lambda row: row.temp_max_c),
+        0.0,
+    ]
+    highs, lows = _corridor_values(item, scene)
+    thickness = [
+        *scene.series(lambda row: row.h_ice_m),
+        *scene.series(lambda row: row.h_snow_m),
+        *highs,
+        *lows,
+        thresholds.min_ice_m,
+        thresholds.comfortable_ice_m,
+        thresholds.snow_max_m,
+        0.0,
+    ]
+    winds = [*scene.series(lambda row: row.wind_ms), 0.0]
+    axes = (
+        _bounds(temps, 4),
+        _bounds(thickness, 4),
+        _bounds(winds, 3),
+        (0.0, 1.0, (0.0, 0.5, 1.0)),
+    )
+    definitions = (
+        (TEMPERATURE_TITLE, TEMPERATURE_LEGEND, TEMPERATURE_HEIGHT, 1.0),
+        (THICKNESS_TITLE, THICKNESS_LEGEND, THICKNESS_HEIGHT, 100.0),
+        (WIND_TITLE, WIND_LEGEND, WIND_HEIGHT, 1.0),
+        (CLOUD_TITLE, CLOUD_LEGEND, CLOUD_HEIGHT, 100.0),
+    )
+    tracks: list[Track] = []
+    for (title, legend, height, scale), (low, high, ticks) in zip(
+        definitions, axes, strict=True
+    ):
+        tracks.append(
+            Track(
+                title=title,
+                legend=legend,
+                top=top,
+                bottom=top + height,
+                low=low,
+                high=high,
+                ticks=ticks,
+                scale=scale,
+            )
+        )
+        top += height + TRACK_GAP
+    return tuple(tracks)
+
+
+def _draw_header(scene: _Scene, item: LocationReport, subtitle: Sequence[str]) -> None:
+    """Шапка: имя водоёма кеглем крупнее и факты о расчёте (FR-32, FR-37)."""
+    scene.add(Text(12, HEADER_TITLE_Y, item.name, INK, size=2))
+    for index, line in enumerate(subtitle):
+        scene.add(Text(12, HEADER_TEXT_Y + index * font.LINE, line, MUTED))
+
+
+def _draw_days(scene: _Scene, plot_top: float, plot_bottom: float) -> None:
+    """Общая ось дат: сетка по подписанным суткам, засечки и подписи ``ДД.ММ``.
+
+    Подписываются не все сутки, а каждая ``step``-я (и всегда последняя): у
+    длинного окна подписи слиплись бы в полосу. Сетка идёт через все дорожки —
+    она и делает ось общей.
+    """
+    step = _label_step(scene.day_width)
+    last = len(scene.days) - 1
+    labeled = [index for index in range(len(scene.days)) if index % step == 0]
+    if last not in labeled and last - labeled[-1] >= step:
+        labeled.append(last)  # последние сутки подписываем, если место осталось
+    scene.add(Line(scene.x_left, plot_bottom, scene.x_right, plot_bottom, AXIS))
+    for index in labeled:
+        x = scene.x(index)
+        if index:
+            scene.add(Line(x, plot_top, x, plot_bottom, GRID))
+        scene.add(
+            Line(x, plot_bottom, x, plot_bottom + 4, AXIS),
+            Text(x, plot_bottom + 7, _day_text(scene.days[index]), MUTED, align="center"),
+        )
+
+
+def _draw_frames(scene: _Scene, tracks: Sequence[Track]) -> None:
+    """Рамка каждой дорожки: подпись, легенда, деления шкалы и линия низа.
+
+    Легенда ставится справа в строке подписи и только если действительно
+    помещается: у короткого окна она отняла бы место у подписи дорожки, а
+    обрезанная легенда хуже её отсутствия.
+    """
+    for track in tracks:
+        scene.add(Text(scene.x_left, track.top, track.title, INK))
+        fits = scene.x_right - scene.x_left - font.text_width(track.title) - 24
+        if font.text_width(track.legend) <= fits:
+            scene.add(Text(scene.x_right, track.top, track.legend, MUTED, align="right"))
+        scene.add(Line(scene.x_left, track.bottom, scene.x_right, track.bottom, AXIS))
+        for value in track.ticks:
+            y = track.y(value)
+            scene.add(
+                Line(scene.x_left - 5, y, scene.x_left, y, AXIS),
+                Text(
+                    scene.x_left - 9,
+                    y,
+                    track.tick_text(value),
+                    MUTED,
+                    align="right",
+                    valign="middle",
+                ),
+            )
+
+
+def _draw_temperature(scene: _Scene, track: Track) -> None:
+    """Дорожка температуры: полоса суток, максимум, минимум и линия 0 °C."""
+    maximum = scene.series(lambda row: row.temp_max_c)
+    minimum = scene.series(lambda row: row.temp_min_c)
+    for run in _pairs(maximum, minimum):
+        scene.add(
+            Band(
+                upper=_step(run, maximum, scene, track),
+                lower=_step(run, minimum, scene, track),
+                color=TEMP_BAND,
+            )
+        )
+    for values, color in ((maximum, TEMP_MAX), (minimum, TEMP_MIN)):
+        for run in _runs(values):
+            scene.add(*_strokes(_step(run, values, scene, track), color))
+    zero = track.y(0.0)
+    scene.add(
+        Line(scene.x_left, zero, scene.x_right, zero, MUTED, dash=4),
+        Text(scene.x_left + 5, zero - 4, "0 °C", MUTED, valign="baseline"),
+    )
+
+
+
+def _draw_thickness(
+    scene: _Scene, item: LocationReport, track: Track, target: DailyBreakdown
+) -> None:
+    """Дорожка толщины: коридор пресетов, снег, лёд ступенями и линии порогов.
+
+    Лёд рисуется заливкой и жирной линией, снег — тонкой: это разные величины
+    (P1), и спутать их по картинке нельзя. Пороги идут поверх данных: по ним
+    читатель и решает, годится ли лёд (FR-39). Коридор — полоса, а не линия: это
+    мера зависимости ответа от выбора модели, а не измеренная толщина (FR-40).
+    """
+    ice = scene.series(lambda row: row.h_ice_m)
+    snow = scene.series(lambda row: row.h_snow_m)
+    highs, lows = _corridor_values(item, scene)
+    for run in _pairs(highs, lows):
+        upper = _step(run, highs, scene, track)
+        lower = _step(run, lows, scene, track)
+        scene.add(
+            Band(upper=upper, lower=lower, color=CORRIDOR_BAND),
+            *_strokes(upper, CORRIDOR_BORDER),
+            *_strokes(lower, CORRIDOR_BORDER),
+        )
+    for run in _runs(ice):
+        points = _step(run, ice, scene, track)
+        scene.add(Polygon(points=_area(points, track.y(0.0)), color=ICE_FILL))
+    for run in _runs(snow):
+        scene.add(*_strokes(_step(run, snow, scene, track), SNOW))
+    for run in _runs(ice):
+        scene.add(*_strokes(_step(run, ice, scene, track), ICE, width=2))
+    _draw_thresholds(scene, item, track)
+    label = _corridor_label(item, target)
+    if label:
+        scene.add(
+            Text(
+                scene.x_right - 5,
+                track.y(highs[-1] if highs[-1] is not None else track.high) - 5,
+                label,
+                CORRIDOR_TEXT,
+                align="right",
+                valign="baseline",
+            )
+        )
+
+
+def _draw_wind(scene: _Scene, track: Track) -> None:
+    """Дорожка ветра: средняя за сутки скорость линией (FR-30, ICE-73).
+
+    Ветер — линия, а не заливка: у величины нет естественного нуля-основания
+    (тихого штиля в ряду может и не быть), а площадь под линией читалась бы как
+    накопленная величина, которой у скорости нет.
+    """
+    winds = scene.series(lambda row: row.wind_ms)
+    for run in _runs(winds):
+        scene.add(*_strokes(_step(run, winds, scene, track), WIND, width=2))
+
+
+def _draw_cloud(scene: _Scene, track: Track) -> None:
+    """Дорожка облачности: заливка 0…100 % за сутки (FR-30, ICE-73).
+
+    Облачность — доля неба, у неё есть естественные границы 0 и 1, поэтому
+    заливка читается и без точного числа (а число стоит в подписи у края).
+    """
+    clouds = scene.series(lambda row: row.cloud_fraction)
+    base = track.y(0.0)
+    for run in _runs(clouds):
+        scene.add(Polygon(points=_area(_step(run, clouds, scene, track), base), color=CLOUD_FILL))
+    for run in _runs(clouds):
+        scene.add(*_strokes(_step(run, clouds, scene, track), CLOUD))
+
+
+def _draw_thresholds(scene: _Scene, item: LocationReport, track: Track) -> None:
+    """Три линии порогов локации с подписями (FR-39): катание, комфорт, отсечка снега."""
+    rows = sorted(
+        (
+            (track.y(value), f"{name} {cm_value(value)} СМ", color)
+            for value, name, color in _thresholds(item)
+        ),
+        key=lambda row: row[0],
+    )
+    for (line_y, text, color), label_y in zip(
+        rows, _spread([row[0] - 3 for row in rows], font.LINE), strict=True
+    ):
+        scene.add(
+            Line(scene.x_left, line_y, scene.x_right, line_y, color, dash=5),
+            Text(scene.x_left + 5, label_y, text, color, valign="baseline"),
+        )
+
+
+def _draw_right_labels(
+    scene: _Scene, item: LocationReport, tracks: Sequence[Track], target: DailyBreakdown
+) -> None:
+    """Подписи величин у правого края: что именно показывает каждая линия.
+
+    Числа берутся из целевого момента (строки отчёта), а не с последнего часа
+    ряда: картинка обязана сходиться с таблицей и со строкой «Лёд» в шапке.
+    """
+    temperature, thickness, wind, cloud = tracks
+    entry = item.entry
+    rows: list[tuple[float, str, Color]] = [
+        (thickness.y(entry.h_ice_m), f"ЛЁД {cm_value(entry.h_ice_m)}", ICE),
+        (thickness.y(entry.h_snow_m), f"СНЕГ {cm_value(entry.h_snow_m)}", SNOW),
+    ]
+    if target.temp_max_c is not None:
+        rows.append((temperature.y(target.temp_max_c), f"МАКС {target.temp_max_c:.1f}", TEMP_MAX))
+    if target.temp_min_c is not None:
+        rows.append((temperature.y(target.temp_min_c), f"МИН {target.temp_min_c:.1f}", TEMP_MIN))
+    if target.wind_ms is not None:
+        rows.append((wind.y(target.wind_ms), f"ВЕТЕР {target.wind_ms:.1f}", WIND))
+    if target.cloud_fraction is not None:
+        rows.append(
+            (cloud.y(target.cloud_fraction), f"ОБЛАЧНОСТЬ {target.cloud_fraction * 100:.0f}", CLOUD)
+        )
+    spread = _spread([row[0] for row in rows], font.LINE + 1)
+    for (_, text, color), y in zip(rows, spread, strict=True):
+        scene.add(Text(scene.x_right + 6, y, text, color, valign="middle"))
+
+
+def _draw_forecast_line(
+    scene: _Scene, forecast_x: float | None, plot_top: float, plot_bottom: float
+) -> None:
+    """Отметка стыка: пунктир через все дорожки от верха данных до оси дат (FR-10).
+
+    Надпись к нему не нужна: подпись «СТЫК» встала бы рядом с именем водоёма и
+    порядком подписей шапки, а что значит пунктир, сказано в подвале картинки.
+    """
+    if forecast_x is None:
+        return
+    scene.add(Line(forecast_x, plot_top, forecast_x, plot_bottom, SEAM, dash=5))
+
+
+def _draw_footer(scene: _Scene, footer: Sequence[str], plot_bottom: float) -> None:
+    """Подвал картинки: что значат штрихи, оговорка и атрибуция (FR-37, FR-38)."""
+    for index, line in enumerate(footer):
+        scene.add(Text(12, plot_bottom + 26 + index * font.LINE, line, MUTED))
+
+
+
+def _subtitle(item: LocationReport, model: str, width: int) -> tuple[str, ...]:
+    """Строки под именем водоёма: величина, статус, модель и целевой момент (FR-32).
+
+    Всё, что нужно, чтобы картинку можно было обсуждать без отчёта: что
+    посчитано, когда и по какой модели. Строки переносятся по словам и не
+    уезжают за край листа.
+    """
+    entry = item.entry
+    moment = (
+        moment_pair(entry.target_time, item.meta.timezone)
+        if entry.target_time is not None
+        else "нет данных"
+    )
+    lines = [
+        f"МОДЕЛЬ {model or 'НЕ УКАЗАНА'} · ЦЕЛЬ: {moment}",
+        f"ЛЁД {cm_value(entry.h_ice_m)} СМ · СНЕГ {cm_value(entry.h_snow_m)} СМ"
+        f" · СТАТУС: {entry.status.value}",
+    ]
+    notes = (*entry.exclusions, *entry.warnings)
+    if notes:
+        lines.append(f"{'ИСКЛЮЧЕНА' if entry.exclusions else 'ПРЕДУПРЕЖДЕНИЕ'}: {notes[0].text}")
+    wrapped: list[str] = []
+    for line in lines:
+        wrapped.extend(_wrap(line, width - 24))
+    return tuple(wrapped)
+
+
+def _footer_lines(item: LocationReport, width: int) -> tuple[str, ...]:
+    """Подвал: что значат штрихи, оговорка и атрибуция источников (FR-37, FR-38).
+
+    Оговорка обязана быть на картинке: её отчуждают отдельно от отчёта (её
+    пересылают), а без оговорки и атрибуции расчёт читался бы как измерение
+    безымянного источника.
+    """
+    if item.forecast_from is None:
+        hints = "ТОЛЬКО АРХИВ: ПРОГНОЗА В ОКНЕ НЕТ; РАЗРЫВ ЛИНИИ — ПРОПУСК СУТОК"
+    else:
+        hints = (
+            "ПОДСВЕТКА — ПРОГНОЗНАЯ ЧАСТЬ; ПУНКТИР — СТЫК АРХИВА И ПРОГНОЗА;"
+            " РАЗРЫВ ЛИНИИ — ПРОПУСК СУТОК"
+        )
+    lines = [hints]
+    source = item.meta.archive_attribution
+    if item.meta.forecast_attribution:
+        source = (
+            f"{source}; ПРОГНОЗ: {item.meta.forecast_attribution}"
+            if source
+            else item.meta.forecast_attribution
+        )
+    if not source:
+        source = item.meta.point
+    if source:
+        lines.append(f"ИСТОЧНИК: {source}")
+    lines.append(CHART_NOTE)
+    wrapped: list[str] = []
+    for line in lines:
+        wrapped.extend(_wrap(line, width - 24))
+    return tuple(wrapped)
+
+
+def _target_row(item: LocationReport) -> DailyBreakdown:
+    """Сутки целевого момента: по ним подписываются величины правого края (FR-24).
+
+    Целевых суток в разбивке может не оказаться (данных не хватило на часть
+    окна) — тогда берутся последние сутки ряда: подпись «что сейчас» остаётся
+    честной, это фактические числа, а не подставленные (P7).
+    """
+    target_day = item.entry.target_day
+    for row in item.daily:
+        if row.day == target_day:
+            return row
+    return item.daily[-1]
+
+
+def _forecast_x(item: LocationReport, scene: _Scene) -> float | None:
+    """Координата стыка: доля суток, прошедшая до первого часа прогноза (FR-10).
+
+    Стык — момент, а не сутки: он попадает внутрь столбца, и подсветка начинается
+    ровно там, где кончился архив, а не с начала суток.
+    """
+    moment = item.forecast_from
+    if moment is None:
+        return None
+    zone = local_zone(item.meta.timezone)
+    local = moment.astimezone(zone)
+    if local.date() not in scene.days:
+        return None
+    midnight = datetime.combine(local.date(), time.min, tzinfo=zone)
+    share = (local - midnight).total_seconds() / 86400.0
+    return scene.x(scene.days.index(local.date())) + share * scene.day_width
+
+
+def _axis_days(rows: Sequence[DailyBreakdown]) -> tuple[date, ...]:
+    """Сутки оси: непрерывный календарный ряд от первых до последних суток отчёта.
+
+    Пропущенные сутки остаются на оси. Если рисовать только те сутки, что есть в
+    отчёте, время на картинке сжималось бы, а разрыв исчезал: линия шла бы через
+    дыру, как будто её и не было (P7). Здесь же у пропуска просто нет величин.
+    """
+    first, last = rows[0].day, rows[-1].day
+    return tuple(first + timedelta(days=offset) for offset in range((last - first).days + 1))
+
+
+def _corridor_values(
+    item: LocationReport, scene: _Scene
+) -> tuple[list[float | None], list[float | None]]:
+    """Границы коридора, выровненные по столбцам оси: нет суток — нет и полосы (P7)."""
+    by_day = {row.day: row for row in item.corridor_daily}
+    highs: list[float | None] = []
+    lows: list[float | None] = []
+    for day in scene.days:
+        corridor = by_day.get(day)
+        highs.append(None if corridor is None else corridor.high_m)
+        lows.append(None if corridor is None else corridor.low_m)
+    return highs, lows
+
+
+def _corridor_label(item: LocationReport, target: DailyBreakdown) -> str:
+    """Подпись полосы коридора: размах пресетов в сантиметрах (FR-40).
+
+    Формулировка диапазона берётся у самого коридора (``ModelCorridor.range_text``):
+    одна величина не должна называться по-разному на картинке и в строке ``md``.
+    Состав пресетов не перечисляется: он есть в ``md`` и ``json``, а длинная строка
+    на картинке залезла бы на соседние дорожки. Пусто — коридора нет, и полосы
+    тоже нет (P7).
+    """
+    corridor = item.corridor
+    if corridor is not None:
+        return f"КОРИДОР ПРЕСЕТОВ: {corridor.range_text}"
+    rows = [row for row in item.corridor_daily if row.day == target.day]
+    if not rows:
+        return ""
+    if rows[0].low_m == rows[0].high_m:
+        return f"КОРИДОР ПРЕСЕТОВ: {cm_value(rows[0].low_m)} СМ"
+    return f"КОРИДОР ПРЕСЕТОВ: {cm_value(rows[0].low_m)}…{cm_value(rows[0].high_m)} СМ"
+
+
+def _thresholds(item: LocationReport) -> tuple[tuple[float, str, Color], ...]:
+    """Пороги самой локации с подписями (FR-39): катание, комфорт, отсечка снега."""
+    thresholds = item.thresholds
+    return (
+        (thresholds.min_ice_m, "КАТАНИЕ", THRESHOLD_MIN),
+        (thresholds.comfortable_ice_m, "КОМФОРТ", THRESHOLD_COMFORT),
+        (thresholds.snow_max_m, "ОТСЕЧКА СНЕГА", THRESHOLD_SNOW),
+    )
+
+
+def _day_text(day: date) -> str:
+    """Подпись суток на оси: ``17.11`` — так даты читаются по-русски (NFR-9)."""
+    return f"{day.day:02d}.{day.month:02d}"
+
+
+def _day_width(count: int) -> float:
+    """Ширина столбца суток: удобная, но не уже читаемой и не шире файла.
+
+    Ширина картинки растёт с числом суток — у каждого столбца своя дата, — но у
+    длинной реконструкции столбцы сжимаются: файл должен открываться, а не
+    упираться в предел просмотрщика.
+    """
+    if count <= 0:
+        raise ValueError(f"суток должно быть хотя бы одно, получено {count}")
+    return max(PLOT_WIDTH_MIN / count, min(DAY_WIDTH, PLOT_WIDTH_MAX / count))
+
+
+def _label_step(day_width: float) -> int:
+    """Через сколько суток подписывать дату: ``ДД.ММ`` не должны слипаться."""
+    step = 1
+    while step * day_width < LABEL_MIN_WIDTH:
+        step += 1
+    return step
+
+
+
+def _bounds(
+    values: Sequence[float | None], ticks: int
+) -> tuple[float, float, tuple[float, ...]]:
+    """Границы и деления шкалы: «круглые» числа, вмещающие все значения.
+
+    Шкала округляется наружу: если максимум ряда 8.4 см, верх будет 10, а не 8.4
+    — подпись деления должна читаться человеком, а не повторять ряд. Пропуски
+    (``None``) в расчёт не идут, а если значений нет вовсе — шкала 0…1: пустая
+    дорожка всё равно подписана и не врёт нулём (P7).
+    """
+    known = [value for value in values if value is not None]
+    if not known:
+        return 0.0, 1.0, (0.0, 1.0)
+    low, high = min(known), max(known)
+    if high == low:
+        high = low + 1.0
+    step = _nice_step((high - low) / max(1, ticks - 1))
+    first = floor(low / step) * step
+    last = ceil(high / step) * step
+    while (last - first) / step > 7:
+        step = _nice_step(step * 1.5)
+        first = floor(low / step) * step
+        last = ceil(high / step) * step
+    count = int(round((last - first) / step))
+    return first, last, tuple(round(first + index * step, 9) for index in range(count + 1))
+
+
+def _nice_step(raw: float) -> float:
+    """«Круглый» шаг шкалы: 1, 2, 2.5, 5, 10, 20, … — по порядку величины."""
+    if raw <= 0.0:
+        return 1.0
+    magnitude = 10.0 ** floor(log10(raw))
+    for factor in (1.0, 2.0, 2.5, 5.0):
+        if raw <= factor * magnitude:
+            return factor * magnitude
+    return 10.0 * magnitude
+
+
+def _number(value: float, decimals: int) -> str:
+    """Число подписи деления: ``-20``, ``7.0`` — по числу знаков дорожки."""
+    return f"{value:.{decimals}f}"
+
+
+def _wrap(text: str, width_px: float) -> tuple[str, ...]:
+    """Разбить текст на строки по словам: подпись не уезжает за край листа.
+
+    Слово длиннее строки остаётся как есть: разрезать его посередине хуже, чем
+    показать целиком — читатель поймёт, а обрывок названия источника нет.
+    """
+    limit = max(8, int(width_px // font.ADVANCE))
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        candidate = f"{current} {word}" if current else word
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+        current = word
+    if current:
+        lines.append(current)
+    return tuple(lines) if lines else ("",)
+
+
+def _spread(positions: Sequence[float], gap: float) -> tuple[float, ...]:
+    """Развести подписи по вертикали: две подписи не должны наложиться (P7).
+
+    Подписи идут по возрастанию ``y``; слишком близкие сдвигаются вниз ровно
+    настолько, чтобы обе читались. Возвращаются координаты в исходном порядке.
+    """
+    result = list(positions)
+    previous: float | None = None
+    for index in sorted(range(len(result)), key=lambda item: result[item]):
+        value = result[index]
+        if previous is not None and value - previous < gap:
+            value = previous + gap
+            result[index] = value
+        previous = value
+    return tuple(result)
+
+
+def _runs(values: Sequence[float | None]) -> tuple[tuple[int, ...], ...]:
+    """Индексы подряд идущих суток с величиной: где величины нет, там разрыв (P7)."""
+    runs: list[tuple[int, ...]] = []
+    current: list[int] = []
+    for index, value in enumerate(values):
+        if value is None:
+            if current:
+                runs.append(tuple(current))
+                current = []
+            continue
+        current.append(index)
+    if current:
+        runs.append(tuple(current))
+    return tuple(runs)
+
+
+def _pairs(
+    first: Sequence[float | None], second: Sequence[float | None]
+) -> tuple[tuple[int, ...], ...]:
+    """Сутки, где обе величины есть: площадь между ними рисуется только там (P7)."""
+    both: list[float | None] = [
+        None if (left is None or right is None) else 1.0
+        for left, right in zip(first, second, strict=True)
+    ]
+    return _runs(both)
+
+
+def _step(
+    run: Sequence[int], values: Sequence[float | None], scene: _Scene, track: Track
+) -> tuple[Point, ...]:
+    """Ступенчатая ломаная по суткам: значение держится сутки, между сутками — скачок.
+
+    Точки двух соседних суток стоят на одной вертикали, поэтому линия получается
+    ступенью, а не наклонной: величина известна на сутки, а не «между ними».
+    """
+    points: list[Point] = []
+    for index in run:
+        value = values[index]
+        if value is None:
+            continue
+        y = track.y(value)
+        points.append((scene.x(index), y))
+        points.append((scene.x(index + 1), y))
+    return tuple(points)
+
+
+def _area(points: Sequence[Point], base_y: float) -> tuple[Point, ...]:
+    """Замкнуть ступенчатую ломаную до линии ``base_y``: площадь под рядом."""
+    if not points:
+        return ()
+    return (*points, (points[-1][0], base_y), (points[0][0], base_y))
+
+
+def _strokes(points: Sequence[Point], color: Color, *, width: int = 1) -> tuple[Line, ...]:
+    """Ломаная набором отрезков: у слоя примитивов линия одна, а ряд — ступени."""
+    return tuple(
+        Line(begin[0], begin[1], end[0], end[1], color, width=width)
+        for begin, end in zip(points, points[1:], strict=False)
+    )
+

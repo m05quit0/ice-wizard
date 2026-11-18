@@ -18,16 +18,16 @@ from typing import Any
 
 import pytest
 import yaml
-from iceradar.config import Config, ProviderConfig, parse_config
-from iceradar.models import PRESET_MODELS
-from iceradar.pipeline import (
+from icewizard.config import Config, ProviderConfig, parse_config
+from icewizard.models import PRESET_MODELS
+from icewizard.pipeline import (
     PipelineError,
     PipelineNoDataError,
     RunOutcome,
     RunSettings,
     run_pipeline,
 )
-from iceradar.providers.base import (
+from icewizard.providers.base import (
     HourlyPoint,
     HourlySeries,
     NoDataError,
@@ -37,7 +37,7 @@ from iceradar.providers.base import (
     WeatherProvider,
     hour_key,
 )
-from iceradar.report import CORRIDOR_NOTE, DASH, Report, render
+from icewizard.report import CORRIDOR_NOTE, DASH, Report, render
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).

@@ -5,7 +5,7 @@
 ``png`` (подпись, ``IHDR``, CRC, восстановимые пиксели), повторный рендер — байт в
 байт тем же (NFR-8), а посторонним чанкам в нём взяться неоткуда. Вёрстка —
 сценой примитивов: подписи, повторы линий, разрывы на пропущенных сутках и
-координаты ступеней видны в :class:`~iceradar.report.chart.Chart`, а не только на
+координаты ступеней видны в :class:`~icewizard.report.chart.Chart`, а не только на
 экране (P2: вёрстка ничего не считает — значит, её и можно проверить числами).
 
 Данные — подставленные: ряд, состояния и ранжирование собираются теми же
@@ -20,12 +20,12 @@ import struct
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from iceradar.models import PRESET_MODELS
-from iceradar.models.base import IceState
-from iceradar.providers.base import HourlyPoint, HourlySeries, SeriesKind
-from iceradar.ranking import RankingInput, RankingThresholds, rank_locations
-from iceradar.report import LocationMeta, LocationReport, build_location_report, font
-from iceradar.report.chart import (
+from icewizard.models import PRESET_MODELS
+from icewizard.models.base import IceState
+from icewizard.providers.base import HourlyPoint, HourlySeries, SeriesKind
+from icewizard.ranking import RankingInput, RankingThresholds, rank_locations
+from icewizard.report import LocationMeta, LocationReport, build_location_report, font
+from icewizard.report.chart import (
     CLOUD_FILL,
     CORRIDOR_BAND,
     DAY_WIDTH_MIN,
@@ -38,11 +38,11 @@ from iceradar.report.chart import (
     chart_name,
     chart_png,
 )
-from iceradar.report.model import cm_value
-from iceradar.report.png import PNG_SIGNATURE, encode_png, read_png
-from iceradar.report.raster import WHITE, Band, Canvas, Line, Polygon, Rect, Text
-from iceradar.snow import SnowParams
-from iceradar.state import StateSeries, integrate
+from icewizard.report.model import cm_value
+from icewizard.report.png import PNG_SIGNATURE, encode_png, read_png
+from icewizard.report.raster import WHITE, Band, Canvas, Line, Polygon, Rect, Text
+from icewizard.snow import SnowParams
+from icewizard.state import StateSeries, integrate
 
 UTC = timezone.utc
 START = datetime(2025, 1, 1, tzinfo=UTC)

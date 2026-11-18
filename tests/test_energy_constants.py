@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import pytest
-from iceradar.models.ajne import (
+from icewizard.models.ajne import (
     ENERGY_CONDUCTANCE_BASE_W_M2K,
     ENERGY_CONDUCTANCE_WIND_W_M2K_PER_MS,
     ENERGY_RADIATIVE_CLEAR_SKY_W_M2,
@@ -16,7 +16,7 @@ from iceradar.models.ajne import (
     surface_conductance_w_m2k,
     wind_for_conductance_w_m2k,
 )
-from iceradar.units import SIGMA_W_M2_K4, T0_K
+from icewizard.units import SIGMA_W_M2_K4, T0_K
 
 
 def test_derived_conductance_base() -> None:

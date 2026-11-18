@@ -37,7 +37,7 @@ import sys
 
 import requests
 
-from iceradar.providers.open_meteo import ARCHIVE_URL, BASE_PARAMS, FORECAST_URL
+from icewizard.providers.open_meteo import ARCHIVE_URL, BASE_PARAMS, FORECAST_URL
 
 sys.stdout.reconfigure(errors="replace")  # консоль Windows иначе не выведет °C и W/m²
 

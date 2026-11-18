@@ -20,8 +20,8 @@ from typing import Any, cast
 import pytest
 import requests
 import yaml
-from iceradar.config import Config, parse_config
-from iceradar.providers import (
+from icewizard.config import Config, parse_config
+from icewizard.providers import (
     PLANNED_PROVIDER_TYPES,
     PROVIDER_REGISTRY,
     HourlySeries,
@@ -35,8 +35,8 @@ from iceradar.providers import (
     create_provider,
     declared_provider_types,
 )
-from iceradar.providers.http import DEFAULT_USER_AGENT, Fetcher
-from iceradar.providers.met_no import (
+from icewizard.providers.http import DEFAULT_USER_AGENT, Fetcher
+from icewizard.providers.met_no import (
     FORECAST_URL,
     MAX_FORECAST_DAYS,
     PRECIP_BLOCKS,
@@ -56,7 +56,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "met_no"
 EXAMPLE_CONFIG = Path(__file__).resolve().parent.parent / "config.example.yaml"
 
 #: Контакт в ``User-Agent``: MET Norway требует его от клиента, без него источник не собирается.
-CONTACT_UA = "ice-radar-test/0.1 (contact@example.org)"
+CONTACT_UA = "ice-wizard-test/0.1 (contact@example.org)"
 
 #: Точка прогноза из фикстуры — та же, что в записи ``forecast`` примера конфига.
 FORECAST_LAT = 55.75583
@@ -218,9 +218,9 @@ def test_parse_time_without_zone_is_utc() -> None:
     ("user_agent", "expected"),
     [
         (CONTACT_UA, True),
-        ("ice-radar/0.1 (https://example.org/ice-radar)", True),
+        ("ice-wizard/0.1 (https://example.org/ice-wizard)", True),
         (DEFAULT_USER_AGENT, False),
-        ("ice-radar/0.1", False),
+        ("ice-wizard/0.1", False),
     ],
 )
 def test_has_contact(user_agent: str, expected: bool) -> None:

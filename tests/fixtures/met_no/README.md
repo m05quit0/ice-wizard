@@ -49,11 +49,11 @@ import sys
 
 import requests
 
-from iceradar.providers.met_no import FORECAST_URL
+from icewizard.providers.met_no import FORECAST_URL
 
 sys.stdout.reconfigure(errors="replace")  # консоль Windows иначе не выведет не-ASCII из ответа
 
-ua = "ice-radar/0.1 (ice forecast; contact@example.org)"  # свой контакт, источник его требует
+ua = "ice-wizard/0.1 (ice forecast; contact@example.org)"  # свой контакт, источник его требует
 payload = requests.get(
     FORECAST_URL, params={"lat": "55.75583", "lon": "37.61778"}, headers={"User-Agent": ua}, timeout=15
 ).json()

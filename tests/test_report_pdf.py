@@ -3,7 +3,7 @@
 Формат проверяется как файл, а не как картинка: подпись ``%PDF``, метка ``%%EOF``, счёт
 страниц по объектам ``/Type /Page``, лист A4 в ``/MediaBox`` и потоки после
 ``zlib.decompress``. Главное обещание Q17 — кириллица словами, а не ромбиками — читается
-через карту ``ToUnicode``: :func:`~iceradar.report.pdf.stream_text` переводит коды страниц
+через карту ``ToUnicode``: :func:`~icewizard.report.pdf.stream_text` переводит коды страниц
 обратно в текст, и в нём стоят имена водоёмов, подписи отчёта, дисклеймер FR-38 и
 атрибуция FR-37. Отдельно проверяется, что знаков ``?`` на месте букв нет: они появились
 бы, разойдись карта ``ToUnicode`` с содержимым страниц.
@@ -12,7 +12,7 @@
 поднимается понятное ``FontError`` с путём и списком знаков (FR-35, код 2), а не страница
 из пустых клеток. Для этого собирается подмножество из одной латиницы.
 
-Вёрстка здесь не пересчитывается: страницы собирает :mod:`iceradar.report.pdf` из того же
+Вёрстка здесь не пересчитывается: страницы собирает :mod:`icewizard.report.pdf` из того же
 текста ``md``, что отдаёт :func:`render_markdown` (P2), поэтому проверки идут по готовому
 файлу — так, как его прочитает просмотрщик PDF.
 """
@@ -26,11 +26,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from iceradar.models import PRESET_MODELS
-from iceradar.models.base import IceState
-from iceradar.providers import HourlyPoint, HourlySeries, SeriesKind
-from iceradar.ranking import RankingInput, RankingThresholds, rank_locations
-from iceradar.report import (
+from icewizard.models import PRESET_MODELS
+from icewizard.models.base import IceState
+from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
+from icewizard.ranking import RankingInput, RankingThresholds, rank_locations
+from icewizard.report import (
     CORRIDOR_NOTE,
     DISCLAIMER,
     LocationMeta,
@@ -43,10 +43,10 @@ from iceradar.report import (
     render_markdown,
     render_pdf,
 )
-from iceradar.report.pdf import PDF_HEADER, page_count, stream_text
-from iceradar.report.truetype import SUBSTITUTES, FontError, load_font, subset
-from iceradar.snow import SnowParams
-from iceradar.state import StateSeries, integrate
+from icewizard.report.pdf import PDF_HEADER, page_count, stream_text
+from icewizard.report.truetype import SUBSTITUTES, FontError, load_font, subset
+from icewizard.snow import SnowParams
+from icewizard.state import StateSeries, integrate
 
 UTC = timezone.utc
 START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -370,7 +370,7 @@ def test_streams_are_deflated_and_numbers_are_plain() -> None:
 
 
 def test_font_is_embedded_as_a_subset() -> None:
-    """Шрифт вложен подмножеством: ``FontFile2``, тег ``ICERAD+`` и карта ``ToUnicode``."""
+    """Шрифт вложен подмножеством: ``FontFile2``, тег ``ICEWIZ+`` и карта ``ToUnicode``."""
     font = load_font(_system_font())
     data = render_pdf(_report(places=1))
     skeleton = _skeleton(data)
@@ -390,7 +390,7 @@ def test_font_from_config_path_reaches_the_file() -> None:
     name = load_font(path).base_font()
     data = render_pdf(_report(places=1), font=path)
     assert f"/BaseFont /{name}".encode("ascii") in data
-    assert name.startswith("ICERAD+")  # тег подмножества из ISO 32000-1, 9.6.4
+    assert name.startswith("ICEWIZ+")  # тег подмножества из ISO 32000-1, 9.6.4
 
 
 def test_to_unicode_map_leads_to_cyrillic() -> None:

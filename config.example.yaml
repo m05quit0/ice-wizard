@@ -1,4 +1,4 @@
-# ice-radar: конфигурация. ВСЕ величины — в СИ (°C, м, м/с, кг/м², кг/м³, Вт/(м²·К)).
+# ice-wizard: конфигурация. ВСЕ величины — в СИ (°C, м, м/с, кг/м², кг/м³, Вт/(м²·К)).
 version: 1
 
 general:
@@ -72,7 +72,7 @@ safety:
 delivery:
   out: [console]                 # console | file:PATH
   file:
-    path: reports/ice-radar-{date}.md
+    path: reports/ice-wizard-{date}.md
     format: md                   # md | csv | json | pdf
     # Шрифт с кириллицей для PDF (ICE-74): у базовых шрифтов PDF её нет, поэтому в файл
     # вкладывается подмножество системного TrueType. Пусто — шрифт ищется среди системных сам.
@@ -124,7 +124,7 @@ locations:
       # options:
       #   # MET Norway требует User-Agent с контактом (e-mail или ссылка); без него источник
       #   # не соберётся, чтобы не получить молчаливую блокировку. Задайте свой контакт.
-      #   user_agent: "ice-radar/0.1 (ice forecast; contact@example.org)"
+      #   user_agent: "ice-wizard/0.1 (ice forecast; contact@example.org)"
 
       # Вариант архивного резерва (NOAA ISD): источник только архивный — файл станции за год
       # с независимыми наблюдениями (в том числе высотой снежного покрова), поэтому он годится

@@ -11,15 +11,15 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pytest
-from iceradar.models.base import Forcing
-from iceradar.onset import (
+from icewizard.models.base import Forcing
+from icewizard.onset import (
     OnsetParams,
     find_onset,
     water_column_heat_capacity_j_m2k,
     water_temperature_series,
 )
-from iceradar.state import integrate
-from iceradar.units import C_P_W_J_KG_K, RHO_W_KG_M3
+from icewizard.state import integrate
+from icewizard.units import C_P_W_J_KG_K, RHO_W_KG_M3
 
 START = datetime(2024, 10, 15, 0, 0)
 

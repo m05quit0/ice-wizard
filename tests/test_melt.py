@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import pytest
-from iceradar.melt import (
+from icewizard.melt import (
     ConductiveMelt,
     DegreeDayMelt,
     MeltAwareModel,
@@ -19,10 +19,10 @@ from iceradar.melt import (
     create_melt,
     wrap_with_melt,
 )
-from iceradar.models import AjneModel, EnergyModel, StefanModel
-from iceradar.models.base import Forcing, IceState
-from iceradar.state import integrate
-from iceradar.units import SECONDS_PER_HOUR, m_to_mm
+from icewizard.models import AjneModel, EnergyModel, StefanModel
+from icewizard.models.base import Forcing, IceState
+from icewizard.state import integrate
+from icewizard.units import SECONDS_PER_HOUR, m_to_mm
 
 HOUR = SECONDS_PER_HOUR
 ICE_10CM = IceState(h_ice_m=0.10)

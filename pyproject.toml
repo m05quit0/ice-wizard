@@ -1,12 +1,12 @@
 # =============================================================================
-# ice-radar — прогноз и ранжирование мест для катания на естественном льду.
+# ice-wizard — прогноз и ранжирование мест для катания на естественном льду.
 #
 # Единственный источник правды по зависимостям, консольной команде и настройкам
 # инструментов разработки. Отдельные `requirements*.txt` не ведутся: второй
 # список версий неизбежно разошёлся бы с этим файлом.
 #
 # Установка (Windows, venv проекта):
-#   .\venv\Scripts\pip.exe install -e .           # пакет и команда iceradar
+#   .\venv\Scripts\pip.exe install -e .           # пакет и команда icewizard
 #   .\venv\Scripts\pip.exe install -e ".[dev]"    # то же + pytest, ruff, mypy
 # =============================================================================
 
@@ -17,7 +17,7 @@ requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ice-radar"
+name = "ice-wizard"
 version = "0.1.0"
 description = "Прогноз и ранжирование мест для катания на естественном льду по погодному архиву и прогнозу"
 readme = "README.md"
@@ -51,29 +51,29 @@ dev = [
     "types-PyYAML>=6.0",  # заглушки типов: у PyYAML собственных нет
 ]
 
-# Консольная команда; равноценный запуск — `python -m iceradar`.
+# Консольная команда; равноценный запуск — `python -m icewizard`.
 [project.scripts]
-iceradar = "iceradar.cli:main"
+icewizard = "icewizard.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["iceradar*"]
+include = ["icewizard*"]
 
 # --- Стиль и импорты ---------------------------------------------------------
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-src = ["iceradar", "tests", "tools"]
+src = ["icewizard", "tests", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]
 
 # --- Типы: строгий режим -----------------------------------------------------
 # Запуск без аргументов (цели перечислены в `files`) возможен, когда появится
-# пакет `iceradar` и каталог `tests`.
+# пакет `icewizard` и каталог `tests`.
 [tool.mypy]
 python_version = "3.10"
 strict = true
-files = ["iceradar", "tests"]
+files = ["icewizard", "tests"]
 
 # --- Тесты -------------------------------------------------------------------
 [tool.pytest.ini_options]

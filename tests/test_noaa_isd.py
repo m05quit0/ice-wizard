@@ -21,8 +21,8 @@ from typing import Any
 import pytest
 import requests
 import yaml
-from iceradar.config import Config, parse_config
-from iceradar.providers import (
+from icewizard.config import Config, parse_config
+from icewizard.providers import (
     PLANNED_PROVIDER_TYPES,
     PROVIDER_REGISTRY,
     NoDataError,
@@ -35,8 +35,8 @@ from iceradar.providers import (
     create_provider,
     declared_provider_types,
 )
-from iceradar.providers.http import Fetcher
-from iceradar.providers.noaa_isd import (
+from icewizard.providers.http import Fetcher
+from icewizard.providers.noaa_isd import (
     BULK_URL,
     ISD_STATION_OPTION,
     MAX_WINDOW_YEARS,
@@ -800,7 +800,7 @@ def test_fetch_archive_sends_client_user_agent() -> None:
     provider, session = _provider(files=_year_file())
     start, end = _window()
     provider.fetch_archive(_point(), start, end)
-    assert session.headers[0]["User-Agent"].startswith("ice-radar/")
+    assert session.headers[0]["User-Agent"].startswith("ice-wizard/")
 
 
 def test_fetch_archive_takes_station_from_point() -> None:

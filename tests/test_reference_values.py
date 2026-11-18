@@ -1,20 +1,20 @@
 """Эталонные значения первоисточников (ICE-22): таблица Åjne, примеры lakeice.org,
-Стефан и Эштон. Те же числа воспроизводит ``iceradar selfcheck``.
+Стефан и Эштон. Те же числа воспроизводит ``icewizard selfcheck``.
 """
 
 from __future__ import annotations
 
 import pytest
-from iceradar.models.ajne import (
+from icewizard.models.ajne import (
     AJNE_WIND_COEF_MM_PER_H_C_MPH,
     growth_mm,
     rate_mm_per_hour,
     terms_mm_per_hour,
 )
-from iceradar.models.ashton import h_ia_from_wind
-from iceradar.models.ashton import thickness_m as ashton_thickness_m
-from iceradar.models.stefan import thickness_m as stefan_thickness_m
-from iceradar.units import MM_PER_INCH, MPH_TO_MS, fahrenheit_to_celsius, fdd_from_hourly_temps
+from icewizard.models.ashton import h_ia_from_wind
+from icewizard.models.ashton import thickness_m as ashton_thickness_m
+from icewizard.models.stefan import thickness_m as stefan_thickness_m
+from icewizard.units import MM_PER_INCH, MPH_TO_MS, fahrenheit_to_celsius, fdd_from_hourly_temps
 
 FDD_15F_C_DAY = 15.0 / 1.8
 IN_PER_M = 1.0 / 0.0254

@@ -65,13 +65,13 @@ import sys
 
 import requests
 
-from iceradar.providers.noaa_isd import BULK_URL, REQUIRED_COLUMNS, station_id
+from icewizard.providers.noaa_isd import BULK_URL, REQUIRED_COLUMNS, station_id
 
 sys.stdout.reconfigure(errors="replace")  # консоль Windows иначе не выведет не-ASCII из ответа
 
 url = f"{BULK_URL}/2024/{station_id('27612')}.csv"
 response = requests.get(
-    url, headers={"User-Agent": "ice-radar/0.1 (ice forecast; check)", "Range": "bytes=0-1500"},
+    url, headers={"User-Agent": "ice-wizard/0.1 (ice forecast; check)", "Range": "bytes=0-1500"},
     timeout=30,
 )
 header = next(csv.reader(io.StringIO(response.text)))

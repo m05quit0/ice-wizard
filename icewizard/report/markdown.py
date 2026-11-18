@@ -1,0 +1,315 @@
+"""Отчёт в markdown (FR-30): то же, что в консоли, плюс подробности FR-32.
+
+Консольный отчёт показывает главное — рейтинг и причины; ``md`` добавляет то, без
+чего прогон нельзя проверить: параметры модели, происхождение начального
+состояния, разбивку по суткам (толщина, снег, температура, ATDD), качество ряда и
+атрибуцию каждого источника (1.10, FR-32, FR-37). Файл пишется в UTF-8 (NFR-5) —
+это забота доставки (ICE-44), здесь только текст.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+
+from .console import day_days, day_labels
+from .model import (
+    DASH,
+    DailyBreakdown,
+    LocationReport,
+    Report,
+    cm_text,
+    cm_value,
+    moment_pair,
+    number_text,
+    thresholds_line,
+)
+from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label
+
+__all__ = ["day_table", "md_table", "render_markdown"]
+
+
+def md_table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> str:
+    """Таблица markdown с выравниванием по правому краю для чисел (1.10)."""
+    body = [tuple(_cell(cell) for cell in row) for row in rows]
+    widths = [len(cell) for cell in header]
+    for row in body:
+        for index, cell in enumerate(row):
+            if index < len(widths):
+                widths[index] = max(widths[index], len(cell))
+    align = tuple(index == 0 or 2 <= index < len(header) - 1 for index in range(len(header)))
+    divider = (
+        "| "
+        + " | ".join(
+            ("---:" if right else ":---").ljust(width, "-")
+            for right, width in zip(align, widths, strict=True)
+        )
+        + " |"
+    )
+    lines = [_line(header, widths, align), divider]
+    lines.extend(_line(row, widths, align, strict=False) for row in body)
+    return "\n".join(lines)
+
+
+def _line(
+    cells: Sequence[str],
+    widths: Sequence[int],
+    align: Sequence[bool],
+    *,
+    strict: bool = True,
+) -> str:
+    """Строка таблицы: ячейки добиваются до ширины столбца.
+
+    Шапка сверяется по длине строго (её ширины и выравнивание считаются по ней
+    самой), строки — нет: лишние ячейки отбрасываются, чтобы одна разъехавшаяся
+    строка не ломала таблицу целиком.
+    """
+    padded = (
+        _pad(cell, width, right) for cell, width, right in zip(cells, widths, align, strict=strict)
+    )
+    return "| " + " | ".join(padded) + " |"
+
+
+def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) -> str:
+    """Полный ``md``-отчёт: шапка, рейтинг, подробности, карточки и подвал.
+
+    ``images`` — картинки-спутники: ``location_id`` → путь относительно самого
+    ``md`` (ICE-73). Путь относительный, потому что отчёт с картинками
+    пересылают целиком, каталогом: абсолютный путь у чужого читателя сломался бы,
+    а картинки живут рядом с отчётом в подкаталоге ``img``.
+    """
+    blocks = [_title(report), _rating(report)]
+    details = _details(report, images or {})
+    if details:
+        blocks.append(details)
+    excluded = _section("ИСКЛЮЧЕНЫ", report.exclusion_lines)
+    if excluded:
+        blocks.append(excluded)
+    warnings = _warning_section(report)
+    if warnings:
+        blocks.append(warnings)
+    blocks.append(_footer(report))
+    return "\n\n".join(blocks) + "\n"
+
+
+def _title(report: Report) -> str:
+    """Шапка отчёта: что посчитано, чем и по каким порогам (FR-32, FR-39)."""
+    tz_name = report.common_timezone()
+    lines = [
+        f"# ice-wizard — отчёт о толщине льда ({report.generated_at.date().isoformat()})",
+        "",
+        _bullet("Расчёт", moment_pair(report.generated_at, tz_name)),
+        _bullet("Модель", f"{report.model}, шаг {report.step_hours:g} ч"),
+        _bullet("Целевой день", report.target_text),
+        _bullet("Пороги", thresholds_line(report.thresholds)),
+    ]
+    window = report.window_text()
+    if window is not None:
+        lines.append(_bullet("Окно прогноза", window))
+    start = _common_initial_state(report)
+    if start:
+        lines.append(_bullet("Начальное состояние", start))
+    params = _params_text(report)
+    if params:
+        lines.append(_bullet("Параметры модели", params))
+    return "\n".join(lines)
+
+
+def _params_text(report: Report) -> str:
+    """Параметры модели одной строкой (FR-32); пусто — заданы умолчания модели."""
+    return ", ".join(
+        f"{name} = {number_text(value)}" for name, value in sorted(report.model_params.items())
+    )
+
+
+def _common_initial_state(report: Report) -> str:
+    """Общее происхождение начального состояния; пусто — у локаций оно разное."""
+    states = {item.meta.initial_state for item in report.locations if item.meta.initial_state}
+    return states.pop() if len(states) == 1 else ""
+
+
+def _rating(report: Report) -> str:
+    """Раздел «Рейтинг»: та же таблица, что в консоли, но в markdown (1.10, FR-27).
+
+    «Лёд сегодня» — толщина на конец архива, ``+N`` — на конец N-х суток окна
+    (пример 1.10). Единицы стоят в заголовках: в таблице markdown ячейки короче.
+    """
+    days = day_days(report)
+    header = ("#", "Водоём", "Лёд сегодня, см", *day_labels(days), "Снег, см", "Статус")
+    rows: list[tuple[str, ...]] = []
+    for item in report.locations:
+        entry = item.entry
+        known = entry.target_time is not None
+        cells = tuple(
+            DASH if value is None else cm_value(value)
+            for value in (entry.ice_on(day) for day in days)
+        )
+        rows.append(
+            (
+                item.rank_text,
+                item.name,
+                DASH if entry.h_ice_start_m is None else cm_value(entry.h_ice_start_m),
+                *((DASH,) * len(days) if not known else cells),
+                cm_value(entry.h_snow_m) if known else DASH,
+                status_label(entry),
+            )
+        )
+    return "\n".join(("## Рейтинг", "", md_table(header, rows)))
+
+
+def _details(report: Report, images: Mapping[str, str]) -> str:
+    """Раздел «Водоёмы»: карточка каждой локации с графиком и сутками (FR-32, 1.10)."""
+    if not report.locations:
+        return ""
+    cards = (
+        _location(item, images.get(item.location_id, "")) for item in report.locations
+    )
+    return "\n\n".join(("## Водоёмы", *cards))
+
+
+def _location(item: LocationReport, image: str) -> str:
+    """Карточка локации: место, величины, картинка, провайдер, данные и атрибуция (FR-32)."""
+    meta = item.meta
+    entry = item.entry
+    title = f"### {item.rank_text}. {item.name} (`{item.location_id}`)"
+    if entry.rank is None:
+        title = f"### {item.name} (`{item.location_id}`) — вне рейтинга"
+    lines = [title, "", *_location_facts(item), ""]
+    if image:
+        lines.extend((f"![График: {item.name}]({image})", ""))
+    lines.append(f"#### Сутки окна ({meta.timezone})")
+    lines.append("")
+    lines.append(day_table(item.daily))
+    return "\n".join(lines)
+
+
+def _location_facts(item: LocationReport) -> list[str]:
+    """Список подробностей локации: по одному факту в пункте (FR-32)."""
+    meta, entry = item.meta, item.entry
+    lines = [_bullet("Место", "вне рейтинга" if entry.rank is None else str(entry.rank))]
+    if entry.h_ice_start_m is not None:
+        lines.append(_bullet("Лёд сегодня", cm_text(entry.h_ice_start_m)))
+    if entry.target_time is None:
+        lines.append(_bullet("Целевой момент", f"нет данных ({DASH})"))
+    else:
+        lines.append(_bullet("Целевой момент", item.target_text))
+        ice = f"{cm_text(entry.h_ice_m)} ({_delta_text(entry.dh_24h_m)})"
+        lines.append(_bullet("Лёд в целевой момент", ice))
+        snow = f"{cm_text(entry.h_snow_m)}, масса {entry.m_snow_kg_m2:.2f} кг/м²"
+        lines.append(_bullet("Снег", snow))
+        corridor = item.corridor_text
+        if corridor:
+            lines.append(_bullet("Коридор эмпирических методов", corridor))
+    if meta.provider_id or meta.point:
+        provider = meta.provider_id or meta.provider_type
+        kind = "" if meta.provider_type in ("", provider) else f" ({meta.provider_type})"
+        point = f", точка: {meta.point}" if meta.point else ""
+        lines.append(_bullet("Провайдер", f"{provider}{kind}{point}"))
+    if meta.initial_state:
+        lines.append(_bullet("Начальное состояние", meta.initial_state))
+    lines.append(_bullet("Данные", item.data_text))
+    if item.seam_text:
+        seam = item.seam_text.split(": ", 1)[1] + " — стык архива и прогноза"
+        lines.append(_bullet("Стык", seam))
+    if entry.hazards:
+        lines.append(_bullet("Риск-флаги", ", ".join(entry.hazards)))
+    for note in entry.exclusions:
+        lines.append(_bullet("Исключена", f"{note.text} (`{note.code}`)"))
+    for note in entry.warnings:
+        lines.append(_bullet("Предупреждение", f"{note.text} (`{note.code}`)"))
+    if meta.archive_attribution:
+        lines.append(_bullet("Атрибуция архива", meta.archive_attribution))
+    if meta.forecast_attribution:
+        lines.append(_bullet("Атрибуция прогноза", meta.forecast_attribution))
+    return lines
+
+
+def _delta_text(delta_m: float | None) -> str:
+    """Прирост льда за сутки: ``+0.7 см`` / ``-0.3 см``; ``None`` — ряда не хватило."""
+    if delta_m is None:
+        return f"прирост за сутки {DASH}"
+    sign = "+" if delta_m >= 0 else "−"
+    return f"прирост за сутки {sign}{cm_text(abs(delta_m))}"
+
+
+def _pad(cell: str, width: int, right: bool) -> str:
+    """Добить ячейку до ширины столбца: числа — слева пробелы, текст — справа."""
+    return cell.rjust(width) if right else cell.ljust(width)
+
+
+def _cell(value: str) -> str:
+    """Экранировать ячейку: ``|`` и переводы строк ломают таблицу markdown."""
+    return value.replace("|", "\\|").replace("\n", " ")
+
+
+def _bullet(label: str, value: str) -> str:
+    """Список подробностей локации: пункт только с непустым значением."""
+    return f"- **{label}:** {value}"
+
+
+def day_table(days: Sequence[DailyBreakdown]) -> str:
+    """Разбивка по суткам (FR-32, 1.10): лёд, снег, температура и ATDD.
+
+    Пропуск температуры показывается прочерком, а не нулём (P7), а ``Часов``
+    показывает, сколько часов суток было в ряду: ``24`` — сутки полные.
+    """
+    if not days:
+        return f"Данных по суткам нет ({DASH})."
+    header = (
+        "Сутки",
+        "Лёд, см",
+        "Прирост, см",
+        "Снег, см",
+        "Снег, кг/м²",
+        "T мин, °C",
+        "T сред, °C",
+        "T макс, °C",
+        "ATDD, °C·сут",
+        "Часов",
+    )
+    rows = [
+        (
+            day.day.isoformat(),
+            cm_value(day.h_ice_m),
+            DASH if day.dh_m is None else f"{day.dh_m * 100:+.1f}",
+            cm_value(day.h_snow_m),
+            f"{day.m_snow_kg_m2:.2f}",
+            DASH if day.temp_min_c is None else f"{day.temp_min_c:.1f}",
+            DASH if day.temp_avg_c is None else f"{day.temp_avg_c:.1f}",
+            DASH if day.temp_max_c is None else f"{day.temp_max_c:.1f}",
+            f"{day.atdd_c_day:.2f}",
+            f"{day.hours} из 24",
+        )
+        for day in days
+    ]
+    return md_table(header, rows)
+
+
+def _section(title: str, lines: Iterable[str]) -> str:
+    """Раздел-список: заголовок и пункты (разделы 1.10)."""
+    items = tuple(lines)
+    if not items:
+        return ""
+    return "\n".join((f"## {title}", "", *(f"- {line}" for line in items)))
+
+
+def _warning_section(report: Report) -> str:
+    """Раздел «Предупреждения»: FR-39 и риск-флаги локаций (FR-26)."""
+    lines = list(report.warning_lines)
+    lines.extend(
+        f"{item.name}: отмечены риск-флаги (hazards): {', '.join(item.entry.hazards)}"
+        for item in report.locations
+        if item.entry.hazards
+    )
+    return _section("Предупреждения", lines)
+
+
+def _footer(report: Report) -> str:
+    """Подвал отчёта: дисклеймер FR-38, оговорка о коридоре и атрибуция FR-37."""
+    lines = ["---", "", DISCLAIMER]
+    if any(item.corridor is not None for item in report.locations):
+        lines.extend(("", CORRIDOR_NOTE))
+    attributions = (*report.archive_attributions, *report.forecast_attributions)
+    if attributions:
+        lines.extend(("", "**Источники данных (FR-37):**", ""))
+        lines.extend(f"- {text}" for text in attributions)
+    return "\n".join(lines)

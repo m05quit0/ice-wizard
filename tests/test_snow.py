@@ -13,17 +13,17 @@ from itertools import pairwise
 from typing import Any
 
 import pytest
-from iceradar.models import PrecipType
-from iceradar.models.base import Forcing, IceState
-from iceradar.snow import (
+from icewizard.models import PrecipType
+from icewizard.models.base import Forcing, IceState
+from icewizard.snow import (
     DEFAULT_DENSITY_MAX_KG_M3,
     DEFAULT_DENSITY_NEW_KG_M3,
     SnowColumn,
     SnowCover,
     SnowParams,
 )
-from iceradar.state import integrate
-from iceradar.units import SECONDS_PER_HOUR
+from icewizard.state import integrate
+from icewizard.units import SECONDS_PER_HOUR
 
 HOUR = SECONDS_PER_HOUR
 TAU_S = 120.0 * HOUR

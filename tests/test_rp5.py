@@ -20,8 +20,8 @@ from typing import cast
 import pytest
 import requests
 import yaml
-from iceradar.config import ConfigError, parse_config, tz_database_available
-from iceradar.providers import (
+from icewizard.config import ConfigError, parse_config, tz_database_available
+from icewizard.providers import (
     PROVIDER_REGISTRY,
     NoDataError,
     PrecipType,
@@ -35,10 +35,10 @@ from iceradar.providers import (
 )
 
 #: Правило объединения видов осадков часа — общее для архивных источников, живёт рядом с
-#: :class:`~iceradar.providers.base.PrecipType` (его использует и noaa-isd).
-from iceradar.providers.base import combine_precip_types
-from iceradar.providers.http import Fetcher
-from iceradar.providers.rp5 import (
+#: :class:`~icewizard.providers.base.PrecipType` (его использует и noaa-isd).
+from icewizard.providers.base import combine_precip_types
+from icewizard.providers.http import Fetcher
+from icewizard.providers.rp5 import (
     PROVIDER_TYPE,
     Rp5Forecast,
     Rp5Observation,
