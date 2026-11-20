@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -323,6 +324,42 @@ def test_percent_out_of_range_is_error() -> None:
     hourly = cast("dict[str, Any]", payload["hourly"])
     hourly["cloud_cover"][0] = 150
     with pytest.raises(ProviderError, match="cloud_cover"):
+        parse_hourly(payload)
+
+
+def test_impossible_optional_value_becomes_gap(caplog: pytest.LogCaptureFixture) -> None:
+    """Невозможная необязательная величина — пропуск часа, а не потеря локации (FR-07, P7).
+
+    Живой случай 2026-11-20: Open-Meteo вернул ``shortwave_radiation = -1.0`` на 2026-11-23
+    18:00 UTC трём точкам из девяти, и строгая проверка диапазона убирала эти водоёмы из отчёта
+    целиком — хотя радиация необязательна (FR-07) и в рабочем конфиге выключена (``melt.solar``).
+    О пропущенной величине сказано в логе: молчаливой подмены значений нет (P7, FR-33).
+    """
+    payload = _archive_payload()
+    hourly = cast("dict[str, Any]", payload["hourly"])
+    hours = len(hourly["time"])
+    hourly["shortwave_radiation"][0] = -1.0
+    hourly["relative_humidity_2m"][0] = 150
+    with caplog.at_level(logging.WARNING, logger="icewizard.providers.open_meteo"):
+        points = parse_hourly(payload)
+    assert len(points) == hours, "часы с невозможной необязательной величиной не теряются"
+    assert points[0].shortwave_w_m2 is None
+    assert points[0].humidity_fraction is None
+    assert points[1].shortwave_w_m2 == pytest.approx(0.0), "соседние часы не задеты"
+    assert points[1].humidity_fraction == pytest.approx(0.95)
+    assert "shortwave_radiation" in caplog.text
+    assert "relative_humidity_2m" in caplog.text
+
+
+def test_impossible_required_value_is_still_an_error() -> None:
+    """У обязательных колонок FR-07 правило прежнее: невозможная величина — сбой разбора.
+
+    Иначе ветер способен тихо стать пропуском, и модель посчитает день по неполной погоде.
+    """
+    payload = _archive_payload()
+    hourly = cast("dict[str, Any]", payload["hourly"])
+    hourly["wind_speed_10m"][0] = -1.0
+    with pytest.raises(SeriesError, match="wind_ms"):
         parse_hourly(payload)
 
 

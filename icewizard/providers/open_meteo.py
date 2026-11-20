@@ -15,6 +15,13 @@
 (доля 0…1 — внутри ряда), ``precipitation``/``rain``/``showers`` — в мм (≡ кг/м²),
 ``snow_depth`` — в метрах. Пустое значение (``null``) остаётся пропуском, а не нулём (P7).
 
+Невозможное значение **необязательной** колонки (FR-07) — тоже пропуск, а не сбой локации:
+2026-11-20 Open-Meteo вернул ``shortwave_radiation = -1.0`` на 2026-11-23 18:00 UTC сразу трём
+точкам из девяти, и строгая проверка диапазона уносила эти водоёмы из отчёта целиком — хотя
+радиация необязательна и в рабочем конфиге выключена (``melt.solar: false``). Такие величины
+(``relative_humidity_2m``, ``shortwave_radiation``) отдают пропуск и предупреждение в лог, а
+колонки состава FR-07 остаются строгими: без них час не описать, и неверная величина — сбой.
+
 Твёрдые осадки приходят уже пересчитанными на воду: проверено, что
 ``precipitation = rain + showers + вода-снега`` (без расхождений на дождливом периоде,
 2026-11-06). Поэтому масса снега не домысливается, а считается как остаток
@@ -32,6 +39,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, cast
@@ -51,6 +59,8 @@ from .base import (
     to_utc,
 )
 from .http import DEFAULT_RETRIES, DEFAULT_TIMEOUT_S, DEFAULT_USER_AGENT, Fetcher
+
+logger = logging.getLogger(__name__)
 
 #: Строка ``providers[].type`` для этого источника (ключ в реестре провайдеров).
 PROVIDER_TYPE = "open-meteo"
@@ -87,6 +97,7 @@ REQUIRED_VARIABLES: tuple[str, ...] = (
 #: Необязательные величины (FR-07): берутся, если источник их отдал, иначе остаются пропуском.
 #: ``rain``/``showers`` задают вид осадков и долю твёрдых в них: без них тип часа остаётся
 #: «неизвестно», а масса снега — пустой, потому что пропорцию домысливать нельзя (P7).
+#: Невозможное значение такой колонки — тоже пропуск, а не сбой локации (:func:`_optional_gap`).
 OPTIONAL_VARIABLES: tuple[str, ...] = (
     "rain",
     "showers",
@@ -144,13 +155,42 @@ def _column(hourly: Mapping[str, Any], key: str, index: int) -> float | None:
 
 
 def _fraction(value: float | None, name: str) -> float | None:
-    """Проценты источника → доля 0…1 (FR-06); выход за диапазон — ошибка разбора."""
+    """Проценты источника → доля 0…1 (FR-06); выход за диапазон — ошибка разбора.
+
+    Так читаются проценты **обязательной** колонки (облачность): в составе FR-07 невозможная
+    величина означает испорченный ответ, а не пропуск. У необязательных колонок правило другое —
+    :func:`_optional_gap`.
+    """
     if value is None:
         return None
     fraction = value / PERCENT
     if not 0.0 <= fraction <= 1.0:
         raise ProviderError(f"{name} = {value!r} вне диапазона 0…100 %: ожидались проценты")
     return fraction
+
+
+def _optional_gap(
+    value: float | None, key: str, stamp: str, *, low: float, high: float | None = None
+) -> float | None:
+    """Невозможное значение необязательной колонки — пропуск часа, а не сбой локации (FR-07, P7).
+
+    Источник умеет отдавать неверную величину в отдельном часе: 2026-11-20 Open-Meteo вернул
+    ``shortwave_radiation = -1.0`` на 2026-11-23 18:00 UTC трём точкам из девяти, и строгая
+    проверка диапазона выбрасывала целые локации из отчёта. Величина необязательна (FR-07) и в
+    рабочем конфиге выключена (``melt.solar: false``), поэтому час остаётся без неё, а причина
+    уходит в лог: молчаливой подмены значений нет (P7, FR-33). ``high=None`` — сверху не ограничено.
+    """
+    if value is None:
+        return value
+    if value < low or (high is not None and value > high):
+        logger.warning(
+            "Open-Meteo: %s = %r в %s — значение невозможно, час остаётся без величины (FR-07)",
+            key,
+            value,
+            stamp,
+        )
+        return None
+    return value
 
 
 def combine_precipitation(
@@ -181,7 +221,11 @@ def combine_precipitation(
 
 
 def parse_hourly(payload: Mapping[str, Any]) -> tuple[HourlyPoint, ...]:
-    """Собрать часовой ряд в СИ и UTC из JSON-ответа Open-Meteo (FR-06, FR-07, P7)."""
+    """Собрать часовой ряд в СИ и UTC из JSON-ответа Open-Meteo (FR-06, FR-07, P7).
+
+    Невозможное значение обязательной колонки — ошибка разбора, невозможное значение
+    необязательной — пропуск часа с предупреждением в логе (:func:`_optional_gap`).
+    """
     _raise_on_error(payload)
     hourly = payload.get("hourly")
     if not isinstance(hourly, Mapping):
@@ -212,6 +256,13 @@ def parse_hourly(payload: Mapping[str, Any]) -> tuple[HourlyPoint, ...]:
             _column(hourly, "rain", index),
             _column(hourly, "showers", index),
         )
+        humidity = _optional_gap(
+            _column(hourly, "relative_humidity_2m", index),
+            "relative_humidity_2m",
+            stamp,
+            low=0.0,
+            high=PERCENT,
+        )
         points.append(
             HourlyPoint(
                 time_utc=parse_time(stamp),
@@ -222,11 +273,14 @@ def parse_hourly(payload: Mapping[str, Any]) -> tuple[HourlyPoint, ...]:
                 precip_type=precip_type,
                 snow_depth_m=_column(hourly, "snow_depth", index),
                 snowfall_kg_m2=snowfall,
-                humidity_fraction=_fraction(
-                    _column(hourly, "relative_humidity_2m", index), "relative_humidity_2m"
-                ),
+                humidity_fraction=_fraction(humidity, "relative_humidity_2m"),
                 pressure_hpa=_column(hourly, "surface_pressure", index),
-                shortwave_w_m2=_column(hourly, "shortwave_radiation", index),
+                shortwave_w_m2=_optional_gap(
+                    _column(hourly, "shortwave_radiation", index),
+                    "shortwave_radiation",
+                    stamp,
+                    low=0.0,
+                ),
             )
         )
     return tuple(points)
