@@ -48,6 +48,7 @@ from icewizard.report import (
     FILE_FORMATS,
     RENDERERS,
     SHORT_REASONS,
+    DroppedLocation,
     LocationMeta,
     LocationReport,
     ModelCorridor,
@@ -319,6 +320,41 @@ def test_report_warning_lines_are_named() -> None:
     assert report.warning_lines == (
         f"Озеро Сенеж: лёд {m_to_cm(entry.h_ice_m):.1f} см ниже комфорта 20.0 см",
     )
+
+
+def test_report_dropped_lines_name_location_and_reason() -> None:
+    """Локация без данных названа именем, идентификатором и причиной (FR-32, FR-35).
+
+    Строки у неё нет — сверять причину не с чем, поэтому идентификатор идёт рядом с
+    именем, как в сбое консоли (ICE-83). Раздела нет, если выпавших нет вовсе: пустой
+    раздел читался бы как «кто-то пропал, но неизвестно кто» (P7).
+    """
+    gone = DroppedLocation("gone", "Озеро Пропавшее", "станция не отдала наблюдений")
+    report = replace(_single(), dropped=(gone,))
+    assert report.dropped_lines == ("Озеро Пропавшее (gone) — станция не отдала наблюдений",)
+    text = render_markdown(report)
+    assert "## НЕ ВОШЛИ В ОТЧЁТ" in text
+    assert "- Озеро Пропавшее (gone) — станция не отдала наблюдений" in text
+    assert report_dict(report)["dropped"] == [
+        {
+            "location_id": "gone",
+            "name": "Озеро Пропавшее",
+            "message": "станция не отдала наблюдений",
+        }
+    ]
+    assert _single().dropped == ()
+    assert "НЕ ВОШЛИ В ОТЧЁТ" not in render_markdown(_single())
+    assert report_dict(_single())["dropped"] == []
+
+
+def test_report_rejects_dropped_row_that_is_present() -> None:
+    """Локация не бывает сразу строкой отчёта и выпавшей: ошибка сборки, а не печать (P7)."""
+    report = _single()
+    with pytest.raises(ReportError, match="среди выпавших"):
+        replace(
+            report,
+            dropped=(DroppedLocation("senezh", "Озеро Сенеж", "источник молчит"),),
+        )
 
 
 def test_report_rejects_broken_order() -> None:

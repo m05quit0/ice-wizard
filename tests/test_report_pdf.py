@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from icewizard.ranking import RankingInput, RankingThresholds, rank_locations
 from icewizard.report import (
     CORRIDOR_NOTE,
     DISCLAIMER,
+    DroppedLocation,
     LocationMeta,
     LocationReport,
     Report,
@@ -178,11 +180,17 @@ def _presets(case: _Case) -> dict[str, StateSeries]:
     }
 
 
-def _report(*, places: int = 3, corridor: bool = True) -> Report:
+def _report(
+    *,
+    places: int = 3,
+    corridor: bool = True,
+    dropped: Sequence[DroppedLocation] = (),
+) -> Report:
     """Отчёт по нескольким локациям — так же, как его собирает конвейер (шаги 6 и 7).
 
     ``places`` берёт первые локации списка :data:`PLACES`, поэтому и короткий, и
     «длинный» отчёт собираются одним и тем же кодом: разница только в числе водоёмов.
+    ``dropped`` — локации, по которым прогон не состоялся (ICE-83): строки у них нет.
     """
     cases: list[_Case] = []
     for index, (location_id, name) in enumerate(PLACES[:places]):
@@ -217,6 +225,7 @@ def _report(*, places: int = 3, corridor: bool = True) -> Report:
         thresholds=RankingThresholds(),
         details=details,
         model_params={"h_bulk_w_m2k": 2.0},
+        dropped=dropped,
     )
 
 
@@ -356,6 +365,24 @@ def test_pages_hold_the_same_report_as_markdown() -> None:
     assert headings
     for heading in headings:
         assert heading in text
+
+
+def test_pdf_prints_locations_that_did_not_get_data() -> None:
+    """Выпавшая локация названа и на странице: PDF печатает тот же отчёт, что ``md`` (FR-32).
+
+    Страница режется переносами, поэтому фраза сравнивается без пробелов: слова
+    остаются целыми, а где именно строка переломилась — дело вёрстки.
+    """
+    report = _report(
+        places=1,
+        dropped=(DroppedLocation("gone", "Озеро Пропавшее", "станция не отдала наблюдений"),),
+    )
+    text = stream_text(render_pdf(report))
+    assert "НЕ ВОШЛИ В ОТЧЁТ" in text
+    squashed = "".join(text.split())
+    assert "ОзероПропавшее(gone)—станциянеотдаланаблюдений" in squashed
+    # В обычном отчёте раздела нет: пустой список выпавших печатать нечего (P7).
+    assert "НЕ ВОШЛИ В ОТЧЁТ" not in stream_text(render_pdf(_report(places=1)))
 
 
 def test_table_separator_is_not_printed_as_data() -> None:

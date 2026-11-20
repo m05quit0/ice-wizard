@@ -12,6 +12,10 @@
 рейтинг дважды, таблицей и картинкой, значит заставлять читателя сверять две
 записи одного и того же. Таблица осталась у текстовых каналов (консоль, ``csv``,
 ``json`` — FR-27), а числа каждой локации — в её карточке ниже (FR-32).
+
+Раздел «НЕ ВОШЛИ В ОТЧЁТ» называет локации, по которым прогон не состоялся
+(ICE-83): строки у них нет, и без этой секции пропажа водоёма читалась бы как
+«его и не было» (FR-32, FR-35).
 """
 
 from __future__ import annotations
@@ -96,6 +100,9 @@ def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) 
     excluded = _section("ИСКЛЮЧЕНЫ", report.exclusion_lines)
     if excluded:
         blocks.append(excluded)
+    dropped = _section("НЕ ВОШЛИ В ОТЧЁТ", report.dropped_lines)
+    if dropped:
+        blocks.append(dropped)
     warnings = _warning_section(report)
     if warnings:
         blocks.append(warnings)

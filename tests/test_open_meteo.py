@@ -351,6 +351,28 @@ def test_impossible_optional_value_becomes_gap(caplog: pytest.LogCaptureFixture)
     assert "relative_humidity_2m" in caplog.text
 
 
+def test_impossible_pressure_becomes_gap(caplog: pytest.LogCaptureFixture) -> None:
+    """Невозможное давление — пропуск часа, а не потеря локации (FR-07, P7, ICE-84).
+
+    ``surface_pressure`` не входит в состав FR-07 и в ядро не идёт, но правило одно
+    для всех необязательных колонок: величине, которой нельзя верить, в ряду места
+    нет — как у радиации, — а часы при этом не теряются.
+    """
+    payload = _archive_payload()
+    hourly = cast("dict[str, Any]", payload["hourly"])
+    hours = len(hourly["time"])
+    hourly["surface_pressure"][0] = -1.0
+    hourly["surface_pressure"][1] = 2000.0
+    with caplog.at_level(logging.WARNING, logger="icewizard.providers.open_meteo"):
+        points = parse_hourly(payload)
+    clean = parse_hourly(_archive_payload())
+    assert len(points) == hours, "часы с невозможным давлением не теряются"
+    assert points[0].pressure_hpa is None
+    assert points[1].pressure_hpa is None
+    assert points[2].pressure_hpa == clean[2].pressure_hpa, "соседние часы не задеты"
+    assert "surface_pressure" in caplog.text
+
+
 def test_impossible_required_value_is_still_an_error() -> None:
     """У обязательных колонок FR-07 правило прежнее: невозможная величина — сбой разбора.
 

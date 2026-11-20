@@ -2,9 +2,11 @@
 
 Структура повторяет ``md``: шапка прогона (модель, параметры, пороги, целевой
 день), список локаций с паспортом, причинами, величинами и сутками, а также
-дисклеймер FR-38 и атрибуция FR-37. Отличие от ``csv`` — в записанных связях:
-причина исключения приходит вместе с кодом и текстом, а аттрибуции не потеряются
-при добавлении столбца.
+дисклеймер FR-38 и атрибуция FR-37. Рядом с локациями стоит ``dropped`` —
+локации, по которым прогон не состоялся (FR-35, ICE-83): машинному читателю
+пропажа водоёма так же небезразлична, как человеку. Отличие от ``csv`` — в
+записанных связях: причина исключения приходит вместе с кодом и текстом, а
+аттрибуции не потеряются при добавлении столбца.
 
 Байты не фиксируются здесь: кодировку и перевод строки задаёт доставка (ICE-44),
 но текст всегда UTF-8-совместим (``ensure_ascii=False``, NFR-5).
@@ -16,7 +18,14 @@ import json
 from typing import Any
 
 from ..ranking import RankingNote
-from .model import DailyBreakdown, LocationReport, ModelCorridor, Report, iso_moment
+from .model import (
+    DailyBreakdown,
+    DroppedLocation,
+    LocationReport,
+    ModelCorridor,
+    Report,
+    iso_moment,
+)
 from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label, target_day_note
 
 __all__ = ["render_json", "report_dict"]
@@ -39,7 +48,18 @@ def report_dict(report: Report) -> dict[str, Any]:
             "forecast": list(report.forecast_attributions),
         },
         "locations": [_location(item) for item in report.locations],
+        "dropped": [_dropped(item) for item in report.dropped],
     }
+
+
+def _dropped(item: DroppedLocation) -> dict[str, str]:
+    """Локация без данных: имя, идентификатор и причина (FR-32, FR-35, ICE-83).
+
+    Строки отчёта у неё нет, поэтому и величин нет — только то, чем она была
+    задана и почему не посчиталась: веб-странице нужно показать пропажу, а не
+    умолчать о ней.
+    """
+    return {"location_id": item.location_id, "name": item.name, "message": item.message}
 
 
 def _thresholds(report: Report) -> dict[str, float]:

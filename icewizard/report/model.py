@@ -18,7 +18,9 @@
 * коридор эмпирических методов (:class:`ModelCorridor`) — толщина в том же
   целевом моменте, но посчитанная пресетами ``stefan``/``ashton``/``ajne``:
   ряды пресетов считает конвейер, отчёт берёт из них значение целевого часа
-  (ICE-50, решение Q7).
+  (ICE-50, решение Q7);
+* выпавшие локации (:class:`DroppedLocation`) — те, по которым прогон не
+  состоялся: строки у них нет, а причина есть (FR-32, FR-35, ICE-83).
 
 Порядок строк — порядок отчёта 1.10: рейтинг по FR-26, затем исключённые в
 порядке конфигурации (:func:`build_report` переносит его из :class:`Ranking`).
@@ -47,6 +49,7 @@ __all__ = [
     "STATUS_WIDTH",
     "DailyBreakdown",
     "DailyCorridor",
+    "DroppedLocation",
     "LocationMeta",
     "LocationReport",
     "ModelCorridor",
@@ -217,6 +220,33 @@ class ModelCorridor:
 
 
 @dataclass(frozen=True)
+class DroppedLocation:
+    """Локация, по которой прогон не состоялся: строки в отчёте нет, а причина есть (FR-32, FR-35).
+
+    Сбой одной локации не срывает прогон (FR-32): она остаётся без строки и без
+    карточки. Без явного упоминания читатель отчёта не отличил бы «этого водоёма нет
+    в конфиге» от «водоём был, но данных по нему не нашлось», — а разница для
+    решения о выходе на лёд принципиальная. Поэтому причина называется теми же
+    словами, что сбой в консоли (:meth:`RunOutcome.failures_text`), и рядом
+    остаётся идентификатор локации: сверять строку не с чем — карточки у неё нет.
+    """
+
+    location_id: str
+    """Идентификатор локации из конфига (``locations[].id``)."""
+
+    name: str
+    """Название водоёма — так, как оно стояло бы в строке отчёта."""
+
+    message: str
+    """Причина сбоя: ошибка источника или остановка прогона (FR-34, FR-35)."""
+
+    @property
+    def text(self) -> str:
+        """Строка отчёта: ``Сенеж (senezh) — источник не отдал наблюдений``."""
+        return f"{self.name} ({self.location_id}) — {self.message}"
+
+
+@dataclass(frozen=True)
 class LocationReport:
     """Всё, что отчёт знает о локации: результат ранжирования, паспорт и сутки.
 
@@ -324,8 +354,15 @@ class Report:
     model_params: Mapping[str, float] = field(default_factory=dict)
     """Параметры модели из конфига — отчёт обязан их назвать (FR-32)."""
 
+    dropped: tuple[DroppedLocation, ...] = ()
+    """Локации, по которым прогон не состоялся, в порядке конфигурации (FR-32, FR-35).
+
+    Пусто — прогон полный: посчитаны все локации, о которых просил конфиг.
+    """
+
     def __post_init__(self) -> None:
         _check_order(self.locations)
+        _check_dropped(self.locations, self.dropped)
 
     @property
     def ranked(self) -> tuple[LocationReport, ...]:
@@ -356,6 +393,11 @@ class Report:
         return tuple(
             f"{item.name} — {note.text}" for item in self.excluded for note in item.entry.exclusions
         )
+
+    @property
+    def dropped_lines(self) -> tuple[str, ...]:
+        """Строки «имя (id) — причина» по локациям без данных — в порядке конфигурации (FR-35)."""
+        return tuple(item.text for item in self.dropped)
 
     @property
     def step_hours(self) -> float:
@@ -519,6 +561,22 @@ def _check_order(locations: Sequence[LocationReport]) -> None:
     ranked = [item.entry.rank is not None for item in locations]
     if ranked != sorted(ranked, reverse=True):
         raise ReportError("исключённые локации обязаны идти после рейтинга (1.10)")
+
+
+def _check_dropped(locations: Sequence[LocationReport], dropped: Sequence[DroppedLocation]) -> None:
+    """Проверить, что выпавшие локации не стоят ещё и строкой отчёта (FR-32, P7).
+
+    Локация либо посчитана, либо нет — середины нет. Двойная запись означала бы
+    отчёт, который сам себе противоречит: строка с толщиной и рядом «данных нет».
+    Собирает отчёт конвейер (:func:`~icewizard.pipeline.run_pipeline`), но проверка
+    живёт здесь: ошибку сборки надо ловить на сборке, а не в вёрстке (fail fast).
+    """
+    if not dropped:
+        return
+    rows = {item.location_id for item in locations}
+    both = [item.location_id for item in dropped if item.location_id in rows]
+    if both:
+        raise ReportError("локации есть и в отчёте, и среди выпавших: " + ", ".join(both))
 
 
 def _daily_breakdown(
@@ -720,12 +778,16 @@ def build_report(
     thresholds: RankingThresholds,
     details: Mapping[str, LocationReport],
     model_params: Mapping[str, float] | None = None,
+    dropped: Sequence[DroppedLocation] = (),
 ) -> Report:
     """Собрать отчёт: порядок строк берётся из ранжирования (FR-26, 1.10).
 
     ``details`` — подробности по локациям, ключ — ``location_id``. Локации без
     подробностей — ошибка сборки: молча выбросить строку из отчёта нельзя, а
     показать её без паспорта и атрибуции — значит нарушить FR-32 и FR-37.
+    ``dropped`` — локации, по которым прогон не состоялся: строки в отчёте нет,
+    но отчёт обязан назвать её и причину (FR-32, FR-35), потому что иначе пропажа
+    водоёма читается как «его и не было».
     """
     if generated_at.tzinfo is None:
         raise ReportError("момент расчёта обязан быть с временной зоной (NFR-8)")
@@ -740,4 +802,5 @@ def build_report(
         thresholds=thresholds,
         locations=tuple(details[entry.location_id] for entry in ranking.entries),
         model_params=dict(model_params or {}),
+        dropped=tuple(dropped),
     )

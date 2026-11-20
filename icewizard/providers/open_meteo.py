@@ -19,8 +19,9 @@
 2026-11-20 Open-Meteo вернул ``shortwave_radiation = -1.0`` на 2026-11-23 18:00 UTC сразу трём
 точкам из девяти, и строгая проверка диапазона уносила эти водоёмы из отчёта целиком — хотя
 радиация необязательна и в рабочем конфиге выключена (``melt.solar: false``). Такие величины
-(``relative_humidity_2m``, ``shortwave_radiation``) отдают пропуск и предупреждение в лог, а
-колонки состава FR-07 остаются строгими: без них час не описать, и неверная величина — сбой.
+(``relative_humidity_2m``, ``shortwave_radiation``, ``surface_pressure``) отдают пропуск и
+предупреждение в лог, а колонки состава FR-07 остаются строгими: без них час не описать, и
+неверная величина — сбой.
 
 Твёрдые осадки приходят уже пересчитанными на воду: проверено, что
 ``precipitation = rain + showers + вода-снега`` (без расхождений на дождливом периоде,
@@ -108,6 +109,13 @@ OPTIONAL_VARIABLES: tuple[str, ...] = (
 
 #: Облачность и влажность источник отдаёт в процентах; внутренний ряд — доля 0…1 (FR-06).
 PERCENT = 100.0
+
+#: Коридор приземного давления, гПа: пределы поверхности Земли (FR-07, ICE-84).
+#: Ниже 300 гПа не бывает даже на вершине Эвереста (≈337 гПа), выше 1100 гПа на планете
+#: не наблюдалось (рекорд ≈1084 гПа). Давление необязательно, поэтому выход за коридор —
+#: пропуск часа с предупреждением (:func:`_optional_gap`), а не сбой локации.
+PRESSURE_MIN_HPA = 300.0
+PRESSURE_MAX_HPA = 1100.0
 
 #: Предел прогноза API: ``forecast_days`` не больше 16.
 MAX_FORECAST_DAYS = 16
@@ -274,7 +282,13 @@ def parse_hourly(payload: Mapping[str, Any]) -> tuple[HourlyPoint, ...]:
                 snow_depth_m=_column(hourly, "snow_depth", index),
                 snowfall_kg_m2=snowfall,
                 humidity_fraction=_fraction(humidity, "relative_humidity_2m"),
-                pressure_hpa=_column(hourly, "surface_pressure", index),
+                pressure_hpa=_optional_gap(
+                    _column(hourly, "surface_pressure", index),
+                    "surface_pressure",
+                    stamp,
+                    low=PRESSURE_MIN_HPA,
+                    high=PRESSURE_MAX_HPA,
+                ),
                 shortwave_w_m2=_optional_gap(
                     _column(hourly, "shortwave_radiation", index),
                     "shortwave_radiation",

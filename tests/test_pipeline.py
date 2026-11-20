@@ -604,6 +604,14 @@ def test_failed_location_does_not_stop_run() -> None:
     assert (failure.location_id, failure.name) == ("second", "Второе озеро")
     assert "станция не отдала наблюдений" in failure.text()
     assert "Второе озеро (second)" in outcome.failures_text()
+    # Сбой уходит и в отчёт: по нему видно, что водоём не «не посчитан», а потерян (ICE-83).
+    dropped = _report(outcome).dropped
+    assert [(item.location_id, item.name) for item in dropped] == [("second", "Второе озеро")]
+    assert "станция не отдала наблюдений" in dropped[0].message
+    assert "НЕ ВОШЛИ В ОТЧЁТ" in render(_report(outcome), format="md")
+    assert "Второе озеро (second) — станция не отдала наблюдений" in render(
+        _report(outcome), format="md"
+    )
 
 
 def test_no_data_at_all_raises() -> None:

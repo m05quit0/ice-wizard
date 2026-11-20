@@ -26,9 +26,10 @@
   по ним разброс толщины и тем самым меру осторожности, а не один ответ.
 
 Сбой одной локации не срывает прогон: источник может не ответить по одному
-водоёму (FR-32, FR-35) — локация попадает в :attr:`RunOutcome.failures`, остальные
-считаются. Полное отсутствие данных — :class:`PipelineNoDataError` (код возврата 3),
-невозможность расчёта по настройкам — :class:`PipelineError` (код 2).
+водоёму (FR-32, FR-35) — локация попадает в :attr:`RunOutcome.failures` и в отчёт
+(раздел «НЕ ВОШЛИ В ОТЧЁТ», ICE-83), остальные считаются. Полное отсутствие
+данных — :class:`PipelineNoDataError` (код возврата 3), невозможность расчёта по
+настройкам — :class:`PipelineError` (код 2).
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from .providers.base import (
 )
 from .ranking import RankingEntry, RankingInput, RankingThresholds, rank_locations
 from .report import (
+    DroppedLocation,
     LocationMeta,
     LocationReport,
     Report,
@@ -541,7 +543,12 @@ def _assemble(
     failures: Sequence[LocationFailure],
     generated_at: datetime,
 ) -> RunOutcome:
-    """Ранжировать посчитанные локации и собрать отчёт прогона (FR-26, FR-27)."""
+    """Ранжировать посчитанные локации и собрать отчёт прогона (FR-26, FR-27).
+
+    Сбои по локациям уходят в отчёт отдельным списком (:class:`DroppedLocation`),
+    а не остаются только в :attr:`RunOutcome.failures`: отчёт читают без консоли и
+    лога, и пропажа водоёма в нём обязана быть названа (FR-32, FR-35, ICE-83).
+    """
     ranking = rank_locations(
         (item.ranking_input for item in prepared), params=config.ranking_params()
     )
@@ -566,6 +573,7 @@ def _assemble(
         thresholds=_global_thresholds(config),
         details=details,
         model_params=_model_params(config),
+        dropped=[DroppedLocation(item.location_id, item.name, item.message) for item in failures],
     )
     runs = tuple(
         LocationRun(
