@@ -415,7 +415,9 @@ def test_run_writes_chart_images_next_to_markdown(
     assert image.read_bytes().startswith(PNG_SIGNATURE)
     text = written.read_text(encoding="utf-8")
     assert f"![График: Озеро Сенеж](img/{written.stem}/senezh.png)" in text
-    assert f"![Места водоёмов по суткам](img/{written.stem}/ranking.png)" in text
+    # Рейтинг в `md` — картинка мест: отдельной таблицы рядом с ней нет (ICE-80).
+    assert "## Рейтинг" in text and "Лёд сегодня, см" not in text
+    assert f"![Рейтинг: места водоёмов по суткам](img/{written.stem}/ranking.png)" in text
     assert f"картинки: {folder} (2)" in capsys.readouterr().err
 
 

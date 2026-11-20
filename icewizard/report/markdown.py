@@ -6,16 +6,18 @@
 атрибуцию каждого источника (1.10, FR-32, FR-37). Файл пишется в UTF-8 (NFR-5) —
 это забота доставки (ICE-44), здесь только текст.
 
-Картинка мест (ICE-79) стоит отдельным разделом сразу после рейтинга: она
-адресуется зарезервированным ключом, а не ``location_id`` — картинка одна на
-отчёт, — и повторяет ту же таблицу мест, только по суткам окна.
+Рейтинг в ``md`` — картинка мест по суткам (ICE-79, ICE-80): она адресуется
+зарезервированным ключом, а не ``location_id`` — картинка одна на отчёт, — и
+занимает раздел «Рейтинг» целиком. Отдельной таблицы мест в файле нет: печатать
+рейтинг дважды, таблицей и картинкой, значит заставлять читателя сверять две
+записи одного и того же. Таблица осталась у текстовых каналов (консоль, ``csv``,
+``json`` — FR-27), а числа каждой локации — в её карточке ниже (FR-32).
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
-from .console import day_days, day_labels
 from .model import (
     DASH,
     DailyBreakdown,
@@ -28,7 +30,7 @@ from .model import (
     thresholds_line,
 )
 from .ranking_chart import RANKING_IMAGE_KEY
-from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label
+from .texts import CORRIDOR_NOTE, DISCLAIMER
 
 __all__ = ["day_table", "md_table", "render_markdown"]
 
@@ -75,7 +77,7 @@ def _line(
 
 
 def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) -> str:
-    """Полный ``md``-отчёт: шапка, рейтинг, места по суткам, подробности и подвал.
+    """Полный ``md``-отчёт: шапка, рейтинг, подробности и подвал.
 
     ``images`` — картинки-спутники: ``location_id`` → путь относительно самого
     ``md`` (ICE-73), а картинка мест — по зарезервированному ключу (ICE-79). Путь
@@ -84,10 +86,10 @@ def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) 
     отчётом в подкаталоге ``img``.
     """
     links = images or {}
-    blocks = [_title(report), _rating(report)]
-    ranking = _ranking_image(links)
-    if ranking:
-        blocks.append(ranking)
+    blocks = [_title(report)]
+    rating = _rating(links)
+    if rating:
+        blocks.append(rating)
     details = _details(report, links)
     if details:
         blocks.append(details)
@@ -137,47 +139,23 @@ def _common_initial_state(report: Report) -> str:
     return states.pop() if len(states) == 1 else ""
 
 
-def _rating(report: Report) -> str:
-    """Раздел «Рейтинг»: та же таблица, что в консоли, но в markdown (1.10, FR-27).
+def _rating(images: Mapping[str, str]) -> str:
+    """Раздел «Рейтинг»: картинка мест по суткам, а не таблица (ICE-80, FR-27).
 
-    «Лёд сегодня» — толщина на конец архива, ``+N`` — на конец N-х суток окна
-    (пример 1.10). Единицы стоят в заголовках: в таблице markdown ячейки короче.
-    """
-    days = day_days(report)
-    header = ("#", "Водоём", "Лёд сегодня, см", *day_labels(days), "Снег, см", "Статус")
-    rows: list[tuple[str, ...]] = []
-    for item in report.locations:
-        entry = item.entry
-        known = entry.target_time is not None
-        cells = tuple(
-            DASH if value is None else cm_value(value)
-            for value in (entry.ice_on(day) for day in days)
-        )
-        rows.append(
-            (
-                item.rank_text,
-                item.name,
-                DASH if entry.h_ice_start_m is None else cm_value(entry.h_ice_start_m),
-                *((DASH,) * len(days) if not known else cells),
-                cm_value(entry.h_snow_m) if known else DASH,
-                status_label(entry),
-            )
-        )
-    return "\n".join(("## Рейтинг", "", md_table(header, rows)))
-
-
-def _ranking_image(images: Mapping[str, str]) -> str:
-    """Раздел «Места по суткам»: картинка таблицы мест (ICE-79).
+    Рейтинг в ``md`` — это она и есть (ICE-79): отдельной таблицы мест в файле
+    нет, чтобы один и тот же рейтинг не печатался дважды; таблица осталась у
+    текстовых каналов (консоль, ``csv``, ``json``), а числа локации — в её
+    карточке ниже (FR-32).
 
     Картинка одна на отчёт, поэтому её ссылка адресуется зарезервированным ключом
     (:data:`~icewizard.report.ranking_chart.RANKING_IMAGE_KEY`), а не
-    ``location_id``. Раздел идёт сразу за рейтингом: картинка — та же таблица
-    мест, только по суткам окна, и читается вместе с ней (Q19).
+    ``location_id``. Раздела нет, если картинки нет (суток нет ни у одной
+    локации): пустая таблица сказала бы «мест нет» вместо «данных нет» (P7).
     """
     link = images.get(RANKING_IMAGE_KEY, "")
     if not link:
         return ""
-    return "\n".join(("## Места по суткам", "", f"![Места водоёмов по суткам]({link})"))
+    return "\n".join(("## Рейтинг", "", f"![Рейтинг: места водоёмов по суткам]({link})"))
 
 
 def _details(report: Report, images: Mapping[str, str]) -> str:

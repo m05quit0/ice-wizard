@@ -760,12 +760,13 @@ def test_markdown_carries_details_and_sources() -> None:
     assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text
     assert f"- **Начальное состояние:** {INITIAL}" in text
     assert "- **Параметры модели:** h_bulk_w_m2k = 2" in text
-    assert "## Рейтинг" in text
+    # Рейтинг в `md` — картинка мест (ICE-80), а не таблица: таблицы мест в тексте
+    # нет, а числа локации стоят в её карточке ниже.
+    assert "## Рейтинг" not in text and "Лёд сегодня, см" not in text
     assert "## Водоёмы" in text
     assert "### 1. Озеро Сенеж (`senezh`)" in text
     # Сутки — окна целиком (архив и прогноз), шкала — пояс локации (ICE-73).
     assert f"#### Сутки окна ({MOSCOW})" in text
-    assert "Лёд сегодня, см" in text
     assert "Сутки | Лёд, см" in text  # шапка суточной таблицы несёт единицы
     assert "T макс, °C" in text
     assert "| 2025-01-01" in text and "| 2025-01-05" in text and "| 2025-01-06" in text
@@ -793,27 +794,51 @@ def test_markdown_links_chart_images() -> None:
     assert "![" not in render(report, format="json")
 
 
-def test_markdown_shows_ranking_image_after_the_table_of_places() -> None:
-    """Раздел «Места по суткам» стоит сразу за рейтингом и ссылается на ``ranking.png``.
+def test_markdown_rating_is_the_image_of_places() -> None:
+    """«Рейтинг» в ``md`` — картинка мест по суткам, а не таблица (ICE-80, FR-27).
 
-    Картинка мест адресуется зарезервированным ключом ``ranking`` (ICE-79): своего
-    ``location_id`` у неё нет, а имя файла постоянное. Раздел читается вместе с
-    рейтингом — та же таблица мест, только по суткам окна (Q19), поэтому порядок
-    разделов проверяется, а не только наличие строки.
+    Рейтинг в файле печатается один раз — картинкой; таблицы мест рядом с ней нет
+    (её величины остались в карточке локации и у текстовых каналов). Картинка
+    адресуется зарезервированным ключом ``ranking`` (ICE-79): своего
+    ``location_id`` у неё нет, а имя файла постоянное. Картинки нет — раздела нет:
+    пустая таблица сказала бы «мест нет» вместо «данных нет» (P7).
     """
     report = _single()
     stem = f"img/ice-wizard-{report.generated_at.date().isoformat()}"
     link = f"{stem}/ranking.png"
     text = render_markdown(report, images={RANKING_IMAGE_KEY: link})
-    assert "## Места по суткам" in text
-    assert f"![Места водоёмов по суткам]({link})" in text
+    assert "## Рейтинг" in text
+    assert f"![Рейтинг: места водоёмов по суткам]({link})" in text
+    assert "Лёд сегодня, см" not in text  # таблицы мест в `md` больше нет
     # Ключ локации раздел не открывает: у картинки мест свой ключ, а не ``location_id``.
     own = render_markdown(report, images={"senezh": f"{stem}/senezh.png"})
-    assert "## Места по суткам" not in own
-    assert "## Места по суткам" not in render_markdown(report)
-    assert text.index("## Рейтинг") < text.index("## Места по суткам") < text.index("## Водоёмы")
+    assert "## Рейтинг" not in own
+    assert "## Рейтинг" not in render_markdown(report)
+    assert text.index("## Рейтинг") < text.index("## Водоёмы")
     # Локация без картинки по-прежнему получает свой раздел, без ссылки (P7).
     assert "### 1. Озеро Сенеж (`senezh`)" in text
+
+
+def test_rating_table_stays_in_text_channels() -> None:
+    """Таблица рейтинга осталась там, где картинки нет: консоль, ``csv``, ``json`` (ICE-80).
+
+    Рейтинг печатается дважды только там, где рядом с ним стоит картинка, — и там
+    он теперь один, картинка мест. Машинные и текстовые каналы другое дело: их
+    читает не глаз, а сверка, и таблица FR-27 остаётся у них единственной записью
+    тех же величин.
+    """
+    report = _report([_Case(), _Case(location_id="second", name="Озеро Второе")])
+    assert len(report.locations) == 2
+
+    console = render_console(report)
+    assert "Лёд сегодня" in console and "Снег" in console
+
+    rows = list(csv.reader(io.StringIO(render_csv(report))))
+    assert tuple(rows[0][:3]) == ("location_id", "name", "rank")
+    assert len(rows) == 3  # шапка и строка на локацию
+
+    payload = json.loads(render_json(report))
+    assert {item["name"] for item in payload["locations"]} == {"Озеро Сенеж", "Озеро Второе"}
 
 
 def test_csv_has_columns_and_si_values() -> None:
@@ -1001,7 +1026,9 @@ def test_report_without_locations_keeps_disclaimer() -> None:
     assert DISCLAIMER in console
 
     markdown = render_markdown(report)
-    assert "## Рейтинг" in markdown and "## Водоёмы" not in markdown
+    # Раздела рейтинга нет: таблицы в `md` больше нет, а картинка мест не рисуется
+    # без суток (ICE-80, P7) — отчёт без локаций не выдумывает пустую таблицу.
+    assert "## Рейтинг" not in markdown and "## Водоёмы" not in markdown
     assert DISCLAIMER in markdown
 
     assert all_days(report) == ()

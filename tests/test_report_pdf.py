@@ -418,24 +418,25 @@ def test_chart_labels_are_not_printed_dashed() -> None:
     assert letters == 0  # а букв под унаследованным узором нет ни одной
 
 
-def test_ranking_image_is_drawn_where_markdown_links_it() -> None:
-    """Таблица мест приходит в PDF разделом «Места по суткам», а не подписью (ICE-79, FR-30).
+def test_rating_image_is_drawn_where_markdown_links_it() -> None:
+    """Рейтинг приходит в PDF картинкой мест, разделом «Рейтинг» (ICE-80, FR-30).
 
-    ``md`` ставит ссылку на ``ranking.png`` сразу за рейтингом, а писатель рисует на
-    месте ссылки ту же сцену, что уходит в ``png``: картинок в PDF нет (P2). Сцен
-    ровно столько, сколько ссылок — по одной на водоём и одна на таблицу мест; для
+    ``md`` ставит ссылку на ``ranking.png`` в разделе «Рейтинг», а писатель рисует
+    на месте ссылки ту же сцену, что уходит в ``png``: картинок в PDF нет (P2).
+    Сцен ровно столько, сколько ссылок — по одной на водоём и одна на рейтинг; для
     готового графика подписи-заглушки не бывает, иначе читатель видел бы имя файла
-    вместо таблицы.
+    вместо таблицы. Таблицы мест в PDF нет: рейтинг печатается один раз.
     """
     report = _report(places=2)
     assert build_ranking_chart(report) is not None
     data = render_pdf(report)
     body = b"\n".join(_unpacked(data))
     assert RANKING_IMAGE_NAME.encode("ascii") not in body  # ссылка стала графикой
-    assert len(_SCENE.findall(body)) == len(report.locations) + 1  # водоёмы и таблица мест
+    assert len(_SCENE.findall(body)) == len(report.locations) + 1  # водоёмы и рейтинг
     text = stream_text(data)
-    assert "Места по суткам" in text  # заголовок раздела ``md`` напечатан
-    assert "Места водоёмов по суткам" not in text  # а подписи вместо графика нет
+    assert "Рейтинг" in text  # заголовок раздела ``md`` напечатан
+    assert "Рейтинг: места водоёмов по суткам" not in text  # а подписи вместо графика нет
+    assert "Лёд сегодня, см" not in text  # и таблицы мест рядом с картинкой нет
 
 
 def test_ranking_scene_is_the_one_the_png_gets() -> None:
