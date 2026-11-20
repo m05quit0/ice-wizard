@@ -42,6 +42,14 @@ from .model import (
     thresholds_line,
 )
 from .pdf import render_pdf
+from .ranking_chart import (
+    RANKING_IMAGE_KEY,
+    RANKING_IMAGE_NAME,
+    RankingChart,
+    RankingRow,
+    build_ranking_chart,
+    ranking_png,
+)
 from .texts import (
     CHART_NOTE,
     CORRIDOR_NOTE,
@@ -74,6 +82,8 @@ __all__ = [
     "DEFAULT_FORMAT",
     "DISCLAIMER",
     "FILE_FORMATS",
+    "RANKING_IMAGE_KEY",
+    "RANKING_IMAGE_NAME",
     "RENDERERS",
     "SHORT_REASONS",
     "Chart",
@@ -84,10 +94,13 @@ __all__ = [
     "ModelCorridor",
     "Report",
     "ReportError",
+    "RankingChart",
+    "RankingRow",
     "Track",
     "as_local",
     "build_chart",
     "build_location_report",
+    "build_ranking_chart",
     "build_report",
     "chart_name",
     "chart_png",
@@ -97,6 +110,7 @@ __all__ = [
     "iso_moment",
     "moment_pair",
     "number_text",
+    "ranking_png",
     "render",
     "render_console",
     "render_csv",

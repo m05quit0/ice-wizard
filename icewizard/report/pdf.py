@@ -38,9 +38,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import font as stroke_font
-from .chart import Chart, build_chart, chart_name
+from .chart import build_chart, chart_name
 from .markdown import render_markdown
 from .model import Report, moment_pair
+from .ranking_chart import RANKING_IMAGE_KEY, RANKING_IMAGE_NAME, build_ranking_chart
 from .raster import Band, Color, Line, Polygon, Primitive, Rect, Scene, Text
 from .texts import CORRIDOR_NOTE, DISCLAIMER
 from .truetype import EmbeddedFont, load_font, subset
@@ -202,16 +203,26 @@ def _path_ops(points: Sequence[tuple[float, float]], color: Color, *, fill: bool
 
 
 def _text_ops(prim: Text) -> str:
-    """Подпись графика: тот же штриховой шрифт, что в ``png`` (:mod:`icewizard.report.font`)."""
+    """Подпись графика: тот же штриховой шрифт, что в ``png`` (:mod:`icewizard.report.font`).
+
+    Толщина и узор ставятся здесь, а не наследуются от предыдущей фигуры: ``d`` и
+    ``w`` — состояние потока, общее для всех штрихов после них. Без сброса узора
+    подпись, нарисованная после пунктирной линии (ноль градусов, пороги, стык),
+    печаталась пунктиром: буква выходила наполовину неотпечатанной, «как будто
+    чернила кончились» — при том что в ``png`` та же подпись была целой (там холст
+    получает узор вместе с каждой линией, :meth:`icewizard.report.raster.Canvas.line`).
+    """
     width = prim.size if prim.size > 1 else 1
     parts: list[str] = []
     for x0, y0, x1, y1 in stroke_font.layout(
         prim.text, prim.x, prim.y, size=prim.size, align=prim.align, valign=prim.valign
     ):
         parts.append(
-            f"{width} w {_rgb(prim.color)} RG {_num(x0)} {_num(y0)} m {_num(x1)} {_num(y1)} l S"
+            f"{_rgb(prim.color)} RG {_num(x0)} {_num(y0)} m {_num(x1)} {_num(y1)} l S"
         )
-    return "\n".join(parts) + ("\n" if parts else "")
+    if not parts:
+        return ""
+    return f"{width} w [] 0 d\n" + "\n".join(parts) + "\n"
 
 
 class _Flow:
@@ -428,33 +439,40 @@ def _needed(text: str) -> str:
     return "".join(sorted({char for char in text if char.isprintable()})) + EXTRA_CHARS
 
 
-def _images(report: Report, scenes: Mapping[str, Chart]) -> dict[str, str]:
-    """Ссылки на графики для ``md``: ``location_id`` → имя картинки (ICE-73).
+def _images(report: Report, scenes: Mapping[str, Scene]) -> dict[str, str]:
+    """Ссылки на картинки для ``md``: ``location_id`` → имя файла (ICE-73, ICE-79).
 
-    Ссылка ставится только там, где график есть: у локации без суток с данными
+    Ссылка ставится только там, где картинка есть: у локации без суток с данными
     пустой оси не рисуют, и ``md`` молчит о графике (P7) — PDF повторяет это как
-    есть. Имена нужны ещё и затем, чтобы узнать место графика: картинок в PDF нет,
-    графика рисуется векторно там, где ``md`` дал ссылку.
+    есть. Картинка мест одна на отчёт, поэтому её ссылка адресуется зарезервированным
+    ключом (``ranking``), а не ``location_id``. Имена нужны ещё и затем, чтобы
+    узнать место картинки: картинок в PDF нет, сцена рисуется векторно там, где
+    ``md`` дал ссылку.
     """
     images: dict[str, str] = {}
     for item in report.locations:
         name = chart_name(item)
         if name in scenes:
             images[item.location_id] = name
+    if RANKING_IMAGE_NAME in scenes:
+        images[RANKING_IMAGE_KEY] = RANKING_IMAGE_NAME
     return images
 
 
-def _charts(report: Report) -> dict[str, Chart]:
-    """Сцены графиков по имени картинки: локации без данных в картину не попадают."""
-    scenes: dict[str, Chart] = {}
+def _charts(report: Report) -> dict[str, Scene]:
+    """Сцены картинок по имени файла: локации без данных и пустая таблица мест — мимо."""
+    scenes: dict[str, Scene] = {}
     for item in report.locations:
         chart = build_chart(item, model=report.model)
         if chart is not None:
             scenes[chart_name(item)] = chart
+    ranking = build_ranking_chart(report)
+    if ranking is not None:
+        scenes[RANKING_IMAGE_NAME] = ranking
     return scenes
 
 
-def _fill(flow: _Flow, text: str, scenes: Mapping[str, Chart]) -> None:
+def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
     """Разложить текст ``md`` по страницам: заголовки, пункты, таблицы и графики.
 
     Разбор идёт строка за строкой: второго рендера отчёта нет (P2), поэтому разметка
@@ -496,7 +514,7 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Chart]) -> None:
         flow.table(table)
 
 
-def _place_chart(flow: _Flow, scenes: Mapping[str, Chart], alt: str, path: str) -> None:
+def _place_chart(flow: _Flow, scenes: Mapping[str, Scene], alt: str, path: str) -> None:
     """График на месте ссылки; сцены нет — остаётся подпись, а не пустое место (P7).
 
     Ссылки приходят из :func:`_images`, а он ставит их только на готовые графики,

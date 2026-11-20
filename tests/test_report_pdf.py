@@ -43,7 +43,12 @@ from icewizard.report import (
     render_markdown,
     render_pdf,
 )
-from icewizard.report.pdf import PDF_HEADER, page_count, stream_text
+from icewizard.report.pdf import PDF_HEADER, _charts, _images, page_count, stream_text
+from icewizard.report.ranking_chart import (
+    RANKING_IMAGE_KEY,
+    RANKING_IMAGE_NAME,
+    build_ranking_chart,
+)
 from icewizard.report.truetype import SUBSTITUTES, FontError, load_font, subset
 from icewizard.snow import SnowParams
 from icewizard.state import StateSeries, integrate
@@ -74,6 +79,25 @@ _PAGE_BREAK = re.compile(r"стр\. \d+ из \d+")
 
 #: Поток PDF по границам ``stream``/``endstream`` — та же разметка, что у писателя.
 _STREAM = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+
+#: Операторы графики по порядку: узор пунктира ``[5.00 5.00] 0 d`` (``[] 0 d`` — сплошная
+#: линия) или штрих отрезка ``x0 y0 m x1 y1 l S`` — так писатель рисует и линии, и буквы вёрстки.
+_CHART_OP = re.compile(
+    rb"\[(?P<dash>[0-9. ]*)\] 0 d"
+    rb"|(?P<x0>[0-9.\-]+) (?P<y0>[0-9.\-]+) m (?P<x1>[0-9.\-]+) (?P<y1>[0-9.\-]+) l S"
+)
+
+#: Короче этого штриха буква вёрстки графика не бывает: кегль 2 даёт 18 пикселей сцены,
+#: а линии графика идут через всю дорожку — сотни пикселей (``chart.py``).
+_SHORT_STROKE = 100.0
+
+#: Постановка сцены на страницу: ``q <масштаб> 0 0 -<масштаб> <x> <y> cm`` … ``Q``
+#: (``_chart_ops``). По блокам видно и число нарисованных графиков, и масштаб пикселей
+#: сцены: внутри блока координаты — пиксели, уменьшенные ровно в ``масштаб`` раз.
+_SCENE = re.compile(
+    rb"q (?P<scale>[0-9.]+) 0 0 -[0-9.]+ [0-9.]+ [0-9.]+ cm\n(?P<block>.*?)\nQ",
+    re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -352,6 +376,84 @@ def test_charts_are_drawn_as_vectors() -> None:
     assert b"/Image" not in data and b"/XObject" not in data
     assert re.search(rb"q [0-9.]+ 0 0 -[0-9.]+ ", body)  # сцена перевёрнута по y
     assert b" re f" in body  # заливки графика на месте
+
+
+def _dashed_strokes(body: bytes) -> tuple[int, int]:
+    """Пунктирные штрихи файла: сколько их и сколько из них короче буквы (в пикселях сцены).
+
+    Сцена ставится на страницу со своим масштабом, поэтому мерить штрихи можно
+    только в её пикселях: у таблицы мест масштаб втрое меньше, чем у графика
+    водоёма, и тамошний пунктир суток был бы «короче буквы» в пунктах страницы.
+    """
+    dashed = 0
+    letters = 0
+    for scene in _SCENE.finditer(body):
+        scale = float(scene["scale"])
+        dash = b""
+        for found in _CHART_OP.finditer(scene["block"]):
+            if (pattern := found.group("dash")) is not None:
+                dash = pattern.strip()
+                continue
+            if not dash:  # штрих под сплошным узором: линии графика и сброс перед буквами
+                continue
+            dashed += 1
+            x0, y0, x1, y1 = (float(found.group(name)) for name in ("x0", "y0", "x1", "y1"))
+            if max(abs(x1 - x0), abs(y1 - y0)) / scale < _SHORT_STROKE:
+                letters += 1
+    return dashed, letters
+
+
+def test_chart_labels_are_not_printed_dashed() -> None:
+    """Узор ``d`` не наследуется подписями: буквы печатаются сплошными (ICE-78, FR-30).
+
+    ``d`` — состояние потока, а не свойство фигуры: подпись, нарисованная после
+    пунктирной линии (ноль градусов, пороги, стык прогноза), выходила наполовину
+    неотпечатанной — как будто чернила кончились, — хотя в PNG та же подпись была
+    целой. Проверка идёт по готовому файлу: штрихи при непустом узоре обязаны быть
+    линиями графика, а не буквами вёрстки.
+    """
+    body = b"\n".join(_unpacked(render_pdf(_report(places=2))))
+    dashed, letters = _dashed_strokes(body)
+    assert dashed  # пунктир остался пунктиром: стык прогноза на графиках и сутки расчёта
+    assert letters == 0  # а букв под унаследованным узором нет ни одной
+
+
+def test_ranking_image_is_drawn_where_markdown_links_it() -> None:
+    """Таблица мест приходит в PDF разделом «Места по суткам», а не подписью (ICE-79, FR-30).
+
+    ``md`` ставит ссылку на ``ranking.png`` сразу за рейтингом, а писатель рисует на
+    месте ссылки ту же сцену, что уходит в ``png``: картинок в PDF нет (P2). Сцен
+    ровно столько, сколько ссылок — по одной на водоём и одна на таблицу мест; для
+    готового графика подписи-заглушки не бывает, иначе читатель видел бы имя файла
+    вместо таблицы.
+    """
+    report = _report(places=2)
+    assert build_ranking_chart(report) is not None
+    data = render_pdf(report)
+    body = b"\n".join(_unpacked(data))
+    assert RANKING_IMAGE_NAME.encode("ascii") not in body  # ссылка стала графикой
+    assert len(_SCENE.findall(body)) == len(report.locations) + 1  # водоёмы и таблица мест
+    text = stream_text(data)
+    assert "Места по суткам" in text  # заголовок раздела ``md`` напечатан
+    assert "Места водоёмов по суткам" not in text  # а подписи вместо графика нет
+
+
+def test_ranking_scene_is_the_one_the_png_gets() -> None:
+    """Сцена мест в PDF — та же, что уходит в ``png``, и ссылка ведёт на неё (ICE-79, P2).
+
+    Вёрстка одна на оба вывода: PDF рисует ровно ту сцену, что собрал
+    :func:`build_ranking_chart`, и достаёт её из ``_charts`` по имени файла.
+    Ссылка ``md`` адресуется зарезервированным ключом ``ranking``, а не
+    ``location_id``: иначе картинка мест искала бы локацию с таким именем.
+    """
+    report = _report(places=2)
+    scenes = _charts(report)
+    ranking = build_ranking_chart(report)
+    assert ranking is not None
+    assert scenes[RANKING_IMAGE_NAME] == ranking
+    images = _images(report, scenes)
+    assert images[RANKING_IMAGE_KEY] == RANKING_IMAGE_NAME
+    assert set(images.values()) == set(scenes)  # у каждой сцены есть своя ссылка
 
 
 def test_streams_are_deflated_and_numbers_are_plain() -> None:

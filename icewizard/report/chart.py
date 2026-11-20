@@ -374,9 +374,11 @@ def _draw_header(scene: _Scene, item: LocationReport, subtitle: Sequence[str]) -
 
 
 def _draw_days(scene: _Scene, plot_top: float, plot_bottom: float) -> None:
-    """Общая ось дат: сетка по подписанным суткам, засечки и подписи ``ДД.ММ``.
+    """Общая ось дат: суточная сетка, засечки и подписи ``ДД.ММ``.
 
-    Подписываются не все сутки, а каждая ``step``-я (и всегда последняя): у
+    Сетка идёт по каждой границе суток окна: по ней читают, к каким суткам
+    относится ступень льда, и у длинного окна без неё столбцы сливаются. А
+    подписываются не все сутки, а каждая ``step``-я (и всегда последняя): у
     длинного окна подписи слиплись бы в полосу. Сетка идёт через все дорожки —
     она и делает ось общей.
     """
@@ -386,10 +388,11 @@ def _draw_days(scene: _Scene, plot_top: float, plot_bottom: float) -> None:
     if last not in labeled and last - labeled[-1] >= step:
         labeled.append(last)  # последние сутки подписываем, если место осталось
     scene.add(Line(scene.x_left, plot_bottom, scene.x_right, plot_bottom, AXIS))
+    for index in range(1, len(scene.days)):  # нулевые сутки совпадают с левым краем
+        x = scene.x(index)
+        scene.add(Line(x, plot_top, x, plot_bottom, GRID))
     for index in labeled:
         x = scene.x(index)
-        if index:
-            scene.add(Line(x, plot_top, x, plot_bottom, GRID))
         scene.add(
             Line(x, plot_bottom, x, plot_bottom + 4, AXIS),
             Text(x, plot_bottom + 7, _day_text(scene.days[index]), MUTED, align="center"),
@@ -517,7 +520,13 @@ def _draw_cloud(scene: _Scene, track: Track) -> None:
 
 
 def _draw_thresholds(scene: _Scene, item: LocationReport, track: Track) -> None:
-    """Три линии порогов локации с подписями (FR-39): катание, комфорт, отсечка снега."""
+    """Три линии порогов локации с подписями (FR-39): катание, комфорт, отсечка снега.
+
+    Линии идут поверх данных, а подписи — поверх линий: подпись порога и есть то,
+    что читают (FR-39), поэтому соседний порог её не перечёркивает. Раньше строка
+    подписи добавлялась вперемешку со своей линией (строки идут по возрастанию
+    ``y``), и линия следующего порога срезала конец предыдущей подписи.
+    """
     rows = sorted(
         (
             (track.y(value), f"{name} {cm_value(value)} СМ", color)
@@ -525,13 +534,12 @@ def _draw_thresholds(scene: _Scene, item: LocationReport, track: Track) -> None:
         ),
         key=lambda row: row[0],
     )
-    for (line_y, text, color), label_y in zip(
+    for line_y, _, color in rows:
+        scene.add(Line(scene.x_left, line_y, scene.x_right, line_y, color, dash=5))
+    for ((_, text, color), label_y) in zip(
         rows, _spread([row[0] - 3 for row in rows], font.LINE), strict=True
     ):
-        scene.add(
-            Line(scene.x_left, line_y, scene.x_right, line_y, color, dash=5),
-            Text(scene.x_left + 5, label_y, text, color, valign="baseline"),
-        )
+        scene.add(Text(scene.x_left + 5, label_y, text, color, valign="baseline"))
 
 
 def _draw_right_labels(

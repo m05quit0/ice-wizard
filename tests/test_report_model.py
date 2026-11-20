@@ -74,6 +74,7 @@ from icewizard.report import (
 )
 from icewizard.report.console import day_days, day_labels
 from icewizard.report.csv_out import all_days, columns
+from icewizard.report.ranking_chart import RANKING_IMAGE_KEY
 from icewizard.snow import SnowParams
 from icewizard.state import StateSeries, integrate
 from icewizard.units import m_to_cm
@@ -790,6 +791,29 @@ def test_markdown_links_chart_images() -> None:
     assert "![" not in render_markdown(report)
     assert "![" not in render(report, format="csv")
     assert "![" not in render(report, format="json")
+
+
+def test_markdown_shows_ranking_image_after_the_table_of_places() -> None:
+    """Раздел «Места по суткам» стоит сразу за рейтингом и ссылается на ``ranking.png``.
+
+    Картинка мест адресуется зарезервированным ключом ``ranking`` (ICE-79): своего
+    ``location_id`` у неё нет, а имя файла постоянное. Раздел читается вместе с
+    рейтингом — та же таблица мест, только по суткам окна (Q19), поэтому порядок
+    разделов проверяется, а не только наличие строки.
+    """
+    report = _single()
+    stem = f"img/ice-wizard-{report.generated_at.date().isoformat()}"
+    link = f"{stem}/ranking.png"
+    text = render_markdown(report, images={RANKING_IMAGE_KEY: link})
+    assert "## Места по суткам" in text
+    assert f"![Места водоёмов по суткам]({link})" in text
+    # Ключ локации раздел не открывает: у картинки мест свой ключ, а не ``location_id``.
+    own = render_markdown(report, images={"senezh": f"{stem}/senezh.png"})
+    assert "## Места по суткам" not in own
+    assert "## Места по суткам" not in render_markdown(report)
+    assert text.index("## Рейтинг") < text.index("## Места по суткам") < text.index("## Водоёмы")
+    # Локация без картинки по-прежнему получает свой раздел, без ссылки (P7).
+    assert "### 1. Озеро Сенеж (`senezh`)" in text
 
 
 def test_csv_has_columns_and_si_values() -> None:

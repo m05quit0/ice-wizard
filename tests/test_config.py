@@ -54,6 +54,7 @@ def test_example_config_parses() -> None:
     assert config.general.model == "energy"
     assert config.general.timezone == "Europe/Moscow"
     assert config.general.forecast_days == 7
+    assert config.general.report_history_days == 5
     assert config.onset is not None
     assert config.onset.strategy == "water_cooling"
     assert config.snow.cutoff == "exclude"
@@ -239,6 +240,22 @@ def test_min_coverage_range() -> None:
     data = _example()
     data["data"]["min_coverage"] = 1.5
     _rejects(data, "больше допустимого 1")
+
+
+def test_report_history_days_default_and_range() -> None:
+    """Горизонт архива в отчёте — сутки, 0 и больше; умолчание — 5 (ICE-77, §1.6).
+
+    Ключ отвечает за показ, а не за запрос: глубину архива задаёт ``history_days``,
+    поэтому нулевой горизонт — допустимое значение («не показывать прошлое»).
+    """
+    data = _example()
+    assert _parse(data).general.report_history_days == 5
+    del data["general"]["report_history_days"]
+    assert _parse(data).general.report_history_days == 5  # умолчание = пример
+    data["general"]["report_history_days"] = 0
+    assert _parse(data).general.report_history_days == 0
+    data["general"]["report_history_days"] = -1
+    _rejects(data, "меньше допустимого 0")
 
 
 def test_step_seconds_must_be_whole_hours() -> None:

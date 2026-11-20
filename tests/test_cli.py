@@ -211,6 +211,38 @@ def test_run_writes_csv_by_suffix(tmp_path: Path, providers: dict[str, _StubProv
     assert first_line.startswith("location_id")
 
 
+def test_run_shows_archive_horizon_from_config(
+    tmp_path: Path, providers: dict[str, _StubProvider]
+) -> None:
+    """``general.report_history_days`` доходит до отчёта и выгрузок: сутки левее окна (ICE-77).
+
+    Ключ отвечает за показ, а не за запрос: окно прогона остаётся тем, что просили
+    (``--days 3``), а суточная разбивка, столбцы ``csv`` и графики начинаются раньше —
+    поэтому на картинках видно состояние за предыдущие сутки. Проверяется ``csv``:
+    сутки в нём видны именем столбца, и выключенный горизонт их не добавляет.
+    """
+    data = _data()
+    data["general"]["report_history_days"] = 2
+    config = _write_config(tmp_path, data)
+    with_horizon = tmp_path / "with-horizon.csv"
+    code = cli.main(
+        ["run", "--config", str(config), "--days", "3", "--out", f"file:{with_horizon}"]
+    )
+    header = with_horizon.read_text(encoding="utf-8").splitlines()[0]
+    assert code == cli.EXIT_OK
+    # Окно начинается 10.01, горизонт в двое суток — столбцы обязаны появиться.
+    assert "h_ice_2025-01-08" in header
+    assert "dh_2025-01-08" in header
+
+    data["general"]["report_history_days"] = 0
+    config = _write_config(tmp_path, data)
+    without = tmp_path / "without-horizon.csv"
+    cli.main(["run", "--config", str(config), "--days", "3", "--out", f"file:{without}"])
+    plain = without.read_text(encoding="utf-8").splitlines()[0]
+    assert "h_ice_2025-01-08" not in plain
+    assert "h_ice_2025-01-10" in plain  # сутки окна на месте
+
+
 def test_run_writes_pdf_with_embedded_font(
     tmp_path: Path, providers: dict[str, _StubProvider]
 ) -> None:
@@ -364,11 +396,12 @@ def test_run_offline_and_refresh_keys(
 def test_run_writes_chart_images_next_to_markdown(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
-    """``md``-отчёт приходит с графиками в ``img/<имя отчёта>/`` (ICE-73).
+    """``md``-отчёт приходит с графиками в ``img/<имя отчёта>/`` (ICE-73, ICE-79).
 
     Картинки лежат рядом с отчётом подкаталогом, а ссылки в отчёте относительные:
     отчёт с графиками пересылают одним каталогом, и у чужого читателя они
-    открываются (FR-30).
+    открываются (FR-30). Картинок две: график водоёма и таблица мест по суткам —
+    у последней имя постоянное, ``ranking.png`` (своего ``location_id`` у неё нет).
     """
     config = _write_config(tmp_path)
     target = tmp_path / "reports" / "ice-{date}.md"
@@ -377,12 +410,13 @@ def test_run_writes_chart_images_next_to_markdown(
     folder = written.parent / "img" / written.stem
     assert code == cli.EXIT_OK
     assert written.exists()
-    assert sorted(path.name for path in folder.glob("*.png")) == ["senezh.png"]
+    assert sorted(path.name for path in folder.glob("*.png")) == ["ranking.png", "senezh.png"]
     image = folder / "senezh.png"
     assert image.read_bytes().startswith(PNG_SIGNATURE)
     text = written.read_text(encoding="utf-8")
     assert f"![График: Озеро Сенеж](img/{written.stem}/senezh.png)" in text
-    assert f"графики: {folder}" in capsys.readouterr().err
+    assert f"![Места водоёмов по суткам](img/{written.stem}/ranking.png)" in text
+    assert f"картинки: {folder} (2)" in capsys.readouterr().err
 
 
 def test_run_writes_no_images_for_machine_formats(

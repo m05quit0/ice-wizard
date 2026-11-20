@@ -5,6 +5,9 @@ general:
   timezone: Europe/Moscow        # зона по умолчанию (IANA) для расчётов и отчётов
   forecast_days: 7               # горизонт прогноза, сутки
   history_days: 120              # сколько архива тянуть назад (авто-старт и проверки)
+  report_history_days: 5         # сколько суток архива отчёт и графики показывают
+                                 # левее окна (0 — не показывать); глубина запроса
+                                 # архива остаётся general.history_days
   model: energy                  # ядро (1.8.C); пресеты: ajne | ashton | stefan
   step_seconds: 3600             # шаг интегрирования (1 ч)
   log_level: info

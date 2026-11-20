@@ -17,7 +17,8 @@
   пишутся в UTF-8, а потоки консоли переводятся в замену непечатаемых символов: русская
   консоль Windows (cp866/cp1251) не знает «→», «≥» и «…», и печать отчёта падала бы
   ``UnicodeEncodeError`` вместо вывода (FR-33). У ``md`` рядом с отчётом кладутся
-  графики водоёмов (ICE-73): ``img/<имя отчёта>/<location_id>.png``, ссылки в отчёте
+  картинки (ICE-73, ICE-79): графики водоёмов ``img/<имя отчёта>/<location_id>.png``
+  и таблица мест ``img/<имя отчёта>/ranking.png``, ссылки в отчёте
   относительные — отчёт с картинками пересылают одним каталогом.
 * **Коды возврата** (FR-35) — ``0`` успех, ``1`` внутренняя ошибка, ``2`` ошибка
   настроек (конфиг, ключи, невозможный по настройкам прогон), ``3`` данных нет,
@@ -54,7 +55,16 @@ from .pipeline import (
 )
 from .providers.base import ProviderError, SeriesError
 from .ranking import RankingError, TargetDay
-from .report import FILE_FORMATS, Report, chart_name, chart_png, render
+from .report import (
+    FILE_FORMATS,
+    RANKING_IMAGE_KEY,
+    RANKING_IMAGE_NAME,
+    Report,
+    chart_name,
+    chart_png,
+    ranking_png,
+    render,
+)
 from .selfcheck import run_selfcheck
 
 __all__ = [
@@ -265,13 +275,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--start-date",
         type=_iso_date,
         metavar="ДАТА",
-        help="первый день окна отчёта: по умолчанию сегодня (UTC), может быть в прошлом",
+        help="первый день окна прогона: по умолчанию сегодня (UTC), может быть в прошлом",
     )
     run.add_argument(
         "--days",
         type=int,
         metavar="N",
-        help="длина окна от --start-date, сутки (по умолчанию general.forecast_days)",
+        help=(
+            "длина окна от --start-date, сутки (по умолчанию general.forecast_days; "
+            "левее окна отчёт показывает general.report_history_days суток архива)"
+        ),
     )
     _add_output_keys(run)
     _add_runtime_keys(run)
@@ -490,7 +503,7 @@ def _write_report(
 
     ``{date}`` в пути заменяется последними сутками окна отчёта; суффикс пути
     выбирает формат (``report.csv``), иначе берётся ``delivery.file.format``.
-    У ``md`` вместе с отчётом пишутся картинки-спутники (ICE-73), а в самом
+    У ``md`` вместе с отчётом пишутся картинки-спутники (ICE-73, ICE-79), а в самом
     отчёте остаётся относительная ссылка на них. ``pdf`` (ICE-74) отдаёт байты и
     пишется в ``wb`` как есть: текст в него уже вложен сжатыми потоками, и
     перекодировка по дороге испортила бы файл. Шрифт PDF берётся из
@@ -519,7 +532,7 @@ def _write_report(
 
 
 def _write_images(report: Report, path: Path) -> tuple[str, dict[str, str]]:
-    """Нарисовать графики водоёмов рядом с отчётом и вернуть ссылки для ``md`` (ICE-73).
+    """Нарисовать картинки рядом с отчётом и вернуть ссылки для ``md`` (ICE-73, ICE-79).
 
     Каталог — ``img/<имя отчёта без суффикса>`` в том же месте, где лежит сам
     отчёт: у штатного пути ``reports/ice-wizard-2025-01-04.md`` это
@@ -527,7 +540,9 @@ def _write_images(report: Report, path: Path) -> tuple[str, dict[str, str]]:
     каталогом, а ссылки в ``md`` остаются относительными — они не сломаются у
     чужого читателя (это и есть «легко отчуждаемые» картинки).
     Имя файла — ``<location_id>.png``: латиница без пробелов, чтобы файл
-    открывался где угодно.
+    открывался где угодно. Картинка мест одна на отчёт и называется постоянным
+    ``ranking.png``; её ссылка адресуется ключом ``ranking``, а не
+    ``location_id``: у неё своего идентификатора нет (ICE-79).
     """
     drawn: list[tuple[str, str, bytes]] = []
     for item in report.locations:
@@ -535,15 +550,18 @@ def _write_images(report: Report, path: Path) -> tuple[str, dict[str, str]]:
         if data is None:
             continue  # у локации нет суток с данными: пустой график не рисуем (P7)
         drawn.append((item.location_id, chart_name(item), data))
+    ranking = ranking_png(report)
+    if ranking is not None:
+        drawn.append((RANKING_IMAGE_KEY, RANKING_IMAGE_NAME, ranking))
     if not drawn:
         return "", {}
     folder = path.parent / IMAGES_DIR / path.stem
     folder.mkdir(parents=True, exist_ok=True)
     links: dict[str, str] = {}
-    for location_id, name, data in drawn:
+    for key, name, data in drawn:
         (folder / name).write_bytes(data)
-        links[location_id] = f"{IMAGES_DIR}/{path.stem}/{name}"
-    return f"; графики: {folder} ({len(drawn)})", links
+        links[key] = f"{IMAGES_DIR}/{path.stem}/{name}"
+    return f"; картинки: {folder} ({len(drawn)})", links
 
 
 def _settings(
@@ -552,8 +570,11 @@ def _settings(
     """Окно прогона по ключам команды: ``--start-date``/``--days`` или ``--from``/``--to``.
 
     Умолчания берутся из конфига: ``general.forecast_days`` — горизонт ``run``,
-    ``general.history_days`` — глубина ``history``. Невозможное окно (пустой период,
-    старт в будущем) — :class:`~icewizard.pipeline.PipelineError`, то есть код 2.
+    ``general.history_days`` — глубина ``history``, ``general.report_history_days`` —
+    сколько суток архива ``run`` показывает левее окна (ICE-77). Невозможное окно
+    (пустой период, старт в будущем) — :class:`~icewizard.pipeline.PipelineError`,
+    то есть код 2. У ``history`` период выбирает человек, поэтому горизонт архива
+    к нему не добавляется: эти сутки он и так называет сам.
     """
     history_days = config.general.history_days
     if history:
@@ -565,7 +586,11 @@ def _settings(
         )
     days = args.days if args.days is not None else config.general.forecast_days
     return RunSettings.for_run(
-        now=now, days=days, history_days=history_days, start_date=args.start_date
+        now=now,
+        days=days,
+        history_days=history_days,
+        start_date=args.start_date,
+        report_history_days=config.general.report_history_days,
     )
 
 

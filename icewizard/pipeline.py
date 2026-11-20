@@ -142,6 +142,15 @@ class RunSettings:
     history_days: int
     """Доступная глубина архива, сутки (``general.history_days``, 1.6)."""
 
+    report_history_days: int = 0
+    """Сколько суток архива отчёт показывает левее окна прогона (ICE-77).
+
+    ``general.report_history_days``; ``0`` — горизонт выключен, и окно отчёта
+    равно окну прогона (прежнее поведение). Это показ, а не запрос: глубина
+    архива по-прежнему ограничена :attr:`floor` (§1.6), поэтому горизонт шире
+    запрошенного архива обрезается наличием данных, а не выдумывается (P7).
+    """
+
     with_melt: bool = True
     """Включать ли модель таяния (``--no-melt``: пресеты считают только рост, 1.8.D)."""
 
@@ -155,17 +164,32 @@ class RunSettings:
 
     @property
     def window_start(self) -> datetime:
-        """Момент начала окна отчёта: полночь первого дня (UTC)."""
+        """Момент начала окна прогона: полночь первого дня (UTC)."""
         return _midnight(self.start_day)
 
     @property
+    def report_start(self) -> datetime:
+        """Момент начала архивной части отчёта: окно прогона плюс горизонт (ICE-77).
+
+        Горизонт отсчитывается полными сутками от начала окна: с
+        ``report_history_days = 5`` отчёт начинается с суток, отстоящих от
+        ``start_day`` на пять дней назад, — и на графиках видно, как вёл себя лёд
+        в предыдущие дни, а не только в прогнозные. Сутки те же календарные (UTC),
+        что и у окна, поэтому столбцы, разбивка и выгрузки остаются одной шкалой.
+
+        ``window_start`` при этом не двигается: длину окна называет ``--days``,
+        и она остаётся прежней — горизонт это надбавка к показу слева.
+        """
+        return self.window_start - _DAY * max(0, self.report_history_days)
+
+    @property
     def window_end(self) -> datetime:
-        """Момент конца окна отчёта: полночь суток после последнего дня (исключительно)."""
+        """Момент конца окна прогона: полночь суток после последнего дня (исключительно)."""
         return _midnight(self.end_day) + _DAY
 
     @property
     def last_hour(self) -> datetime:
-        """Последний час окна отчёта (включительно)."""
+        """Последний час окна прогона (включительно)."""
         return self.window_end - timedelta(seconds=self.step_seconds)
 
     @property
@@ -175,8 +199,13 @@ class RunSettings:
 
     @property
     def floor(self) -> datetime:
-        """Раньше этого момента архив не запрашивается: окно или глубина истории (FR-15)."""
-        return min(self.window_start, self.fetch_floor)
+        """Раньше этого момента архив не запрашивается: отчёт или глубина истории (FR-15).
+
+        Отчёт — это окно прогона вместе с горизонтом архива (ICE-77), поэтому
+        горизонт шире ``history_days`` заставляет запросить архив глубже: правило
+        «сколько копать назад» прежнее — ``min`` из двух величин.
+        """
+        return min(self.report_start, self.fetch_floor)
 
     @property
     def forecast_hours(self) -> int:
@@ -190,6 +219,17 @@ class RunSettings:
         """Окно прогона строкой: ``2026-01-01…2026-01-07``."""
         return f"{self.start_day.isoformat()}…{self.end_day.isoformat()}"
 
+    def report_text(self) -> str:
+        """Окно отчёта строкой: окно прогона вместе с горизонтом архива (ICE-77).
+
+        Горизонт выключен — это тот же :meth:`date_text`: строка не должна
+        показывать надбавку, которой нет.
+        """
+        first = self.report_start.date()
+        if first == self.start_day:
+            return self.date_text()
+        return f"{first.isoformat()}…{self.end_day.isoformat()}"
+
     @classmethod
     def for_run(
         cls,
@@ -198,6 +238,7 @@ class RunSettings:
         days: int,
         history_days: int,
         start_date: date | None = None,
+        report_history_days: int = 0,
         with_melt: bool = True,
         step_seconds: float = SECONDS_PER_HOUR,
     ) -> RunSettings:
@@ -205,12 +246,18 @@ class RunSettings:
 
         Начало окна по умолчанию — сегодняшние сутки UTC; ``--days`` задаёт длину
         окна от начала, поэтому в стандартном прогоне (начало — сегодня) это и есть
-        горизонт прогноза (``general.forecast_days``).
+        горизонт прогноза (``general.forecast_days``). ``report_history_days`` —
+        сколько суток архива отчёт показывает левее окна (``general.report_history_days``,
+        ICE-77); ``0`` — окно отчёта равно окну прогона.
         """
         today = now.astimezone(timezone.utc).date()
         start = start_date if start_date is not None else today
         if days < 1:
             raise PipelineError(f"длина окна должна быть не меньше суток, получено {days}")
+        if report_history_days < 0:
+            raise PipelineError(
+                f"горизонт архива не может быть отрицательным, получено {report_history_days}"
+            )
         if start > today:
             raise PipelineError(
                 f"--start-date {start.isoformat()} в будущем: архива за эти сутки ещё нет"
@@ -221,6 +268,7 @@ class RunSettings:
             end_day=start + _DAY * (days - 1),
             with_forecast=True,
             history_days=history_days,
+            report_history_days=report_history_days,
             with_melt=with_melt,
             step_seconds=step_seconds,
         )
@@ -782,19 +830,20 @@ def _seed_at(
 def _clip_span(
     series: HourlySeries, settings: RunSettings, *, location_id: str
 ) -> tuple[datetime, datetime]:
-    """Границы окна отчёта внутри ряда (FR-15, FR-32).
+    """Границы окна отчёта внутри ряда (FR-15, FR-32, ICE-77).
 
-    Разогрев состояния идёт до начала окна и в отчёт не попадает: он говорит о
-    запрошенном периоде. Если в окне нет ни одного часа — «данных нет» (FR-35),
-    а не пустая строка отчёта.
+    Разогрев состояния идёт до начала окна отчёта и в отчёт не попадает: он
+    говорит о запрошенном периоде вместе с горизонтом архива
+    (:attr:`RunSettings.report_start`), если тот задан. Если в окне нет ни одного
+    часа — «данных нет» (FR-35), а не пустая строка отчёта.
     """
     first, last = series.first_utc, series.last_utc
     if first is None or last is None:
         raise NoDataError(f"{location_id}: ряд пуст: считать нечего")
-    start, end = max(settings.window_start, first), min(settings.last_hour, last)
+    start, end = max(settings.report_start, first), min(settings.last_hour, last)
     if end < start:
         raise NoDataError(
-            f"{location_id}: данных за окно {settings.date_text()} нет: ряд покрывает "
+            f"{location_id}: данных за окно отчёта {settings.report_text()} нет: ряд покрывает "
             f"{first.date().isoformat()}…{last.date().isoformat()} (UTC)"
         )
     return start, end

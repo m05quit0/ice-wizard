@@ -37,7 +37,7 @@ from icewizard.providers.base import (
     WeatherProvider,
     hour_key,
 )
-from icewizard.report import CORRIDOR_NOTE, DASH, Report, render
+from icewizard.report import CORRIDOR_NOTE, DASH, Report, build_ranking_chart, render
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
@@ -65,8 +65,17 @@ def _config(data: dict[str, Any] | None = None) -> Config:
 
 
 def _settings(**overrides: Any) -> RunSettings:
-    """Настройки ``run``: трое суток от :data:`NOW`, архив глубиной 120 суток."""
-    arguments: dict[str, Any] = {"now": NOW, "days": 3, "history_days": 120}
+    """Настройки ``run``: трое суток от :data:`NOW`, архив глубиной 120 суток.
+
+    Горизонт архива по умолчанию выключен: проверки окна отчёта говорят о самом
+    окне, а горизонт включается поимённо — ``report_history_days`` (ICE-77).
+    """
+    arguments: dict[str, Any] = {
+        "now": NOW,
+        "days": 3,
+        "history_days": 120,
+        "report_history_days": 0,
+    }
     arguments.update(overrides)
     return RunSettings.for_run(**arguments)
 
@@ -309,6 +318,68 @@ def test_report_window_covers_whole_run_window() -> None:
     assert run.entry.h_ice_m > 0.0
     assert run.entry.rank == 1
     assert len(run.series.points) == run.states.steps == row.hours
+
+
+def test_report_horizon_shows_archive_before_the_window() -> None:
+    """Горизонт архива: отчёт и графики начинаются левее окна прогона (ICE-77).
+
+    Окно прогона при этом не двигается: ``--days`` и целевой момент те же, растёт
+    только показ слева, поэтому на графиках видно, как вёл себя лёд в предыдущие
+    сутки. Сутки горизонта — те же календарные сутки разбивки, а часы ряда и
+    состояния остаются одной длины (FR-15, FR-27, Q19).
+    """
+    config = _config()
+    provider = _StubProvider()
+    settings = _settings(report_history_days=3)
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=settings,
+        provider_factory=_factory({"senezh": provider}),
+        clock=_clock(NOW),
+    )
+    run = outcome.runs[0]
+    assert settings.report_text() == "2025-01-07…2025-01-12"
+    assert settings.date_text() == "2025-01-10…2025-01-12"  # окно прогона прежнее
+    row = run.report
+    assert row.first_utc == datetime(2025, 1, 7, tzinfo=UTC)
+    assert row.last_utc == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    assert [day.day for day in row.daily] == [
+        date(2025, 1, day) for day in range(7, 14)
+    ]
+    assert [day.hours for day in row.daily] == [21, 24, 24, 24, 24, 24, 3]
+    assert len(run.series.points) == run.states.steps == row.hours
+    # Целевой момент — конец окна, а не конец показа: ранжирование не сдвинулось.
+    assert run.entry.target_time == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    # На графике мест те же сутки, и столбец-якорь — сутки составления прогноза.
+    chart = build_ranking_chart(_report(outcome))
+    assert chart is not None
+    assert chart.days[0] == date(2025, 1, 7)
+    assert chart.days[chart.anchor_index] == date(2025, 1, 10)
+
+
+def test_history_run_keeps_the_period_the_human_chose() -> None:
+    """``history``: период называет человек, поэтому горизонт к нему не добавляется (ICE-77)."""
+    settings = RunSettings.for_history(
+        now=NOW, history_days=120, from_date=date(2025, 1, 1), to_date=date(2025, 1, 5)
+    )
+    assert settings.report_history_days == 0
+    assert settings.report_start == settings.window_start
+    assert settings.report_text() == settings.date_text() == "2025-01-01…2025-01-05"
+
+
+def test_report_horizon_wider_than_history_digs_deeper() -> None:
+    """Горизонт шире ``history_days``: архив просится глубже, правило ``min`` прежнее."""
+    settings = _settings(days=1, history_days=2, report_history_days=5)
+    assert settings.fetch_floor == datetime(2025, 1, 8, 9, tzinfo=UTC)
+    assert settings.report_start == datetime(2025, 1, 5, tzinfo=UTC)
+    assert settings.floor == datetime(2025, 1, 5, tzinfo=UTC)
+
+
+def test_negative_report_horizon_is_settings_error() -> None:
+    """Горизонт в сутках не бывает отрицательным (ICE-77)."""
+    with pytest.raises(PipelineError, match="горизонт архива"):
+        _settings(report_history_days=-1)
 
 
 def test_corridor_matches_core_when_model_is_preset() -> None:

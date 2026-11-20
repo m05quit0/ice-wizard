@@ -352,6 +352,7 @@ class GeneralConfig:
     timezone: str = "UTC"
     forecast_days: int = 7
     history_days: int = 120
+    report_history_days: int = 5
     model: str = "energy"
     step_seconds: float = SECONDS_PER_HOUR
     log_level: str = "info"
@@ -362,6 +363,7 @@ _GENERAL_KEYS: frozenset[str] = frozenset(
         "timezone",
         "forecast_days",
         "history_days",
+        "report_history_days",
         "model",
         "step_seconds",
         "log_level",
@@ -388,6 +390,7 @@ def _parse_general(root: Mapping[str, Any]) -> GeneralConfig:
         timezone=timezone,
         forecast_days=_int_field(section, "forecast_days", where, 7, minimum=0),
         history_days=_int_field(section, "history_days", where, 120, minimum=0),
+        report_history_days=_int_field(section, "report_history_days", where, 5, minimum=0),
         model=_str_field(section, "model", where, "energy", allowed=frozenset(MODEL_REGISTRY)),
         step_seconds=step_seconds,
         log_level=_str_field(section, "log_level", where, "info", allowed=_LOG_LEVELS),

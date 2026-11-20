@@ -30,6 +30,7 @@ from icewizard.report.chart import (
     CORRIDOR_BAND,
     DAY_WIDTH_MIN,
     FORECAST_BAND,
+    GRID,
     ICE,
     ICE_FILL,
     SEAM,
@@ -222,6 +223,37 @@ def test_chart_has_four_tracks_with_own_scales() -> None:
     temperature = chart.tracks[0]
     assert temperature.low <= 0.0 <= temperature.high
     assert temperature.tick_text(0.0) == "0"
+
+
+def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
+    """Сетка идёт по каждой границе суток, а подписаны только читаемые (ICE-76, FR-30).
+
+    У длинного окна подписи идут через ``step`` суток — иначе они слиплись бы в
+    полосу, — но границы видны все: по ним читают, к каким суткам относится
+    ступень льда и где кончается подсвеченный прогноз.
+    """
+    chart = build_chart(_location(hours=ARCHIVE_HOURS + 240))
+    assert chart is not None
+    assert len(chart.days) > 8  # окно длиннее, чем помещается подписей
+    plot_top = chart.tracks[0].plot_top
+    plot_bottom = chart.tracks[-1].bottom
+    gridlines = {
+        round(prim.x0, 3)
+        for prim in chart.primitives
+        if isinstance(prim, Line)
+        and prim.color == GRID
+        and not prim.dash
+        and prim.y0 == pytest.approx(plot_top)
+        and prim.y1 == pytest.approx(plot_bottom)
+    }
+    # Нулевые сутки стоят на левом краю дорожек: там сетки нет, там начало оси.
+    assert gridlines == {round(chart.x_of(index), 3) for index in range(1, len(chart.days))}
+    # Подписи дат реже сетки: их число — не число суток.
+    captions = {f"{day.day:02d}.{day.month:02d}" for day in chart.days}
+    drawn = [
+        prim.text for prim in chart.primitives if isinstance(prim, Text) and prim.text in captions
+    ]
+    assert 0 < len(drawn) < len(chart.days)
 
 
 def test_all_labels_fit_the_stroke_font() -> None:

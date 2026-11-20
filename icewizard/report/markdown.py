@@ -5,6 +5,10 @@
 состояния, разбивку по суткам (толщина, снег, температура, ATDD), качество ряда и
 атрибуцию каждого источника (1.10, FR-32, FR-37). Файл пишется в UTF-8 (NFR-5) —
 это забота доставки (ICE-44), здесь только текст.
+
+Картинка мест (ICE-79) стоит отдельным разделом сразу после рейтинга: она
+адресуется зарезервированным ключом, а не ``location_id`` — картинка одна на
+отчёт, — и повторяет ту же таблицу мест, только по суткам окна.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from .model import (
     number_text,
     thresholds_line,
 )
+from .ranking_chart import RANKING_IMAGE_KEY
 from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label
 
 __all__ = ["day_table", "md_table", "render_markdown"]
@@ -70,15 +75,20 @@ def _line(
 
 
 def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) -> str:
-    """Полный ``md``-отчёт: шапка, рейтинг, подробности, карточки и подвал.
+    """Полный ``md``-отчёт: шапка, рейтинг, места по суткам, подробности и подвал.
 
     ``images`` — картинки-спутники: ``location_id`` → путь относительно самого
-    ``md`` (ICE-73). Путь относительный, потому что отчёт с картинками
-    пересылают целиком, каталогом: абсолютный путь у чужого читателя сломался бы,
-    а картинки живут рядом с отчётом в подкаталоге ``img``.
+    ``md`` (ICE-73), а картинка мест — по зарезервированному ключу (ICE-79). Путь
+    относительный, потому что отчёт с картинками пересылают целиком, каталогом:
+    абсолютный путь у чужого читателя сломался бы, а картинки живут рядом с
+    отчётом в подкаталоге ``img``.
     """
+    links = images or {}
     blocks = [_title(report), _rating(report)]
-    details = _details(report, images or {})
+    ranking = _ranking_image(links)
+    if ranking:
+        blocks.append(ranking)
+    details = _details(report, links)
     if details:
         blocks.append(details)
     excluded = _section("ИСКЛЮЧЕНЫ", report.exclusion_lines)
@@ -154,6 +164,20 @@ def _rating(report: Report) -> str:
             )
         )
     return "\n".join(("## Рейтинг", "", md_table(header, rows)))
+
+
+def _ranking_image(images: Mapping[str, str]) -> str:
+    """Раздел «Места по суткам»: картинка таблицы мест (ICE-79).
+
+    Картинка одна на отчёт, поэтому её ссылка адресуется зарезервированным ключом
+    (:data:`~icewizard.report.ranking_chart.RANKING_IMAGE_KEY`), а не
+    ``location_id``. Раздел идёт сразу за рейтингом: картинка — та же таблица
+    мест, только по суткам окна, и читается вместе с ней (Q19).
+    """
+    link = images.get(RANKING_IMAGE_KEY, "")
+    if not link:
+        return ""
+    return "\n".join(("## Места по суткам", "", f"![Места водоёмов по суткам]({link})"))
 
 
 def _details(report: Report, images: Mapping[str, str]) -> str:
