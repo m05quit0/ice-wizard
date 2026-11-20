@@ -378,7 +378,7 @@ def test_place_line_has_vertices_in_cell_centers() -> None:
     """Вершины ломаной — центры клеток, и вершина каждой клетки нарисована (Q19, P2).
 
     Вершина стоит в центре клетки, а не в её углу: так линия проходит между двумя
-    числами (лёд сверху, снег снизу). Точка и отрезки до соседей обязаны попасть в
+    числами (снег сверху, лёд снизу). Точка и отрезки до соседей обязаны попасть в
     сцену: вёрстка ничего не считает, и, значит, её можно проверить числами (P2).
     """
     chart = _chart()
@@ -425,10 +425,11 @@ def test_row_without_rank_has_cells_but_no_line() -> None:
 
 
 def test_cell_texts_stand_in_their_halves() -> None:
-    """В клетке два числа: лёд в верхней половине, снег в нижней, оба из отчёта (P2, Q19).
+    """В клетке два числа: снег в верхней половине, лёд в нижней, оба из отчёта (P2, Q19).
 
     Величины берутся из суток отчёта как есть: картинка ничего не пересчитывает, и
-    число на ней обязано совпасть с числом в отчёте за те же сутки.
+    число на ней обязано совпасть с числом в отчёте за те же сутки. Порядок — снег
+    над льдом, как они лежат в природе (ICE-81).
     """
     report = _report(_cases())
     chart = _chart(report)
@@ -436,13 +437,13 @@ def test_cell_texts_stand_in_their_halves() -> None:
     day = next(row for row in item.daily if row.day == date(2025, 1, 4))
     index = chart.days.index(date(2025, 1, 4))
     row_index = chart.rows.index(_row(chart, "beloe"))
-    ice = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 0))
-    snow = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 1))
+    snow = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 0))
+    ice = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 1))
     assert ice.text == cm_value(day.h_ice_m)
     assert snow.text == cm_value(day.h_snow_m)
     assert ice.color == INK and snow.color == INK
     # Числа друг над другом внутри клетки: нижняя половина ровно на половину ниже.
-    assert snow.y - ice.y == pytest.approx(chart.half_height)
+    assert ice.y - snow.y == pytest.approx(chart.half_height)
     assert chart.cell_height == pytest.approx(2 * chart.half_height)
     # Строка текста в половине клетки не достаёт до вершины ломаной в её центре.
     assert chart.half_height / 2 > font.LINE / 2
@@ -642,7 +643,7 @@ def test_footer_explains_marks_and_names_sources() -> None:
     """
     chart = _chart()
     footer = " ".join(chart.footer)
-    assert "КЛЕТКА: СВЕРХУ — ЛЁД, СМ; СНИЗУ — СНЕГ, СМ" in footer
+    assert "КЛЕТКА: СВЕРХУ — СНЕГ, СМ; СНИЗУ — ЛЁД, СМ" in footer
     assert "ПЕРЕНЕСЕНА С ПРЕДЫДУЩИХ СУТОК (Q19)" in footer
     assert "ЛОМАНАЯ — МЕСТО ЛОКАЦИИ ПО СУТКАМ" in footer
     assert "ПУНКТИР — СУТКИ СОСТАВЛЕНИЯ ПРОГНОЗА" in footer

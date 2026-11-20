@@ -2,8 +2,9 @@
 
 Картинка отвечает на вопрос, которого нет в тексте отчёта: как локации меняются
 местами со временем. Столбцы — сутки окна отчёта с датами в шапке, строки —
-локации, а в клетке стоят две величины друг над другом: лёд в верхней половине,
-снег в нижней, и каждое число отцентровано в своей половине (решение Q19).
+локации, а в клетке стоят две величины друг над другом: снег в верхней половине,
+лёд в нижней — в природе снег лежит на льду (решения Q19, ICE-81), — и каждое число
+отцентровано в своей половине.
 
 Поверх клеток идёт ломаная места: её вершины стоят в центрах клеток, а линия
 связывает позиции одной и той же локации в разные дни (решение Q19). Поэтому
@@ -62,7 +63,8 @@ PLOT_WIDTH_MAX = 3600.0
 #: Столько столбцов суток показывает картинка: дольше (``history`` за сезон) —
 #: ось прореживается, а не превращается в ленту (FR-27: набор суток ограничен).
 MAX_DAYS = 40
-#: Половина клетки — число и воздух вокруг; половин в клетке две: лёд и снег (Q19).
+#: Половина клетки — число и воздух вокруг; половин в клетке две: снег сверху, лёд
+#: снизу — в природе снег лежит на льду (Q19, ICE-81).
 HALF_HEIGHT = font.LINE + 4
 #: Высота клетки: две половины, а центр клетки свободен под вершину ломаной —
 #: поэтому линия проходит между числами, а не по ним.
@@ -104,12 +106,12 @@ class RankingRow:
     carried: tuple[bool, ...]
 
     def ice_text(self, index: int) -> str:
-        """Число верхней половины клетки: лёд в сантиметрах; пусто — данных нет."""
+        """Лёд этих суток в сантиметрах — нижняя половина клетки; пусто — данных нет."""
         value = self.ice_m[index]
         return "" if value is None else cm_value(value)
 
     def snow_text(self, index: int) -> str:
-        """Число нижней половины клетки: снег в сантиметрах; пусто — данных нет."""
+        """Снег этих суток в сантиметрах — верхняя половина клетки; пусто — данных нет."""
         value = self.snow_m[index]
         return "" if value is None else cm_value(value)
 
@@ -319,7 +321,7 @@ class RankingChart:
 
     @property
     def cell_height(self) -> float:
-        """Высота клетки: две половины — лёд и снег (Q19)."""
+        """Высота клетки: две половины — снег сверху, лёд снизу (Q19, ICE-81)."""
         return 2 * self.half_height
 
     @property
@@ -345,7 +347,7 @@ class RankingChart:
         return self.rows_top + index * self.cell_height + self.cell_height / 2
 
     def half_center(self, row_index: int, half: int) -> float:
-        """Середина половины клетки: ``0`` — лёд (верх), ``1`` — снег (низ)."""
+        """Середина половины клетки: ``0`` — верхняя (снег), ``1`` — нижняя (лёд)."""
         if half not in (0, 1):
             raise ValueError(f"половин в клетке две, получено {half}")
         return self.row_center(row_index) + (half - 0.5) * self.half_height
@@ -444,7 +446,7 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
         return rows_top + index * CELL_HEIGHT + CELL_HEIGHT / 2
 
     def half_center(row_index: int, half: int) -> float:
-        """Середина половины клетки: ``0`` — лёд, ``1`` — снег (Q19)."""
+        """Середина половины клетки: ``0`` — верхняя (снег), ``1`` — нижняя (лёд)."""
         return row_center(row_index) + (half - 0.5) * HALF_HEIGHT
 
     parts: list[Primitive] = [Text(MARGIN_LEFT, TITLE_Y, TITLE, INK, size=2)]
@@ -483,7 +485,8 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     for row_index, row in enumerate(rows):
         for index in range(len(axis)):
             color = MUTED if row.is_carried(index) else INK
-            for half, text in ((0, row.ice_text(index)), (1, row.snow_text(index))):
+            # Снег сверху, лёд снизу: в природе снег лежит поверх льда (ICE-81).
+            for half, text in ((0, row.snow_text(index)), (1, row.ice_text(index))):
                 if text:
                     parts.append(
                         Text(
@@ -580,7 +583,7 @@ def _footer_lines(
     if forecast:
         marks += "; ПОДСВЕТКА — ПРОГНОЗНАЯ ЧАСТЬ ОКНА"
     lines = [
-        "КЛЕТКА: СВЕРХУ — ЛЁД, СМ; СНИЗУ — СНЕГ, СМ; СЕРОЕ ЧИСЛО — ДАННЫХ ЗА СУТКИ НЕТ,"
+        "КЛЕТКА: СВЕРХУ — СНЕГ, СМ; СНИЗУ — ЛЁД, СМ; СЕРОЕ ЧИСЛО — ДАННЫХ ЗА СУТКИ НЕТ,"
         " ВЕЛИЧИНА ПЕРЕНЕСЕНА С ПРЕДЫДУЩИХ СУТОК (Q19)",
         marks,
     ]
