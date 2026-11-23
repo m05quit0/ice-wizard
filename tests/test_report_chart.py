@@ -17,26 +17,33 @@ from __future__ import annotations
 
 import math
 import struct
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from icewizard.models import PRESET_MODELS
-from icewizard.models.base import IceState
+from icewizard.models.base import IceState, PrecipType
 from icewizard.providers.base import HourlyPoint, HourlySeries, SeriesKind
 from icewizard.ranking import RankingInput, RankingThresholds, rank_locations
 from icewizard.report import LocationMeta, LocationReport, build_location_report, font
 from icewizard.report.chart import (
     CLOUD_FILL,
     CORRIDOR_BAND,
+    DAY_WIDTH,
     DAY_WIDTH_MIN,
     FORECAST_BAND,
     GRID,
     ICE,
     ICE_FILL,
+    PRECIP,
+    PRECIP_FILL,
+    PRECIP_ICON_BAND,
     SEAM,
+    TRACK_PAD,
     WEEKEND_BAND,
     WEEKEND_FORECAST_BAND,
     WIND,
+    Chart,
     build_chart,
     chart_name,
     chart_png,
@@ -55,16 +62,32 @@ FORECAST_HOURS = 96
 #: Индексы часов, целиком попадающих в сутки 04.01 по московскому времени (03:00…02:00).
 DAY_4_HOURS = range(69, 93)
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
+#: Вид осадков по суткам окна: дождь, снег, смешанные, «без осадков» — по кругу (ICE-87).
+PRECIP_KINDS = (PrecipType.RAIN, PrecipType.SNOW, PrecipType.MIXED, PrecipType.NONE)
 
 
-def _point(index: int) -> HourlyPoint:
-    """Час подставленного ряда: мороз с суточным ходом, ветер, облачность и снег."""
-    return HourlyPoint(
+def _point(index: int, *, precip: bool = True) -> HourlyPoint:
+    """Час подставленного ряда: мороз с суточным ходом, ветер, облачность и осадки.
+
+    Вид осадков привязан к суткам пояса локации (МСК = UTC+3), а не к номеру часа:
+    тогда у суток отчёта один вид, и проверка значка говорит о сутках, а не о
+    смеси часов внутри них. Суток в окне хватает всем видам: сутки дождя, снега,
+    смешанных осадков и сутки с измеренным нулём (ICE-87).
+    """
+    point = HourlyPoint(
         time_utc=START + timedelta(hours=index),
         temp_c=round(-10.0 + 6.0 * math.sin(index / 24 * 2 * math.pi), 1),
         wind_ms=float(3 + index % 5),
         cloud_fraction=round((index % 10) / 10, 2),
         snowfall_kg_m2=0.5 if index % 37 == 0 else None,
+    )
+    if not precip:
+        return point
+    kind = PRECIP_KINDS[((index + 3) // 24) % len(PRECIP_KINDS)]
+    return replace(
+        point,
+        precip_kg_m2=0.0 if kind is PrecipType.NONE else round(0.05 * (1 + index % 7), 2),
+        precip_type=kind,
     )
 
 
@@ -75,9 +98,12 @@ def _location(
     timezone: str = MOSCOW,
     corridor: bool = True,
     forecast: bool = True,
+    precip: bool = True,
 ) -> LocationReport:
     """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32)."""
-    points = [_point(index) for index in range(hours) if drop is None or index not in drop]
+    points = [
+        _point(index, precip=precip) for index in range(hours) if drop is None or index not in drop
+    ]
     forecast_from = START + timedelta(hours=ARCHIVE_HOURS) if forecast else None
     series = HourlySeries.from_points(
         points,
@@ -203,8 +229,8 @@ def test_chart_name_is_location_id() -> None:
 # --- Вёрстка: дорожки, пороги, стык и пропуски (ICE-73, FR-30, FR-39, FR-40) ----
 
 
-def test_chart_has_four_tracks_with_own_scales() -> None:
-    """Четыре дорожки, у каждой своя подписанная шкала (FR-30, ICE-73)."""
+def test_chart_has_five_tracks_with_own_scales() -> None:
+    """Пять дорожек, у каждой своя подписанная шкала (FR-30, ICE-73, ICE-87)."""
     chart = build_chart(_location())
     assert chart is not None
     assert [track.title for track in chart.tracks] == [
@@ -212,6 +238,7 @@ def test_chart_has_four_tracks_with_own_scales() -> None:
         "ТОЛЩИНА, СМ",
         "ВЕТЕР, М/С",
         "ОБЛАЧНОСТЬ, %",
+        "ОСАДКИ, ММ",
     ]
     # Дорожки идут сверху вниз, не перекрываясь, и каждая подписана делениями.
     tops = [track.top for track in chart.tracks]
@@ -225,6 +252,14 @@ def test_chart_has_four_tracks_with_own_scales() -> None:
     temperature = chart.tracks[0]
     assert temperature.low <= 0.0 <= temperature.high
     assert temperature.tick_text(0.0) == "0"
+    # Осадки — суммы суток: шкала начинается с нуля, и ноль подписан с десятой долей,
+    # а над шкалой вырезана полоса значков вида — иначе большой столбик дошёл бы до самого
+    # значка и они спорили бы за одно место.
+    precip = chart.tracks[4]
+    assert precip.low == 0.0
+    assert precip.tick_text(0.0) == "0.0"
+    assert precip.y_top == pytest.approx(precip.plot_top + TRACK_PAD + PRECIP_ICON_BAND)
+    assert precip.y_top > chart.tracks[3].y_top + TRACK_PAD  # полоса отнята у шкалы, не у соседей
 
 
 def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
@@ -491,6 +526,311 @@ def test_wind_and_cloud_tracks_are_drawn() -> None:
     assert last.wind_ms is not None and last.cloud_fraction is not None
     assert f"ВЕТЕР {last.wind_ms:.1f}" in chart.labels
     assert f"ОБЛАЧНОСТЬ {last.cloud_fraction * 100:.0f}" in chart.labels
+
+
+# --- Дорожка осадков: столбики суток и значки вида (ICE-87, FR-30) --------------
+
+
+def _precip_bars(chart: Chart) -> list[Rect]:
+    """Столбики осадков в сцене: у дорожки осадков своя заливка столбика."""
+    return [
+        prim for prim in chart.primitives if isinstance(prim, Rect) and prim.color == PRECIP_FILL
+    ]
+
+
+def _precip_droplets(chart: Chart) -> list[Polygon]:
+    """Силуэты капель: залитые многоугольники цвета дорожки осадков."""
+    return [
+        prim for prim in chart.primitives if isinstance(prim, Polygon) and prim.color == PRECIP
+    ]
+
+
+def _precip_strokes(chart: Chart) -> list[Line]:
+    """Штрихи снежинок — лучи и веточки.
+
+    Верх столбика тоже нарисован линией цвета осадков, поэтому снежинку отличает
+    отсутствие горизонталей: лучи идут через 60°, веточки — под 60° к своему лучу
+    (вертикальный луч при этом есть), а верх столбика — горизонталь.
+    """
+    return [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == PRECIP and prim.y0 != prim.y1
+    ]
+
+
+def _x_range(prim: Rect | Line | Polygon) -> tuple[float, float]:
+    """Размах примитива по ``x``: по нему видно, в чьём столбце суток он стоит."""
+    xs = [point[0] for point in prim.points] if isinstance(prim, Polygon) else [prim.x0, prim.x1]
+    return min(xs), max(xs)
+
+
+def _y_range(prim: Rect | Line | Polygon) -> tuple[float, float]:
+    """Размах примитива по ``y``: по нему видно, где он стоит на дорожке."""
+    ys = [point[1] for point in prim.points] if isinstance(prim, Polygon) else [prim.y0, prim.y1]
+    return min(ys), max(ys)
+
+
+def _in_column(prim: Rect | Line | Polygon, left: float, right: float) -> bool:
+    """Стоит ли примитив целиком в столбце суток: от ``left`` до ``right``."""
+    low, high = _x_range(prim)
+    return left <= low and high <= right
+
+
+#: Штрих снежинки — ``x0, y0, x1, y1``: концы в том порядке, как их нарисовал значок.
+Segment = tuple[float, float, float, float]
+
+
+def _width_at(points: tuple[tuple[float, float], ...], y: float) -> float:
+    """Ширина силуэта на высоте ``y``: по пересечениям его сторон с горизонталью.
+
+    По одним вершинам ширину капли не прочитать: её силуэт набран точками дуги, и на
+    заданной высоте вершины может и не быть — поэтому берутся пересечения сторон.
+    """
+    xs: list[float] = []
+    for (x0, y0), (x1, y1) in zip(points, (*points[1:], points[0]), strict=True):
+        if y0 == y1 or (y0 - y) * (y1 - y) > 0:
+            continue
+        xs.append(x0 + (x1 - x0) * (y - y0) / (y1 - y0))
+    return max(xs) - min(xs)
+
+
+def _segment(prim: Line) -> Segment:
+    """Штрих значка в виде четырёх чисел: так его и видно у ``Line``."""
+    return (prim.x0, prim.y0, prim.x1, prim.y1)
+
+
+def _length(prim: Line) -> float:
+    """Длина штриха: у лучей снежинки она впятеро больше, чем у их веточек."""
+    return math.hypot(prim.x1 - prim.x0, prim.y1 - prim.y0)
+
+
+def _mirror(
+    segment: Segment, *, axis_x: float | None = None, axis_y: float | None = None
+) -> Segment:
+    """Зеркало штриха по вертикальной оси значка (``axis_x``) или по горизонтальной."""
+    x0, y0, x1, y1 = segment
+    if axis_x is not None:
+        x0, x1 = 2 * axis_x - x0, 2 * axis_x - x1
+    if axis_y is not None:
+        y0, y1 = 2 * axis_y - y0, 2 * axis_y - y1
+    return (x0, y0, x1, y1)
+
+
+def _distance(one: Segment, other: Segment) -> float:
+    """Насколько далеки два штриха: у зеркальной пары порядок концов бывает обратным."""
+    straight = max(abs(a - b) for a, b in zip(one, other, strict=True))
+    swapped = max(abs(a - b) for a, b in zip(one, (*other[2:], *other[:2]), strict=True))
+    return min(straight, swapped)
+
+
+def _nearest(target: Segment, drawn: list[Segment]) -> float:
+    """Расстояние до ближайшего штриха значка: зеркалу обязано найтись место среди них."""
+    return min(_distance(target, segment) for segment in drawn)
+
+
+def test_precip_track_shows_daily_sums_and_kind_icons() -> None:
+    """Осадки — столбик суммы за сутки, а вид — значок над ним (FR-30, ICE-87).
+
+    Дорожка проверяется с двух сторон: числами столбиков (они стоят на нуле шкалы
+    и доходят до суммы суток отчёта) и значками (дождь — капля, снег — снежинка,
+    смешанные — обе): вид нельзя показать цветом, он уже занят величиной (P1).
+    """
+    item = _location()
+    chart = build_chart(item)
+    assert chart is not None
+    precip = chart.tracks[4]
+    # В окне подставленного ряда есть все виды: дождь, снег, смесь и измеренный ноль.
+    kinds = [row.precip_type for row in item.daily]
+    assert set(kinds) == set(PRECIP_KINDS)
+    bars = _precip_bars(chart)
+    assert len(bars) == len(item.daily)
+    for index, row in enumerate(item.daily):
+        assert row.precip_kg_m2 is not None
+        bar = bars[index]
+        assert bar.x0 == pytest.approx(chart.x_of(index))
+        assert bar.x1 == pytest.approx(chart.x_of(index + 1))
+        assert bar.y1 == pytest.approx(precip.y(0.0))  # основание — ноль шкалы
+        assert bar.y0 == pytest.approx(precip.y(row.precip_kg_m2))
+        # Верх столбика обведён: даже у нулевой суммы столбик виден линией.
+        assert any(
+            isinstance(prim, Line)
+            and prim.color == PRECIP
+            and prim.width == 2
+            and prim.y0 == pytest.approx(prim.y1)
+            and prim.y0 == pytest.approx(bar.y0)
+            and prim.x0 == pytest.approx(bar.x0)
+            for prim in chart.primitives
+        )
+    # Значок стоит в столбце своих суток и в полосе над шкалой: столбик до него не
+    # доходит даже у самой большой суммы суток, поэтому значок читается целиком.
+    icons: list[Rect | Line | Polygon] = [*_precip_droplets(chart), *_precip_strokes(chart)]
+    assert icons
+    for index, row in enumerate(item.daily):
+        left, right = chart.x_of(index), chart.x_of(index + 1)
+        droplet = any(_in_column(prim, left, right) for prim in _precip_droplets(chart))
+        snowflake = any(_in_column(prim, left, right) for prim in _precip_strokes(chart))
+        assert droplet == (row.precip_type in (PrecipType.RAIN, PrecipType.MIXED))
+        assert snowflake == (row.precip_type in (PrecipType.SNOW, PrecipType.MIXED))
+        column = [prim for prim in icons if _in_column(prim, left, right)]
+        assert all(high <= precip.y_top for _, high in map(_y_range, column))
+        if row.precip_kg_m2 is not None:
+            assert all(high <= precip.y(row.precip_kg_m2) for _, high in map(_y_range, column))
+    # Подпись правого края называет сумму целевых суток — ту же, что у столбика.
+    target = item.daily[-1]
+    assert target.precip_kg_m2 is not None
+    assert f"ОСАДКИ {target.precip_kg_m2:.1f}" in chart.labels
+    # Расшифровка значков стоит в подвале: не на всяком окне она видна в подписи.
+    assert "КАПЛЯ ДОЖДЬ" in " ".join(chart.footer)
+
+
+def test_precip_without_kinds_keeps_bars_and_drops_icons() -> None:
+    """Сумма измерена, а вид — нет: столбик есть, значка и расшифровки нет (P7).
+
+    Так выглядит ряд источника, который даёт массу осадков, но не называет их вид:
+    картинка обязана показать сумму и промолчать о виде, а не подставить каплю или
+    снежинку по температуре — подставленный вид был бы выдумкой, а не отчётом (P7).
+    """
+    item = _location()
+    without_kinds = replace(item, daily=tuple(replace(row, precip_type=None) for row in item.daily))
+    chart = build_chart(without_kinds)
+    assert chart is not None
+    assert len(_precip_bars(chart)) == len(item.daily)  # суммы те же — столбики на месте
+    assert _precip_droplets(chart) == []
+    assert _precip_strokes(chart) == []
+    assert "КАПЛЯ" not in " ".join(chart.footer)
+
+
+def test_precip_track_without_measurements_is_empty() -> None:
+    """Источник без осадков: дорожка подписана, но пуста — ни столбиков, ни значков (P7)."""
+    chart = build_chart(_location(precip=False))
+    assert chart is not None
+    assert chart.tracks[4].title == "ОСАДКИ, ММ"
+    assert _precip_bars(chart) == []
+    assert _precip_droplets(chart) == []
+    assert _precip_strokes(chart) == []
+    assert "КАПЛЯ" not in " ".join(chart.footer)
+
+
+def test_missing_day_leaves_no_precip_bar_or_icon() -> None:
+    """Сутки без измерений не дают ни столбика, ни значка: пропуск — не ноль (P7).
+
+    Из ряда выброшены сутки дождя: они остаются на оси (иначе время сжималось бы),
+    но остаются пустыми — столбик сказал бы «дождя не было», а его не измеряли.
+    """
+    rain_day = range(93, 117)  # сутки дождя 05.01 по московскому времени
+    intact = _location()
+    broken = _location(drop=rain_day)
+    assert date(2025, 1, 5) in [row.day for row in intact.daily]
+    assert date(2025, 1, 5) not in [row.day for row in broken.daily]
+    full = build_chart(intact)
+    chart = build_chart(broken)
+    assert full is not None and chart is not None
+    # Столбиков ровно по суткам отчёта, и у суток пропуска столбика нет.
+    assert len(_precip_bars(full)) == len(intact.daily)
+    assert len(_precip_bars(chart)) == len(broken.daily)
+    assert chart.days == full.days  # ось та же: сутки не исчезли, они пусты
+    missing = chart.days.index(date(2025, 1, 5))
+    left, right = chart.x_of(missing), chart.x_of(missing + 1)
+    assert not [prim for prim in _precip_bars(chart) if _in_column(prim, left, right)]
+    # Капля дождя пропала вместе со своими сутками, а не переехала к соседям.
+    assert not [prim for prim in _precip_droplets(chart) if _in_column(prim, left, right)]
+    assert len(_precip_droplets(chart)) == len(_precip_droplets(full)) - 1
+
+
+def test_precip_icons_fit_their_column_even_when_axis_is_compressed() -> None:
+    """Значок вида вписан в столбец суток: у длинного окна он мельчает, а не наезжает.
+
+    Столбец длинной реконструкции уже пары значков (16 + 16 пикселей), поэтому
+    размер берётся из ширины столбца: значок обязан остаться в своих сутках, даже
+    когда ось сжата, — иначе вид суток читался бы по соседнему столбцу (P1).
+    """
+    for hours in (ARCHIVE_HOURS + FORECAST_HOURS, ARCHIVE_HOURS + 24 * 120):
+        chart = build_chart(_location(hours=hours, corridor=False))
+        assert chart is not None
+        icons: list[Rect | Line | Polygon] = [*_precip_droplets(chart), *_precip_strokes(chart)]
+        assert icons, hours
+        for prim in icons:
+            inside = [
+                index
+                for index in range(len(chart.days))
+                if _in_column(prim, chart.x_of(index), chart.x_of(index + 1))
+            ]
+            assert len(inside) == 1, (hours, prim)
+    compressed = build_chart(_location(hours=ARCHIVE_HOURS + 24 * 120, corridor=False))
+    assert compressed is not None
+    assert compressed.day_width < DAY_WIDTH  # у длинного окна столбец сжат
+
+
+def test_droplet_icon_is_a_drop_not_a_circle() -> None:
+    """Капля дождя — капля, а не круг с шипом: остриё вверху, низ дугой (ICE-87).
+
+    Круг, к которому сверху приставлено остриё, каплей не читается: у капли бока
+    сужаются к острию, а низ остаётся круглым. Проверка меряет силуэт дождевых суток:
+    остриё и низ стоят по оси значка, силуэт выше, чем шире, а у острия он втрое уже
+    самой широкой своей части — у прежнего значка ширина у острия почти достигала
+    самой большой.
+    """
+    item = _location()
+    chart = build_chart(item)
+    assert chart is not None
+    rain_days = [
+        index for index, row in enumerate(item.daily) if row.precip_type is PrecipType.RAIN
+    ]
+    assert rain_days
+    for index in rain_days:
+        left, right = chart.x_of(index), chart.x_of(index + 1)
+        [droplet] = [prim for prim in _precip_droplets(chart) if _in_column(prim, left, right)]
+        points = droplet.points
+        top = min(point[1] for point in points)
+        bottom = max(point[1] for point in points)
+        wide = max(point[0] for point in points) - min(point[0] for point in points)
+        height = bottom - top
+        axis = chart.x_of(index) + chart.day_width / 2
+        assert height > wide  # капля выше, чем шире: у круга с шипом это не так
+        tip = [point for point in points if point[1] == top]
+        low = [point for point in points if point[1] == bottom]
+        assert (len(tip), len(low)) == (1, 1)  # у острия и у низа — по одной вершине
+        assert tip[0][0] == pytest.approx(axis)
+        assert low[0][0] == pytest.approx(axis)
+        # К острию силуэт сужается: у острия он втрое уже самой широкой части.
+        widths = [_width_at(points, top + height * share) for share in (0.1, 0.2, 0.3)]
+        assert widths == sorted(widths)
+        assert widths[0] < wide / 3
+
+
+def test_snowflake_icon_has_branches_on_all_six_arms() -> None:
+    """Снежинка симметрична: веточки у всех шести концов, а не у трёх (ICE-87).
+
+    У первой редакции дорожки веточки стояли только на той половине луча, что обращена
+    к его началу, поэтому из шести концов веточки были у трёх и значок выходил
+    однобоким. Проверка берёт штрихи снежных суток и требует зеркала: у каждого штриха
+    есть пара и по вертикальной оси значка, и по горизонтальной.
+    """
+    item = _location()
+    chart = build_chart(item)
+    assert chart is not None
+    snow_days = [
+        index for index, row in enumerate(item.daily) if row.precip_type is PrecipType.SNOW
+    ]
+    assert snow_days
+    for index in snow_days:
+        left, right = chart.x_of(index), chart.x_of(index + 1)
+        strokes = [prim for prim in _precip_strokes(chart) if _in_column(prim, left, right)]
+        assert strokes
+        # Вертикальный луч — самая длинная вертикаль значка: по нему и видны его оси.
+        upright = [prim for prim in strokes if prim.x0 == prim.x1]
+        axis = max(upright, key=_length)
+        assert _length(axis) == pytest.approx(max(_length(prim) for prim in strokes))
+        axis_x = axis.x0
+        axis_y = (axis.y0 + axis.y1) / 2
+        assert axis_x == pytest.approx((left + right) / 2)  # значок стоит в своих сутках
+        drawn = [_segment(prim) for prim in strokes]
+        for segment in drawn:
+            mirrored_x = _nearest(_mirror(segment, axis_x=axis_x), drawn)
+            mirrored_y = _nearest(_mirror(segment, axis_y=axis_y), drawn)
+            assert mirrored_x == pytest.approx(0.0, abs=1e-6)
+            assert mirrored_y == pytest.approx(0.0, abs=1e-6)
 
 
 def test_chart_days_follow_location_timezone() -> None:

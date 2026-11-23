@@ -157,7 +157,12 @@ def _data(item: LocationReport) -> dict[str, Any]:
 
 
 def _day(day: DailyBreakdown) -> dict[str, Any]:
-    """Сутки отчёта: величины, что были в ряду, и число часов (P7)."""
+    """Сутки отчёта: величины, что были в ряду, и число часов (P7).
+
+    Осадки идут парой: сумма суток числом и вид осадков строкой (те же значения
+    ``PrecipType``, что у часа, — ICE-87). ``null`` вместо нуля значит «не
+    измерялось», ``"none"`` и ``0.0`` — измеренное «не выпадало».
+    """
     return {
         "day": day.day.isoformat(),
         "h_ice_m": day.h_ice_m,
@@ -169,6 +174,8 @@ def _day(day: DailyBreakdown) -> dict[str, Any]:
         "temp_max_c": day.temp_max_c,
         "wind_ms": day.wind_ms,
         "cloud_fraction": day.cloud_fraction,
+        "precip_kg_m2": day.precip_kg_m2,
+        "precip_type": None if day.precip_type is None else day.precip_type.value,
         "atdd_c_day": day.atdd_c_day,
         "hours": day.hours,
         "gaps": day.gaps,

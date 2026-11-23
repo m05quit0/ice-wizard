@@ -35,7 +35,8 @@ from typing import TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..models import PRESET_MODELS
-from ..providers.base import HourlySeries
+from ..models.base import PrecipType
+from ..providers.base import HourlySeries, combine_precip_types
 from ..ranking import Ranking, RankingEntry, RankingThresholds, local_zone
 from ..state import StateSeries
 from ..units import SECONDS_PER_HOUR, atdd_k_s, k_s_to_c_day, m_to_cm
@@ -117,7 +118,7 @@ class LocationMeta:
 
 @dataclass(frozen=True)
 class DailyBreakdown:
-    """Сутки отчёта (FR-32): толщина, снег, температура, ветер и облачность.
+    """Сутки отчёта (FR-32): толщина, снег, температура, ветер, облачность и осадки.
 
     Сутки — календарные в поясе локации (:attr:`LocationMeta.timezone`), те же,
     что считает ранжирование (``h_ice_daily_m``): столбцы ``+N`` консольной
@@ -145,6 +146,22 @@ class DailyBreakdown:
 
     cloud_fraction: float | None = None
     """Средняя за сутки облачность, доля 0…1 (P1); ``None`` — облачности не было (P7)."""
+
+    precip_kg_m2: float | None = None
+    """Сумма осадков за сутки, кг/м² (1 кг/м² ≡ 1 мм слоя воды).
+
+    Осадки складываются, а не усредняются: сумма суток — это то, что выпало.
+    ``None`` — измеренных осадков в сутках не было вовсе, ``0.0`` — измеренный
+    ноль («не выпадало»): это разные вещи, и отчёт их не путает (P7).
+    """
+
+    precip_type: PrecipType | None = None
+    """Вид осадков суток: свёртка видов часов (:func:`combine_precip_types`).
+
+    ``NONE``, ``RAIN``, ``SNOW``, ``MIXED`` и ``UNKNOWN`` — то же правило, которым
+    час складывается из сводок станции: за сутки дождь рядом со снегом дают смешанные
+    осадки. ``None`` — источник вида не называл ни в один час суток (FR-07, P7).
+    """
 
     atdd_c_day: float = 0.0
     """Градусо-сутки оттепели за сутки, °C·сут — по часам, что есть в ряду (P7)."""
@@ -592,7 +609,9 @@ def _daily_breakdown(
     Температура, ветер и облачность суток считаются по часам, что есть в ряду:
     пропуски не подменяются нулём (P7), а ``hours < 24`` показывает, что сутки
     неполные. Толщина и снег берутся на последний час суток — он и есть итог
-    суток, как в ``h_ice_daily_m``.
+    суток, как в ``h_ice_daily_m``. Осадки суток — сумма и свёртка видов часов
+    (:func:`combine_precip_types`): дождь рядом со снегом дают смешанные осадки
+    (ICE-87), а сутки без измеренных осадков остаются ``None``, не нулём (P7).
     """
     zone = local_zone(timezone)
     by_day: dict[date, list[int]] = {}
@@ -607,6 +626,12 @@ def _daily_breakdown(
         temps = _values(series.points[index].temp_c for index in indexes)
         winds = _values(series.points[index].wind_ms for index in indexes)
         clouds = _values(series.points[index].cloud_fraction for index in indexes)
+        precips = _values(series.points[index].precip_kg_m2 for index in indexes)
+        kinds: list[PrecipType] = []
+        for index in indexes:
+            kind = series.points[index].precip_type
+            if kind is not None:
+                kinds.append(kind)
         rows.append(
             DailyBreakdown(
                 day=day,
@@ -619,6 +644,8 @@ def _daily_breakdown(
                 temp_max_c=max(temps) if temps else None,
                 wind_ms=sum(winds) / len(winds) if winds else None,
                 cloud_fraction=sum(clouds) / len(clouds) if clouds else None,
+                precip_kg_m2=sum(precips) if precips else None,
+                precip_type=combine_precip_types(kinds) if kinds else None,
                 atdd_c_day=k_s_to_c_day(atdd_k_s(temps, SECONDS_PER_HOUR)),
                 hours=len(indexes),
             )

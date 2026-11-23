@@ -11,12 +11,16 @@
    «отсечка снега» (``snow.max_depth_m``) с подписями, а если коридор пресетов
    посчитан — его полоса (FR-40);
 3. ветер, м/с — линией;
-4. облачность, % — заливкой 0…100 %.
+4. облачность, % — заливкой 0…100 %;
+5. осадки, мм — столбиком суммы за сутки, а вид осадков значком над столбиком:
+   капля — дождь, снежинка — снег, обе — смешанные осадки (ICE-87).
 
 Вёрстка ничего не считает (P2): все величины приходят из готового отчёта
 (:class:`~icewizard.report.model.DailyBreakdown` и :class:`DailyCorridor`), а здесь
 только шкалы, координаты и подписи. Пропуск не превращается в ноль (P7): сутки
-без величины рвут линию, а не тянут её к нулю, и разрыв виден на картинке.
+без величины рвут линию, а не тянут её к нулю, и разрыв виден на картинке. Тем же
+правилом стоит дорожка осадков: столбик — сумма суток, а у суток без измеренной
+величины столбика нет вовсе, и значка вида над ним тоже нет.
 
 Результат сборки — сцена примитивов (:mod:`icewizard.report.raster`): пиксели,
 шрифт и запись файла живут там, а здесь — что где стоит. Поэтому ту же сцену
@@ -29,8 +33,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from math import ceil, floor, log10
+from math import acos, ceil, cos, floor, log10, pi, radians, sin
+from typing import TypeVar
 
+from ..models.base import PrecipType
 from ..ranking import local_zone
 from . import font
 from .model import DailyBreakdown, LocationReport, cm_value, moment_pair
@@ -44,6 +50,8 @@ __all__ = [
     "chart_name",
     "chart_png",
 ]
+
+_T = TypeVar("_T")
 
 #: Сколько пикселей отведено одним суткам, если места хватает, и минимум при длинном окне.
 #: Столбец в полтора раза шире исходного (``34``): картинка, которую просил владелец,
@@ -72,6 +80,9 @@ TEMPERATURE_HEIGHT = 122
 THICKNESS_HEIGHT = 158
 WIND_HEIGHT = 98
 CLOUD_HEIGHT = 98
+#: Осадки ниже облачности: столбику нужна высота, а значку вида — своя полоса над шкалой
+#: (``PRECIP_ICON_BAND``), поэтому дорожка выше соседних на эту полосу.
+PRECIP_HEIGHT = 124
 
 #: Подписи дорожек: что на них смотреть (FR-30: у каждой дорожки своя шкала).
 TEMPERATURE_TITLE = "ТЕМПЕРАТУРА, °C"
@@ -82,6 +93,34 @@ WIND_TITLE = "ВЕТЕР, М/С"
 WIND_LEGEND = "СРЕДНЯЯ ЗА СУТКИ СКОРОСТЬ"
 CLOUD_TITLE = "ОБЛАЧНОСТЬ, %"
 CLOUD_LEGEND = "СРЕДНЯЯ ЗА СУТКИ ДОЛЯ НЕБА"
+PRECIP_TITLE = "ОСАДКИ, ММ"
+PRECIP_LEGEND = "СУММА ЗА СУТКИ СТОЛБИКОМ; ЗНАЧОК — КАПЛЯ ДОЖДЬ, СНЕЖИНКА СНЕГ, ОБЕ СМЕШАННЫЕ"
+
+#: Расшифровка значков дорожки осадков: подпись дорожки с легендой видна только на
+#: широком окне, а значок обязан быть объяснён на любой картинке (FR-30, P7).
+PRECIP_KEY = (
+    "ОСАДКИ: ЗНАЧОК — КАПЛЯ ДОЖДЬ, СНЕЖИНКА СНЕГ, ОБЕ СМЕШАННЫЕ;"
+    " БЕЗ ЗНАЧКА — ВИД НЕ НАЗВАН"
+)
+#: Размер квадрата под значок вида и промежуток между двумя значками, пиксели.
+PRECIP_ICON_SIZE = 16.0
+PRECIP_ICON_GAP = 4.0
+#: Полоса значков вида над шкалой: квадрат значка и промежуток до шкалы. Шкала дорожки
+#: начинается ниже полосы (``Track.pad_top``), поэтому значок стоит над столбиком даже
+#: у самой большой суммы суток, а не поверх него (ICE-87).
+PRECIP_ICON_BAND = PRECIP_ICON_SIZE + PRECIP_ICON_GAP
+#: Форма значков в долях стороны квадрата: высота и ширина капли (остриё — по центру
+#: верхней стороны, низ — дуга её низа, бока — касательные к ней), число точек этой
+#: дуги, радиус лучей снежинки, длина веточки и где они сидят на луче. Капля выше,
+#: чем шире: у касательных не было бы острия, будь она круглой. Веточка у каждого
+#: конца луча одна: пара веточек на шести концах — ещё силуэт, а две пары, как было у
+#: первой редакции, — уже каша в клетке 16 пикселей (проверено растром, ICE-87).
+DROPLET_HEIGHT = 0.94
+DROPLET_WIDTH = 0.72
+DROPLET_STEPS = 18
+SNOWFLAKE_RADIUS = 0.48
+SNOWFLAKE_BRANCH = 0.34
+SNOWFLAKE_BRANCHES = (0.85,)
 
 #: Палитра: тёмное — посчитанное, светлое — подложки, цвета порогов различимы между собой.
 INK: Color = (28, 32, 38)
@@ -104,6 +143,12 @@ TEMP_MIN: Color = (34, 102, 172)
 WIND: Color = (34, 128, 104)
 CLOUD_FILL: Color = (216, 221, 230)
 CLOUD: Color = (100, 108, 120)
+#: Осадки: заливка столбика суток и чернила столбика со значком вида. Замер по ICE-87:
+#: худшая пара чернил с цветами графика — CLOUD, ΔE 21.9 (порог `palette.DELTA_E_MIN`
+#: 20), контраст к белому листу 6.08; заливка отличается от ближайшей чужой заливки
+#: (WEEKEND_FORECAST_BAND) на ΔE 12.4 — она лежит на своей дорожке и с чужими не спорит.
+PRECIP_FILL: Color = (196, 233, 231)
+PRECIP: Color = (12, 106, 140)
 CORRIDOR_BAND: Color = (255, 246, 206)
 CORRIDOR_BORDER: Color = (196, 170, 66)
 CORRIDOR_TEXT: Color = (138, 114, 30)
@@ -131,6 +176,14 @@ class Track:
     ticks: tuple[float, ...]
     scale: float = 1.0
     decimals: int = 0
+    pad_top: float = TRACK_PAD
+    """Отступ верха шкалы от верха области данных.
+
+    У всех дорожек он одинаков — рамка дорожки не должна липнуть к краю данных, —
+    но дорожка осадков вырезает над шкалой полосу значков вида
+    (:data:`PRECIP_ICON_BAND`): столбик растёт от нуля вверх и у самой большой
+    суммы суток дошёл бы ровно туда, где стоят значки (ICE-87).
+    """
 
     @property
     def plot_top(self) -> float:
@@ -140,7 +193,7 @@ class Track:
     @property
     def y_top(self) -> float:
         """Верх шкалы внутри дорожки (с отступом от рамки)."""
-        return self.plot_top + TRACK_PAD
+        return self.plot_top + self.pad_top
 
     @property
     def y_bottom(self) -> float:
@@ -239,12 +292,14 @@ class _Scene:
         self.rows = rows
         self.parts: list[Primitive] = []
 
-    def series(self, getter: Callable[[DailyBreakdown], float | None]) -> list[float | None]:
+    def series(self, getter: Callable[[DailyBreakdown], _T | None]) -> list[_T | None]:
         """Величина по столбцам оси: суток нет в отчёте — величины тоже нет (P7).
 
         Именно здесь пропуск становится ``None``: список величин идёт по столбцам
         оси, а не по строкам отчёта, поэтому выпавшие сутки рвут линию, а не
-        сдвигают её влево и не закрывают дыру соседями.
+        сдвигают её влево и не закрывают дыру соседями. Величина может быть и не
+        числом — дорожка осадков берёт так вид осадков суток (ICE-87); пропуск и
+        там остаётся ``None``, и значок над столбиком тогда не рисуется.
         """
         return [
             None if (row := self.rows.get(day)) is None else getter(row) for day in self.days
@@ -298,6 +353,7 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
     _draw_thickness(scene, item, tracks[1], target)
     _draw_wind(scene, tracks[2])
     _draw_cloud(scene, tracks[3])
+    _draw_precip(scene, tracks[4])
     _draw_right_labels(scene, item, tracks, target)
     _draw_forecast_line(scene, forecast_x, plot_top, plot_bottom)
     _draw_footer(scene, footer, plot_bottom)
@@ -318,7 +374,7 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
 
 
 def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...]:
-    """Собрать дорожки со своими шкалами: температура, толщина, ветер, облачность.
+    """Собрать дорожки со своими шкалами: температура, толщина, ветер, облачность, осадки.
 
     ``top`` — где начинается первая дорожка (ниже шапки), дальше они идут вниз с
     промежутком. Границы шкал считаются по самим величинам ряда плюс пороги и
@@ -348,15 +404,31 @@ def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...
         _bounds(thickness, 4),
         _bounds(winds, 3),
         (0.0, 1.0, (0.0, 0.5, 1.0)),
+        # Ноль входит в шкалу осадков всегда: столбик читается от основания, и
+        # «сутки без осадков» обязаны стоять на нём, а не висеть в воздухе.
+        _bounds([*scene.series(lambda row: row.precip_kg_m2), 0.0], 3),
     )
+    # Строка дорожки: подпись, легенда, высота вместе со строкой подписи, множитель
+    # единиц подписи (1/м → см), знаков после запятой и отступ верха шкалы от верха
+    # области данных (у осадков он больше — см. ``Track.pad_top``).
     definitions = (
-        (TEMPERATURE_TITLE, TEMPERATURE_LEGEND, TEMPERATURE_HEIGHT, 1.0),
-        (THICKNESS_TITLE, THICKNESS_LEGEND, THICKNESS_HEIGHT, 100.0),
-        (WIND_TITLE, WIND_LEGEND, WIND_HEIGHT, 1.0),
-        (CLOUD_TITLE, CLOUD_LEGEND, CLOUD_HEIGHT, 100.0),
+        (TEMPERATURE_TITLE, TEMPERATURE_LEGEND, TEMPERATURE_HEIGHT, 1.0, 0, TRACK_PAD),
+        (THICKNESS_TITLE, THICKNESS_LEGEND, THICKNESS_HEIGHT, 100.0, 0, TRACK_PAD),
+        (WIND_TITLE, WIND_LEGEND, WIND_HEIGHT, 1.0, 0, TRACK_PAD),
+        (CLOUD_TITLE, CLOUD_LEGEND, CLOUD_HEIGHT, 100.0, 0, TRACK_PAD),
+        # Осадки — миллиметры с десятыми: шкала начинается с нуля, а шаг у такого
+        # ряда бывает половинным (0.5 мм), поэтому целые знаки дали бы «0 0 1».
+        (
+            PRECIP_TITLE,
+            PRECIP_LEGEND,
+            PRECIP_HEIGHT,
+            1.0,
+            1,
+            TRACK_PAD + PRECIP_ICON_BAND,
+        ),
     )
     tracks: list[Track] = []
-    for (title, legend, height, scale), (low, high, ticks) in zip(
+    for (title, legend, height, scale, decimals, pad_top), (low, high, ticks) in zip(
         definitions, axes, strict=True
     ):
         tracks.append(
@@ -369,6 +441,8 @@ def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...
                 high=high,
                 ticks=ticks,
                 scale=scale,
+                decimals=decimals,
+                pad_top=pad_top,
             )
         )
         top += height + TRACK_GAP
@@ -553,6 +627,131 @@ def _draw_cloud(scene: _Scene, track: Track) -> None:
         scene.add(*_strokes(_step(run, clouds, scene, track), CLOUD))
 
 
+def _draw_precip(scene: _Scene, track: Track) -> None:
+    """Дорожка осадков: столбик суммы за сутки и значок вида над ним (FR-30, ICE-87).
+
+    Столбик, а не линия: у осадков есть естественный ноль «не выпадало», поэтому
+    высота читается как величина, а линия теряла бы ноль из виду (у ветра и
+    облачности дорожки другие именно поэтому). Сутки без измеренной суммы не
+    рисуются вовсе: пустой столбик сказал бы «ноль» там, где измерений не было
+    (P7), и значка вида над такими сутками тоже нет. Вид осадков показан значком,
+    а не цветом: цвет уже занят величиной (P1), а капля и снежинка читаются и на
+    печати, и в пересланной картинке.
+    """
+    values = scene.series(lambda row: row.precip_kg_m2)
+    kinds = scene.series(lambda row: row.precip_type)
+    base = track.y(0.0)
+    for index, value in enumerate(values):
+        if value is None:
+            continue
+        top = track.y(value)
+        left = scene.x(index)
+        scene.add(
+            Rect(left, top, left + scene.day_width, base, PRECIP_FILL),
+            Line(left, top, left + scene.day_width, top, PRECIP, width=2),
+        )
+    for index, kind in enumerate(kinds):
+        if values[index] is None or kind is None:
+            continue
+        _draw_precip_icon(scene, track, index, kind)
+
+
+def _draw_precip_icon(scene: _Scene, track: Track, index: int, kind: PrecipType) -> None:
+    """Значок вида осадков над столбиком суток: капля, снежинка или обе (ICE-87).
+
+    Значок вписан в квадрат со стороной :data:`PRECIP_ICON_SIZE` и стоит в полосе
+    над шкалой (``Track.pad_top``): он говорит о виде, а не о количестве, поэтому не
+    «плавает» по высоте вместе со столбиком и не спорит с ним за одно место даже у
+    большой суммы суток. Квадрат вписывается в столбец суток, поэтому соседние сутки
+    значок не перекрывает, а у сжатого окна значок мельчает вместе со столбцом; когда
+    в столбце не остаётся даже четырёх пикселей, значок не рисуется — каша из двух
+    силуэтов хуже их отсутствия (P7).
+    """
+    mixed = kind is PrecipType.MIXED
+    count = 2 if mixed else 1
+    size = min(
+        PRECIP_ICON_SIZE, (scene.day_width - 2 - (count - 1) * PRECIP_ICON_GAP) / count
+    )
+    if size <= 4:
+        return
+    left = scene.x(index) + (scene.day_width - (size * count + PRECIP_ICON_GAP * (count - 1))) / 2
+    center_y = (track.plot_top + TRACK_PAD + track.y_top) / 2
+    if kind is PrecipType.RAIN or mixed:
+        _draw_droplet(scene, left + size / 2, center_y, size, PRECIP)
+    if kind is PrecipType.SNOW or mixed:
+        snowflake_x = left + size + PRECIP_ICON_GAP + size / 2 if mixed else left + size / 2
+        _draw_snowflake(scene, snowflake_x, center_y, size, PRECIP)
+
+
+def _draw_droplet(
+    scene: _Scene, center_x: float, center_y: float, size: float, color: Color
+) -> None:
+    """Капля — дождь: остриё вверху, низ дугой, бока — касательные к ней (ICE-87).
+
+    Капля вписана в квадрат значка: остриё стоит по центру верхней стороны, самый низ
+    силуэта — на нижней, ширина задана отдельно (капля выше, чем шире, иначе она
+    читалась бы кругом). Бока проведены **касательными** к дуге низа, а не хордами:
+    у касательной нет излома на стыке с дугой, поэтому силуэт и читается каплей, а не
+    кругом с приставленным сверху шипом. Кривых у слоя примитивов нет, поэтому дуга
+    низа набрана :data:`DROPLET_STEPS` точками, и её низ — самая нижняя точка силуэта.
+    """
+    width = size * DROPLET_WIDTH
+    height = size * DROPLET_HEIGHT
+    radius = width / 2
+    top = center_y - height / 2
+    circle_y = center_y + height / 2 - radius  # центр дуги низа: её низ и есть низ силуэта
+    tilt = acos(radius / (circle_y - top))  # на сколько дуга отстоит от оси до касания
+    outline: list[Point] = [(center_x, top)]
+    span = 2 * pi - 2 * tilt
+    for index in range(DROPLET_STEPS + 1):
+        angle = tilt + span * index / DROPLET_STEPS
+        outline.append((center_x + radius * sin(angle), circle_y - radius * cos(angle)))
+    scene.add(Polygon(points=tuple(outline), color=color))
+
+
+def _draw_snowflake(
+    scene: _Scene, center_x: float, center_y: float, size: float, color: Color
+) -> None:
+    """Снежинка — снег: три луча через центр и веточки на каждом из шести концов (ICE-87).
+
+    Лучи идут через 60°: у такой звезды шесть концов, как у снежинки. Веточки стоят
+    под 60° к своему лучу, как у настоящей снежинки, но коротки — в мелком размере
+    важна форма силуэта, а не подробности. Веточки есть у **каждого** конца: у первой
+    редакции дорожки они стояли только на той половине луча, что обращена к его
+    началу, поэтому веточки были у трёх концов из шести, и снежинка выходила однобокой.
+    Пара веточек на конец, а не две: в клетке 16 пикселей вторая пара сливается с
+    первой в пятно (проверено растром).
+    """
+    radius = size * SNOWFLAKE_RADIUS
+    branch = radius * SNOWFLAKE_BRANCH
+    for index in range(3):
+        angle = radians(60 * index)
+        step_x, step_y = sin(angle), -cos(angle)
+        scene.add(
+            Line(
+                center_x - step_x * radius,
+                center_y - step_y * radius,
+                center_x + step_x * radius,
+                center_y + step_y * radius,
+                color,
+                width=2,
+            )
+        )
+        for half in (1, -1):  # обе половины луча: у снежинки все шесть концов равны
+            for share in SNOWFLAKE_BRANCHES:
+                foot = (
+                    center_x + half * step_x * radius * share,
+                    center_y + half * step_y * radius * share,
+                )
+                for side in (-1, 1):
+                    tip = _rotate(
+                        (foot[0] + half * step_x * branch, foot[1] + half * step_y * branch),
+                        foot,
+                        side * 60.0,
+                    )
+                    scene.add(Line(foot[0], foot[1], tip[0], tip[1], color, width=2))
+
+
 def _draw_thresholds(scene: _Scene, item: LocationReport, track: Track) -> None:
     """Три линии порогов локации с подписями (FR-39): катание, комфорт, отсечка снега.
 
@@ -583,8 +782,10 @@ def _draw_right_labels(
 
     Числа берутся из целевого момента (строки отчёта), а не с последнего часа
     ряда: картинка обязана сходиться с таблицей и со строкой «Лёд» в шапке.
+    Осадки подписаны суммой суток: часового поля в отчёте нет, а столбик на
+    дорожке рисует ту же суточную величину, что и подпись (ICE-87).
     """
-    temperature, thickness, wind, cloud = tracks
+    temperature, thickness, wind, cloud, precip = tracks
     entry = item.entry
     rows: list[tuple[float, str, Color]] = [
         (thickness.y(entry.h_ice_m), f"ЛЁД {cm_value(entry.h_ice_m)}", ICE),
@@ -600,6 +801,8 @@ def _draw_right_labels(
         rows.append(
             (cloud.y(target.cloud_fraction), f"ОБЛАЧНОСТЬ {target.cloud_fraction * 100:.0f}", CLOUD)
         )
+    if target.precip_kg_m2 is not None:
+        rows.append((precip.y(target.precip_kg_m2), f"ОСАДКИ {target.precip_kg_m2:.1f}", PRECIP))
     spread = _spread([row[0] for row in rows], font.LINE + 1)
     for (_, text, color), y in zip(rows, spread, strict=True):
         scene.add(Text(scene.x_right + 6, y, text, color, valign="middle"))
@@ -653,11 +856,12 @@ def _subtitle(item: LocationReport, model: str, width: int) -> tuple[str, ...]:
 
 
 def _footer_lines(item: LocationReport, width: int) -> tuple[str, ...]:
-    """Подвал: что значат штрихи, оговорка и атрибуция источников (FR-37, FR-38).
+    """Подвал: что значат штрихи и значки, оговорка и атрибуция источников (FR-37, FR-38).
 
     Оговорка обязана быть на картинке: её отчуждают отдельно от отчёта (её
     пересылают), а без оговорки и атрибуции расчёт читался бы как измерение
-    безымянного источника.
+    безымянного источника. Значки осадков расшифрованы здесь, а не в легенде
+    дорожки: легенда видна только на широком окне, а значок — на любой картинке.
     """
     if item.forecast_from is None:
         hints = "ТОЛЬКО АРХИВ: ПРОГНОЗА В ОКНЕ НЕТ; РАЗРЫВ ЛИНИИ — ПРОПУСК СУТОК"
@@ -667,6 +871,14 @@ def _footer_lines(item: LocationReport, width: int) -> tuple[str, ...]:
             " РАЗРЫВ ЛИНИИ — ПРОПУСК СУТОК"
         )
     lines = [hints]
+    if any(
+        row.precip_type in (PrecipType.RAIN, PrecipType.SNOW, PrecipType.MIXED)
+        for row in item.daily
+    ):
+        # Значок вида стоит только над сутками, где вид назван источником, поэтому
+        # расшифровка появляется тогда же, когда на дорожке есть хоть один значок:
+        # объяснять значки, которых не нарисовано, значило бы врать о картинке (P7).
+        lines.append(PRECIP_KEY)
     source = item.meta.archive_attribution
     if item.meta.forecast_attribution:
         source = (
@@ -924,6 +1136,20 @@ def _step(
         points.append((scene.x(index), y))
         points.append((scene.x(index + 1), y))
     return tuple(points)
+
+
+def _rotate(point: Point, center: Point, degrees: float) -> Point:
+    """Повернуть точку вокруг центра на угол в градусах (``y`` растёт вниз, как в холсте).
+
+    Нужна веточкам снежинки: они стоят под 60° к своему лучу, и считать их второй
+    раз через синусы с косинусами было бы тем же самым, но с другим знаком ошибки.
+    """
+    angle = radians(degrees)
+    dx, dy = point[0] - center[0], point[1] - center[1]
+    return (
+        center[0] + dx * cos(angle) - dy * sin(angle),
+        center[1] + dx * sin(angle) + dy * cos(angle),
+    )
 
 
 def _area(points: Sequence[Point], base_y: float) -> tuple[Point, ...]:

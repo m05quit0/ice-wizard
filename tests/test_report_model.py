@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from icewizard.config import tz_database_available
 from icewizard.models import PRESET_MODELS
-from icewizard.models.base import IceState
+from icewizard.models.base import IceState, PrecipType
 from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
 from icewizard.ranking import (
     EXCLUSION_ICE_BELOW_MIN,
@@ -75,6 +75,7 @@ from icewizard.report import (
 )
 from icewizard.report.console import day_days, day_labels
 from icewizard.report.csv_out import all_days, columns
+from icewizard.report.markdown import day_table
 from icewizard.report.ranking_chart import RANKING_IMAGE_KEY
 from icewizard.snow import SnowParams
 from icewizard.state import StateSeries, integrate
@@ -92,14 +93,26 @@ FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на исто
 INITIAL = "замер 2024-12-01 (8 см)"
 
 
-def _hour(index: int, temp_c: float | None, snowfall_kg_m2: float = 0.0) -> HourlyPoint:
-    """Час ряда от :data:`START` с шагом 1 ч: 3 м/с и половина неба, как в 1.8.D."""
+def _hour(
+    index: int,
+    temp_c: float | None,
+    snowfall_kg_m2: float = 0.0,
+    precip_kg_m2: float | None = None,
+    precip_type: PrecipType | None = None,
+) -> HourlyPoint:
+    """Час ряда от :data:`START` с шагом 1 ч: 3 м/с и половина неба, как в 1.8.D.
+
+    Осадки часа задаются парой «масса и вид» (ICE-87): каждую можно не задавать
+    вовсе — тогда час просто не участвует ни в сумме, ни в свёртке видов суток.
+    """
     return HourlyPoint(
         time_utc=START + timedelta(hours=index),
         temp_c=temp_c,
         wind_ms=3.0,
         cloud_fraction=0.5,
         snowfall_kg_m2=snowfall_kg_m2 if snowfall_kg_m2 > 0.0 else None,
+        precip_kg_m2=precip_kg_m2,
+        precip_type=precip_type,
     )
 
 
@@ -113,6 +126,10 @@ class _Case:
     temp_c: float = -10.0
     temps: Sequence[float | None] | None = None
     snow_kg_m2: float = 0.0
+    #: Осадки всех часов локации одной парой: масса и вид (ICE-87). ``None`` —
+    #: источник осадков не даёт вовсе, и сутки отчёта остаются без суммы (P7).
+    precip_kg_m2: float | None = None
+    precip_type: PrecipType | None = None
     hours: int = ARCHIVE_HOURS + FORECAST_HOURS
     min_ice_m: float = 0.07
     comfortable_ice_m: float = 0.10
@@ -128,7 +145,10 @@ class _Case:
         """Ряд локации: часы от :data:`START` с постоянной температурой и снегом."""
         values = list(self.temps) if self.temps is not None else [self.temp_c] * self.hours
         return HourlySeries.from_points(
-            [_hour(index, temp, self.snow_kg_m2) for index, temp in enumerate(values)],
+            [
+                _hour(index, temp, self.snow_kg_m2, self.precip_kg_m2, self.precip_type)
+                for index, temp in enumerate(values)
+            ],
             source=ATTRIBUTION,
             kind=SeriesKind.MERGED,
             seams=(START + timedelta(hours=ARCHIVE_HOURS),),
@@ -486,6 +506,98 @@ def test_daily_temperature_keeps_gaps_visible() -> None:
     assert day.temp_avg_c == pytest.approx((-30.0 - 300.0) / 18.0)
     assert day.atdd_c_day == pytest.approx(0.0)
     assert item.data_text == "120 ч, покрытие 95%, без температуры 6 ч"
+
+
+def test_daily_precipitation_sums_hours_and_folds_kinds() -> None:
+    """Осадки суток — сумма часов и свёртка их видов (ICE-87, FR-27).
+
+    Сумма, а не средняя: за сутки важно, сколько выпало. Вид суток складывается из
+    видов часов тем же правилом, что вид часа — из сводок станции
+    (:func:`combine_precip_types`): дождь рядом со снегом дают смешанные осадки.
+    Сутки без измеренной массы остаются без суммы, а часы без вида не мешают массе:
+    «не измеряли» и «не выпадало» — разные вещи (P7).
+    """
+    kinds: list[PrecipType | None] = (
+        [PrecipType.RAIN] * 24
+        + [PrecipType.SNOW] * 12
+        + [PrecipType.RAIN] * 11
+        + [PrecipType.NONE]
+        + [None] * 24  # 03.01: масса измерена, вида источник не назвал
+        + [None] * 24  # 04.01: осадков в ряду нет вовсе
+        + [PrecipType.NONE] * 24  # 05.01: измеренный ноль
+    )
+    amounts: list[float | None] = (
+        [0.05] * 24 + [0.1] * 23 + [0.0] + [0.15] * 24 + [None] * 24 + [0.0] * 24
+    )
+    assert len(kinds) == len(amounts) == 5 * 24
+    points = [
+        _hour(index, -10.0, precip_kg_m2=amount, precip_type=kind)
+        for index, (amount, kind) in enumerate(zip(amounts, kinds, strict=True))
+    ]
+    series = HourlySeries.from_points(points, source=ATTRIBUTION, kind=SeriesKind.MERGED)
+    states = integrate(
+        series.to_forcing(), model="energy", init_state=IceState(h_ice_m=0.10), snow=SnowParams()
+    )
+    forecast_from = START + timedelta(hours=ARCHIVE_HOURS)
+    entry = rank_locations(
+        [
+            RankingInput(
+                location_id="senezh",
+                name="Озеро Сенеж",
+                series=series,
+                states=states,
+                forecast_from=forecast_from,
+            )
+        ]
+    ).best
+    assert entry is not None
+    # Паспорт без пояса — сутки UTC, значит сутки окна и сутки разбивки совпадают.
+    item = build_location_report(
+        LocationMeta(location_id="senezh", name="Озеро Сенеж"),
+        series=series,
+        states=states,
+        entry=entry,
+        forecast_from=forecast_from,
+    )
+    rows = {row.day: row for row in item.daily}
+    assert list(rows) == [date(2025, 1, day) for day in (1, 2, 3, 4, 5)]
+    assert rows[date(2025, 1, 1)].precip_kg_m2 == pytest.approx(24 * 0.05)
+    assert rows[date(2025, 1, 1)].precip_type is PrecipType.RAIN
+    # Дождь и снег в одних сутках — смешанные осадки, а «сухо» вида не меняет.
+    assert rows[date(2025, 1, 2)].precip_kg_m2 == pytest.approx(23 * 0.1)
+    assert rows[date(2025, 1, 2)].precip_type is PrecipType.MIXED
+    assert rows[date(2025, 1, 3)].precip_kg_m2 == pytest.approx(24 * 0.15)
+    assert rows[date(2025, 1, 3)].precip_type is None  # вид не назван — и это не «не было»
+    assert rows[date(2025, 1, 4)].precip_kg_m2 is None  # осадков в ряду не было вовсе
+    assert rows[date(2025, 1, 4)].precip_type is None
+    # Измеренный ноль отличим от пропуска: 0 мм и вид «без осадков» (P7).
+    assert rows[date(2025, 1, 5)].precip_kg_m2 == pytest.approx(0.0)
+    assert rows[date(2025, 1, 5)].precip_type is PrecipType.NONE
+
+
+def test_json_carries_daily_precipitation() -> None:
+    """``json`` выгружает осадки суток парой «сумма и вид»: числом и строкой (FR-30, ICE-87).
+
+    Число суток — та же сумма, что высота столбика на графике, а вид — то же
+    значение ``PrecipType``, что у часа ряда: машинный читатель не должен
+    восстанавливать вид из температуры. Ряд без осадков даёт ``null`` — пропуск
+    не превращается в ноль (P7).
+    """
+    measured = _report([_Case(precip_kg_m2=0.03, precip_type=PrecipType.SNOW)])
+    payload = json.loads(render_json(measured))["locations"][0]
+    days = {day["day"]: day for day in payload["daily"]}
+    # Сутки пояса локации: крайние неполные, поэтому сумма считается по их часам.
+    assert days["2025-01-02"]["precip_kg_m2"] == pytest.approx(24 * 0.03)
+    assert days["2025-01-02"]["precip_type"] == "snow"
+    assert days["2025-01-06"]["precip_kg_m2"] == pytest.approx(3 * 0.03)
+    assert days["2025-01-04"]["precip_type"] == "snow"
+
+    empty = _report([_Case(precip_kg_m2=None, precip_type=None)])
+    blank = json.loads(render_json(empty))["locations"][0]["daily"]
+    assert {day["precip_kg_m2"] for day in blank} == {None}
+    assert {day["precip_type"] for day in blank} == {None}
+    # Таблицы ``md``, консоли и ``csv`` не растут: те же величины показывает картинка.
+    assert "Осадки" not in day_table(empty.locations[0].daily)
 
 
 def test_report_shows_missing_hours() -> None:
