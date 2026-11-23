@@ -17,6 +17,14 @@
 нули вместо пропусков (P7), а уговор картинки: перенос применён и к величинам, и
 к месту, и о нём сказано подписью под шапкой.
 
+Ломаная есть у каждой строки, и цвет у каждой свой
+(:mod:`icewizard.report.palette`): строк столько, сколько локаций отчёта, и одна
+общая линия не сказала бы, чья она. «В рейтинге / вне рейтинга» картинка не
+различает (ICE-85): рейтинг FR-25 относится к целевому моменту, а столбцы — ко
+всему окну прогноза, и в сутки, которых фильтр не касался, место у локации есть.
+Место строки — её место в столбце-якоре; у кого места нет вовсе (данных не было),
+тот стоит внизу и подписан прочерком, как и раньше.
+
 Вёрстка ничего не считает (P2): величины берутся из суток отчёта
 (:class:`~icewizard.report.model.DailyBreakdown`), а место — порядок локаций по
 этим суткам по тем же признакам, что FR-26 называет для целевого момента.
@@ -34,6 +42,7 @@ from ..ranking import local_zone
 from . import font
 from .chart import AXIS, FORECAST_BAND, GRID, INK, MUTED, SEAM
 from .model import LocationReport, Report, cm_value, day_columns, moment_pair
+from .palette import line_color
 from .raster import WHITE, Color, Line, Point, Primitive, Rect, Text, paint
 from .texts import CHART_NOTE
 
@@ -81,8 +90,6 @@ TITLE_Y = 8.0
 SUBTITLE_Y = 34.0
 TABLE_GAP = 12.0
 FOOTER_GAP = 14.0
-#: Место — не величина толщины, поэтому у ломаной свой цвет: её не спутать с числами.
-PLACE: Color = (196, 88, 24)
 
 #: Заголовок картинки: её отчуждают от отчёта, поэтому она называет себя сама.
 TITLE = "МЕСТА ЛОКАЦИЙ ПО СУТКАМ"
@@ -95,7 +102,10 @@ class RankingRow:
     ``place`` — место в каждые сутки оси (``None`` — данных нет ни своих, ни
     перенесённых); ``ice_m``/``snow_m`` — величины клеток в метрах (P1: внутри
     СИ, сантиметры появляются только в тексте), ``carried`` — величина взята с
-    предыдущего дня, а не из этих суток (решение Q19).
+    предыдущего дня, а не из этих суток (решение Q19). ``color`` — цвет ломаной
+    этой строки: он роздан по номеру строки сверху вниз
+    (:func:`icewizard.report.palette.line_color`), поэтому у каждой локации свой и
+    один и тот же в каждом прогоне (ICE-85).
     """
 
     location_id: str
@@ -104,6 +114,7 @@ class RankingRow:
     ice_m: tuple[float | None, ...]
     snow_m: tuple[float | None, ...]
     carried: tuple[bool, ...]
+    color: Color
 
     def ice_text(self, index: int) -> str:
         """Лёд этих суток в сантиметрах — нижняя половина клетки; пусто — данных нет."""
@@ -206,7 +217,7 @@ def _carry(item: LocationReport, axis: Sequence[date]) -> _Carried:
 def _places(
     axis: Sequence[date],
     carried: Mapping[str, _Carried],
-    ranked: Sequence[str],
+    locations: Sequence[str],
 ) -> dict[str, tuple[int | None, ...]]:
     """Места локаций по каждым суткам оси — то, что рисует ломаная (FR-26, Q19).
 
@@ -216,10 +227,13 @@ def _places(
     часы и риск-флаги FR-26 за сутки не считаются — в разбивке отчёта их нет, и
     подставлять их нельзя (P7): вместо них порядок доводит ``location_id``.
 
-    Участвуют только локации рейтинга: у исключённой места нет вовсе (FR-25), и
-    её строка остаётся без ломаной. Сутки без величины места не имеют.
+    Участвуют все локации отчёта, а не только рейтинг целевого момента (ICE-85):
+    рейтинг отвечает на вопрос «куда ехать в этот час», а картинка — «кто где был
+    все сутки окна», и локация, отсечённая фильтром FR-25 на целевой момент, в
+    остальные сутки стоит в таблице наравне со всеми. Сутки без величины места не
+    имеют: сравнивать нечего (P7).
     """
-    result: dict[str, list[int | None]] = {location_id: [] for location_id in ranked}
+    result: dict[str, list[int | None]] = {location_id: [] for location_id in locations}
     for index in range(len(axis)):
         known = [
             (
@@ -228,7 +242,7 @@ def _places(
                 carried[location_id].mass[index],
                 carried[location_id].atdd[index],
             )
-            for location_id in ranked
+            for location_id in locations
             if carried[location_id].ice[index] is not None
         ]
         ordered = sorted(
@@ -241,7 +255,7 @@ def _places(
             ),
         )
         position = {row[0]: place for place, row in enumerate(ordered, start=1)}
-        for location_id in ranked:
+        for location_id in locations:
             result[location_id].append(position.get(location_id))
     return {location_id: tuple(values) for location_id, values in result.items()}
 
@@ -253,30 +267,42 @@ def _rows(
     places: Mapping[str, tuple[int | None, ...]],
     anchor_index: int,
 ) -> tuple[RankingRow, ...]:
-    """Строки картинки: рейтинг по месту «сегодня», затем исключённые (FR-25, Q19).
+    """Строки картинки: по месту в столбце-якоре, все локации отчёта (Q19, ICE-85).
 
     Порядок строк — по месту в столбце-якоре (сутки составления прогноза, решение
     Q19), а не по месту отчёта: так ломаная начинается в своей строке, а
-    перестановки видны. Локация без места (исключённая или совсем без данных)
-    идёт в конец своего раздела и стоит в порядке отчёта, как в таблице 1.10.
+    перестановки видны. Рейтинг целевого момента порядок не задаёт: картинка
+    показывает всё окно, и локация, отсечённая фильтром FR-25 на целевой момент, в
+    остальные сутки стоит наравне со всеми. Локация без места в якоре (данных не
+    было вовсе) идёт в конец и стоит в порядке отчёта, как в таблице 1.10.
+
+    Цвет роздан по номеру строки сверху вниз: первая строка берёт первый цвет
+    палитры, вторая — второй (:func:`icewizard.report.palette.line_color`). Отсюда
+    «то же место в списке — тот же цвет»: цвет не зависит ни от имён локаций, ни от
+    того, сколько строк стало (ICE-85).
     """
     blanks = _Carried.empty(len(axis))
-    pairs: list[tuple[bool, RankingRow]] = []
-    for item in report.locations:
+
+    def anchor_place(item: LocationReport) -> tuple[bool, int]:
+        """Ключ порядка строк: место в якоре; без места — в конец, порядок отчёта."""
+        place = places.get(item.location_id, (None,) * len(axis))[anchor_index]
+        return (place is None, place or 0)
+
+    rows: list[RankingRow] = []
+    for index, item in enumerate(sorted(report.locations, key=anchor_place)):
         values = carried.get(item.location_id, blanks)
-        row = RankingRow(
-            location_id=item.location_id,
-            name=item.name,
-            place=places.get(item.location_id, (None,) * len(axis)),
-            ice_m=values.ice,
-            snow_m=values.snow,
-            carried=values.carried,
+        rows.append(
+            RankingRow(
+                location_id=item.location_id,
+                name=item.name,
+                place=places.get(item.location_id, (None,) * len(axis)),
+                ice_m=values.ice,
+                snow_m=values.snow,
+                carried=values.carried,
+                color=line_color(index),
+            )
         )
-        pairs.append((item.entry.rank is not None, row))
-    ranked = [row for is_ranked, row in pairs if is_ranked]
-    ranked.sort(key=lambda row: (row.place[anchor_index] is None, row.place[anchor_index] or 0))
-    excluded = [row for is_ranked, row in pairs if not is_ranked]
-    return tuple(ranked + excluded)
+    return tuple(rows)
 
 
 # --- Готовая сцена -------------------------------------------------------------
@@ -288,7 +314,7 @@ class RankingChart:
 
     ``days`` — сутки оси по возрастанию, каждым суткам отведён свой столбец
     шириной :attr:`day_width`; ``rows`` — строки сверху вниз в том же порядке, что
-    видит читатель (Q19: рейтинг по «сегодня», затем исключённые).
+    видит читатель (Q19: по месту в столбце-якоре, у каждой строки свой цвет).
     ``anchor_index`` — столбец, по которому расставлены строки (решение Q19):
     сутки составления прогноза, а у прогона ``history`` — ближайшие сутки оси, и
     подзаголовок называет их датой. ``today_index`` — те же сутки, когда они в оси:
@@ -415,7 +441,7 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     anchor_index = _anchor_index(axis, today)
     today_index = axis.index(today) if today in axis else None
     values = _series(report, items, axis)
-    places = _places(axis, values, [item.location_id for item in report.ranked])
+    places = _places(axis, values, [item.location_id for item in report.locations])
     rows = _rows(report, axis, values, places, anchor_index)
     day_width = _day_width(len(axis))
     labels = tuple(_fit(row.label(anchor_index), LABEL_WIDTH_MAX) for row in rows)
@@ -423,7 +449,9 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     x_left = MARGIN_LEFT + label_width + LABEL_GAP
     x_right = x_left + day_width * len(axis)
     width = int(round(x_right + MARGIN_RIGHT))
-    subtitle = _subtitle_lines(report, days, axis, axis[anchor_index], zone_name, width)
+    subtitle = _subtitle_lines(
+        report, days, axis, axis[anchor_index], zone_name, width, locations=len(rows)
+    )
     forecast_index = _forecast_index(axis, items, zone_name)
     footer = _footer_lines(
         report,
@@ -472,13 +500,22 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     parts.append(Line(x_left, header_top, x_left, plot_bottom, AXIS))
     parts.append(Line(x_right, header_top, x_right, plot_bottom, AXIS))
     for row in rows:
+        # Ломаная каждой строки — своим цветом: линий столько, сколько локаций, и
+        # общий цвет не сказал бы, чья она (ICE-85).
         points = _place_points(row.place, day_width, x_left, rows_top, CELL_HEIGHT)
         for start_point, end_point in zip(points, points[1:], strict=False):
             parts.append(
-                Line(start_point[0], start_point[1], end_point[0], end_point[1], PLACE, width=2)
+                Line(
+                    start_point[0],
+                    start_point[1],
+                    end_point[0],
+                    end_point[1],
+                    row.color,
+                    width=2,
+                )
             )
         for x, y in points:
-            parts.append(Rect(x - 1.5, y - 1.5, x + 1.5, y + 1.5, PLACE))
+            parts.append(Rect(x - 1.5, y - 1.5, x + 1.5, y + 1.5, row.color))
     for index, day in enumerate(axis):
         color = INK if index == today_index else MUTED
         parts.append(Text(day_center(index), header_top + 3, _day_text(day), color, align="center"))
@@ -545,6 +582,8 @@ def _subtitle_lines(
     anchor: date,
     zone_name: str | None,
     width: int,
+    *,
+    locations: int,
 ) -> tuple[str, ...]:
     """Строки под заголовком: окно, модель, момент расчёта и состав строк (FR-32).
 
@@ -553,6 +592,12 @@ def _subtitle_lines(
     прорежена: иначе читатель решил бы, что суток было меньше. Дата в строке о
     местах — это дата столбца, по которому расставлены строки: у прогона за
     прошлое это не «сегодня», и подписывать чужую дату нельзя (P7).
+
+    Состав строк назван числом локаций, а не «в рейтинге / исключено» (ICE-85):
+    исключение FR-25 относится к целевому моменту, а столбцы картинки — ко всему
+    окну, и в остальные сутки место у локации есть. Сколько строк нарисовано,
+    столько и названо: деления, которого на картинке нет, в подписи быть не может
+    (P7).
     """
     window = f"ОКНО: {days[0]:%d.%m.%Y}…{days[-1]:%d.%m.%Y} · СУТОК: {len(days)}"
     if len(axis) != len(days):
@@ -561,8 +606,7 @@ def _subtitle_lines(
     lines = [
         window,
         f"МОДЕЛЬ: {model} · РАСЧЁТ: {moment_pair(report.generated_at, zone_name)}",
-        f"МЕСТА СТРОК — НА {anchor:%d.%m.%Y}: В РЕЙТИНГЕ {len(report.ranked)},"
-        f" ИСКЛЮЧЕНО {len(report.excluded)}",
+        f"МЕСТА СТРОК — НА {anchor:%d.%m.%Y}: ЛОКАЦИЙ {locations}"
     ]
     wrapped: list[str] = []
     for line in lines:
@@ -714,7 +758,7 @@ def _place_points(
     остальные сутки вершина стоит на строке того места, которое локация занимала
     в тот день: так ломаная и читается как «кто с кем поменялся местами».
 
-    Суток без места (локация исключена, данных не было вовсе) вершины не имеют:
+    Суток без места (данных не было вовсе) вершины не имеют:
     ломаная начинается там, где место появилось, и обрывается там, где пропало.
     Центр клетки выбран потому, что числа стоят в половинах: линия проходит между
     ними и ни одного числа не перечёркивает.

@@ -34,6 +34,8 @@ from icewizard.report.chart import (
     ICE,
     ICE_FILL,
     SEAM,
+    WEEKEND_BAND,
+    WEEKEND_FORECAST_BAND,
     WIND,
     build_chart,
     chart_name,
@@ -232,7 +234,8 @@ def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
     полосу, — но границы видны все: по ним читают, к каким суткам относится
     ступень льда и где кончается подсвеченный прогноз.
     """
-    chart = build_chart(_location(hours=ARCHIVE_HOURS + 240))
+    # Окно длиннее положенного подписям: столбцы сжимаются ниже ширины подписи даты.
+    chart = build_chart(_location(hours=ARCHIVE_HOURS + 24 * 80, corridor=False))
     assert chart is not None
     assert len(chart.days) > 8  # окно длиннее, чем помещается подписей
     plot_top = chart.tracks[0].plot_top
@@ -374,6 +377,61 @@ def test_archive_only_run_has_no_shading() -> None:
         prim for prim in chart.primitives if isinstance(prim, Rect) and prim.color == FORECAST_BAND
     ]
     assert "ТОЛЬКО АРХИВ" in " ".join(chart.footer)
+
+
+def test_weekend_columns_are_shaded_darker() -> None:
+    """Суббота и воскресенье подсвечены темнее фона, а прогнозные — темнее прогноза (ICE-86).
+
+    Выходные читают по столбцу, а не по подписи даты: подписи идут через несколько
+    суток, и без подсветки два дня недели из семи на оси не найти. Светлый тон
+    архивного столбца слился бы с подсветкой прогноза, поэтому у выходного внутри
+    прогноза свой, более тёмный фон.
+    """
+    chart = build_chart(_location())
+    assert chart is not None
+    weekend = [index for index, day in enumerate(chart.days) if day.weekday() >= 5]
+    assert weekend == [3, 4]  # 04.01 (сб) и 05.01 (вс) в поясе водоёма
+    plot_top = chart.tracks[0].plot_top
+    plot_bottom = chart.tracks[-1].bottom
+    shades = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Rect) and prim.color in (WEEKEND_BAND, WEEKEND_FORECAST_BAND)
+    ]
+    assert shades
+    # Подсветка идёт по всей высоте области данных — по ней и считают столбец.
+    assert all(
+        prim.y0 == pytest.approx(plot_top) and prim.y1 == pytest.approx(plot_bottom)
+        for prim in shades
+    )
+    # У этого окна оба выходных целиком в прогнозе: их столбцы закрашены тёмным тоном.
+    assert chart.forecast_x is not None
+    assert chart.x_of(2) < chart.forecast_x < chart.x_of(3)
+    for index in weekend:
+        assert any(
+            prim.color == WEEKEND_FORECAST_BAND
+            and prim.x0 == pytest.approx(chart.x_of(index))
+            and prim.x1 == pytest.approx(chart.x_of(index + 1))
+            for prim in shades
+        )
+    # Будни не подсвечены: заливок в их столбцах нет.
+    weekday_x = {
+        round(chart.x_of(index), 3)
+        for index, day in enumerate(chart.days)
+        if day.weekday() < 5
+    }
+    assert not [prim for prim in shades if round(prim.x0, 3) in weekday_x]
+
+    # Ряд без прогноза: все сутки архивные, и выходным остаётся светлый тон.
+    archive = build_chart(_location(forecast=False))
+    assert archive is not None
+    plain = [
+        prim
+        for prim in archive.primitives
+        if isinstance(prim, Rect) and prim.color in (WEEKEND_BAND, WEEKEND_FORECAST_BAND)
+    ]
+    assert len(plain) == len([day for day in archive.days if day.weekday() >= 5]) == 2
+    assert {prim.color for prim in plain} == {WEEKEND_BAND}
 
 
 def test_corridor_band_and_label() -> None:

@@ -8,9 +8,9 @@
 
 Поэтому проверки читают :class:`~icewizard.report.ranking_chart.RankingChart`:
 порядок строк по столбцу-якорю, вершины ломаной в центрах клеток, перенесённые
-величины серым числом, локация вне рейтинга без ломаной. Данные — подставленные:
-ряд, состояния, ранжирование и отчёт собираются теми же функциями, что в
-конвейере, поэтому картинка получается из того же отчёта, что и в прогоне.
+величины серым числом, свой цвет ломаной у каждой строки (ICE-85). Данные —
+подставленные: ряд, состояния, ранжирование и отчёт собираются теми же функциями,
+что в конвейере, поэтому картинка получается из того же отчёта, что и в прогоне.
 """
 
 from __future__ import annotations
@@ -40,12 +40,12 @@ from icewizard.report import (
     font,
 )
 from icewizard.report.chart import AXIS, FORECAST_BAND, GRID, INK, MUTED, SEAM
+from icewizard.report.palette import DISTINCT_LINES, line_color, line_colors
 from icewizard.report.png import PNG_SIGNATURE, read_png
 from icewizard.report.ranking_chart import (
     HALF_HEIGHT,
     MARGIN_RIGHT,
     MAX_DAYS,
-    PLACE,
     RANKING_IMAGE_KEY,
     RANKING_IMAGE_NAME,
     TITLE,
@@ -85,8 +85,9 @@ class _Case:
     """Локация проверки: чем она отличается в ряду и как описана в отчёте (FR-32).
 
     ``min_ice_m`` — порог локации из конфига (ICE-34): им проверяется строка вне
-    рейтинга. Исключение должно быть предсказуемым, а не следствием физики: иначе
-    проверка «у строки вне рейтинга нет ломаной» сломалась бы от смены модели.
+    рейтинга целевого момента. Исключение должно быть предсказуемым, а не
+    следствием физики: иначе проверка «строка вне рейтинга всё равно нарисована
+    своей ломаной» сломалась бы от смены модели.
     """
 
     location_id: str
@@ -323,24 +324,25 @@ def test_ranking_image_name_and_key_are_reserved() -> None:
 
 
 def test_rows_go_by_place_of_the_anchor_column() -> None:
-    """Строки стоят по месту в столбце-якоре, а не по порядку отчёта (Q19, FR-26).
+    """Строки стоят по месту в столбце-якоре, и место есть у каждой локации (Q19, ICE-85).
 
     Якорь — сутки составления прогноза: в этом столбце ломаная начинается в своей
-    строке. Строка локации вне рейтинга идёт последней и подписана ``—``: места у
-    неё нет вовсе (FR-25), и придумывать его нельзя (P7).
+    строке. Локация вне рейтинга целевого момента (у «Озера Глубокого» порог льда из
+    конфига выше любого её льда) стоит в таблице наравне со всеми: картинка
+    показывает всё окно прогноза, а не целевой момент, и место в этих сутках у неё
+    есть (ICE-85).
     """
     chart = _chart()
     assert chart.days[chart.anchor_index] == DAY_3
     assert chart.today_index == chart.anchor_index  # якорь — сутки расчёта
     anchors = [row.place[chart.anchor_index] for row in chart.rows]
-    ranked = [place for place in anchors if place is not None]
-    assert ranked == list(range(1, len(ranked) + 1))  # сплошной ряд без дыр и повторов
-    assert anchors[len(ranked) :] == [None] * (len(anchors) - len(ranked))
-    assert [row.location_id for row in chart.rows][len(ranked) :] == ["glubokoe"]
-    assert [row.label(chart.anchor_index) for row in chart.rows][: len(ranked)] == [
-        f"{place}. {row.name}" for place, row in enumerate(chart.rows[: len(ranked)], start=1)
+    assert anchors == list(range(1, len(anchors) + 1))  # сплошной ряд без дыр и повторов
+    assert [row.label(chart.anchor_index) for row in chart.rows] == [
+        f"{place}. {row.name}" for place, row in enumerate(chart.rows, start=1)
     ]
-    assert _row(chart, "glubokoe").label(chart.anchor_index) == "—. Озеро Глубокое"
+    # Строка вне рейтинга — в общем ряду мест, а не с прочерком: на картинке нет
+    # понятия «исключён из рейтинга» (ICE-85).
+    assert _row(chart, "glubokoe").place[chart.anchor_index] is not None
     # Подписи строк стоят в своих строках: место в подписи — место этой строки.
     for index, row in enumerate(chart.rows):
         label = next(
@@ -356,30 +358,33 @@ def test_rows_go_by_place_of_the_anchor_column() -> None:
 def test_places_change_over_days_and_stay_unique() -> None:
     """Ломаная показывает перестановки, а места в каждые сутки — ``1…N`` без повторов (Q19).
 
-    Если бы порядок локаций не менялся, ломаная была бы рядом прямых линий, и
-    проверять в ней было бы нечего: проверка требует, чтобы хотя бы одна локация
+    Места считаются по всем локациям отчёта (ICE-85), поэтому проверка идёт по всем
+    строкам: если бы порядок локаций не менялся, ломаная была бы рядом прямых линий,
+    и проверять в ней было бы нечего. Проверка требует, чтобы хотя бы одна локация
     сменила место, и чтобы в каждые сутки места занимали ровно первые N номеров.
     """
     chart = _chart()
-    ranked = [row for row in chart.rows if row.place[chart.anchor_index] is not None]
-    assert len(ranked) == len(chart.rows) - 1
-    moved = [row for row in ranked if len(set(row.place)) > 1]
+    rows = list(chart.rows)
+    assert all(row.place[chart.anchor_index] is not None for row in rows)
+    moved = [row for row in rows if len(set(row.place)) > 1]
     assert moved, "места ни разу не поменялись: ломаная ничего не показывает"
     for index in range(len(chart.days)):
-        places = [row.place[index] for row in ranked]
+        places = [row.place[index] for row in rows]
         known = sorted(place for place in places if place is not None)
         assert known == list(range(1, len(known) + 1))
         # Место в клетке есть тогда и только тогда, когда есть величина этих суток.
-        for row in ranked:
+        for row in rows:
             assert (row.place[index] is None) == (row.ice_m[index] is None)
 
 
 def test_place_line_has_vertices_in_cell_centers() -> None:
-    """Вершины ломаной — центры клеток, и вершина каждой клетки нарисована (Q19, P2).
+    """Вершины ломаной — центры клеток, и у каждой строки они своего цвета (Q19, P2, ICE-85).
 
     Вершина стоит в центре клетки, а не в её углу: так линия проходит между двумя
     числами (снег сверху, лёд снизу). Точка и отрезки до соседей обязаны попасть в
     сцену: вёрстка ничего не считает, и, значит, её можно проверить числами (P2).
+    Цвет — принадлежность строки, а не общая краска: по нему и находится её ломаная
+    (ICE-85).
     """
     chart = _chart()
     expected: list[tuple[float, float]] = []
@@ -391,36 +396,52 @@ def test_place_line_has_vertices_in_cell_centers() -> None:
             if place is not None
         )
         expected.extend(points)
-    drawn = sorted(
-        (rect.x0 + 1.5, rect.y0 + 1.5)
-        for rect in chart.primitives
-        if isinstance(rect, Rect) and rect.color == PLACE
-    )
-    assert len(drawn) == len(expected)
-    for (found_x, found_y), (want_x, want_y) in zip(drawn, sorted(expected), strict=True):
-        assert found_x == pytest.approx(want_x)
-        assert found_y == pytest.approx(want_y)
-    segments = [
-        prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == PLACE
-    ]
-    assert len(segments) == sum(
-        max(0, len(chart.place_line(row)) - 1) for row in chart.rows
-    )
+        vertices = sorted(
+            (rect.x0 + 1.5, rect.y0 + 1.5)
+            for rect in chart.primitives
+            if isinstance(rect, Rect) and rect.color == row.color
+        )
+        assert vertices == sorted(points)
+        segments = [
+            prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == row.color
+        ]
+        assert len(segments) == max(0, len(points) - 1)
+        assert all(segment.width == 2 for segment in segments)
     # Вершины в одни и те же сутки не совпадают: две локации не делят одно место.
     assert len(set(expected)) == len(expected)
-    assert len(segments) > 0
+    assert expected
 
 
-def test_row_without_rank_has_cells_but_no_line() -> None:
-    """Локация вне рейтинга видна в таблице, но ломаной у неё нет (FR-25, P7).
+def test_location_out_of_ranking_has_its_own_line() -> None:
+    """Локация вне рейтинга целевого момента нарисована своей ломаной (ICE-85).
 
-    Её сутки нарисованы: по ним видно, что данные есть, а места нет.
+    Решение владельца: понятия «исключён из рейтинга» на картинке нет — исключение
+    касается конкретных суток, а картинка показывает всё окно прогноза. Поэтому у
+    локации вне рейтинга есть и места по суткам, и ломаная, и её величины в клетках.
     """
     chart = _chart()
     row = _row(chart, "glubokoe")
-    assert set(row.place) == {None}
-    assert chart.place_line(row) == ()
+    assert row.place[chart.anchor_index] is not None
+    assert chart.place_line(row)
     assert row.ice_text(chart.anchor_index) != ""  # величины свои, они и стоят в клетке
+    assert row.color == line_color(chart.rows.index(row))
+
+
+def test_each_row_has_its_own_color() -> None:
+    """Цвет ломаной роздан по номеру строки и повторяется от прогона к прогону (ICE-85).
+
+    Строка картинки — «место в списке»: одна и та же позиция обязана получать один и
+    тот же цвет, поэтому палитра не пересобирается, а достраивается
+    (:func:`icewizard.report.palette.line_colors`). Вершин и отрезков у каждой строки
+    ровно столько, сколько их мест, — цветом строки видно, чья это линия.
+    """
+    chart = _chart()
+    colors = [row.color for row in chart.rows]
+    assert colors == list(line_colors(len(chart.rows)))
+    assert len(set(colors)) == len(colors)
+    # Цвет позиции не зависит от числа строк: палитра достраивается (ICE-85).
+    assert list(line_colors(DISTINCT_LINES))[: len(colors)] == colors
+    assert [row.color for row in _chart().rows] == colors  # повторная сборка — те же цвета (NFR-8)
 
 
 
@@ -585,13 +606,14 @@ def test_history_run_has_no_today_column_or_seam() -> None:
     assert past.days[past.anchor_index] == LAST_DAY
     assert not [pri for pri in past.primitives if isinstance(pri, Line) and pri.color == SEAM]
     assert "МЕСТА СТРОК — НА 07.01.2025" in " ".join(past.subtitle)
+    # Место есть у всех шести локаций: строка вне рейтинга — тоже строка окна (ICE-85).
     assert [row.label(past.anchor_index).split(".")[0] for row in past.rows] == [
         "1",
         "2",
         "3",
         "4",
         "5",
-        "—",
+        "6",
     ]
 
     early = _chart(_report(_cases(), generated_at=datetime(2024, 12, 20, 6, tzinfo=UTC)))
@@ -692,7 +714,8 @@ def test_summary_helpers_agree_with_the_scene() -> None:
     assert chart.x_left < chart.x_right < chart.width
     assert chart.width == int(round(chart.x_right + MARGIN_RIGHT))
     assert chart.background == WHITE
-    assert [row.location_id for row in chart.rows][:5] == [
-        row.location_id for row in chart.rows if row.place[chart.anchor_index] is not None
-    ]
+    # Строки идут по месту в столбце-якоре, и место есть у каждой: строк без места
+    # в наборе проверки нет (ICE-85).
+    anchors = [row.place[chart.anchor_index] for row in chart.rows]
+    assert anchors == list(range(1, len(anchors) + 1))
 

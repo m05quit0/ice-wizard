@@ -46,7 +46,9 @@ __all__ = [
 ]
 
 #: Сколько пикселей отведено одним суткам, если места хватает, и минимум при длинном окне.
-DAY_WIDTH = 34
+#: Столбец в полтора раза шире исходного (``34``): картинка, которую просил владелец,
+#: длиннее, и ступеням льда вместе с подписями дат на ней просторнее.
+DAY_WIDTH = 51
 DAY_WIDTH_MIN = 9
 #: Предел ширины области данных: длинный период сжимает сутки, а не растягивает файл.
 PLOT_WIDTH_MAX = 3600
@@ -87,6 +89,12 @@ MUTED: Color = (118, 126, 136)
 GRID: Color = (223, 229, 236)
 AXIS: Color = (152, 160, 170)
 FORECAST_BAND: Color = (240, 247, 255)
+#: Фон столбцов выходных: чуть темнее бумаги, чтобы суббота и воскресенье читались
+#: по всей оси, но не спорили с линиями данных.
+WEEKEND_BAND: Color = (236, 240, 245)
+#: Фон выходных в прогнозной части: темнее подсветки прогноза, иначе выходного на
+#: ней не отличить от будней.
+WEEKEND_FORECAST_BAND: Color = (224, 235, 248)
 ICE_FILL: Color = (198, 220, 243)
 ICE: Color = (28, 84, 156)
 SNOW: Color = (108, 168, 214)
@@ -283,6 +291,7 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
     _draw_header(scene, item, subtitle)
     if forecast_x is not None:
         scene.add(Rect(forecast_x, plot_top, scene.x_right, plot_bottom, FORECAST_BAND))
+    _draw_weekends(scene, plot_top, plot_bottom, forecast_x)
     _draw_days(scene, plot_top, plot_bottom)
     _draw_frames(scene, tracks)
     _draw_temperature(scene, tracks[0])
@@ -371,6 +380,31 @@ def _draw_header(scene: _Scene, item: LocationReport, subtitle: Sequence[str]) -
     scene.add(Text(12, HEADER_TITLE_Y, item.name, INK, size=2))
     for index, line in enumerate(subtitle):
         scene.add(Text(12, HEADER_TEXT_Y + index * font.LINE, line, MUTED))
+
+
+def _draw_weekends(
+    scene: _Scene, plot_top: float, plot_bottom: float, forecast_x: float | None
+) -> None:
+    """Подсветить столбцы выходных: субботу и воскресенье видно по всей оси.
+
+    Выходные читают по столбцу, а не по подписи даты: подписи ``ДД.ММ`` идут
+    через несколько суток, и без подсветки два дня недели из семи на оси не
+    найти. Архивный столбец выходного чуть темнее бумаги, прогнозный — темнее
+    подсветки прогноза: на самой подсветке светлый тон был бы не виден.
+    """
+    for index, day in enumerate(scene.days):
+        if day.weekday() < 5:
+            continue
+        left, right = scene.x(index), scene.x(index + 1)
+        if forecast_x is None or right <= forecast_x:
+            scene.add(Rect(left, plot_top, right, plot_bottom, WEEKEND_BAND))
+            continue
+        if left >= forecast_x:
+            scene.add(Rect(left, plot_top, right, plot_bottom, WEEKEND_FORECAST_BAND))
+            continue
+        # Сутки на стыке: архивная часть столбца светлее, прогнозная — темнее.
+        scene.add(Rect(left, plot_top, forecast_x, plot_bottom, WEEKEND_BAND))
+        scene.add(Rect(forecast_x, plot_top, right, plot_bottom, WEEKEND_FORECAST_BAND))
 
 
 def _draw_days(scene: _Scene, plot_top: float, plot_bottom: float) -> None:
