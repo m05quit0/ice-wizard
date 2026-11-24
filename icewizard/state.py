@@ -150,6 +150,23 @@ class StateSeries:
         return self.h_ice_m > 0.0
 
 
+@dataclass(frozen=True)
+class SnowSeed:
+    """Наблюдённый слой снега, действующий с какого-то часа ряда (1.6, 1.8.E).
+
+    Полевой замер снега задаёт слой не только на начало расчёта: если лёд пришёл
+    не из замера (``initial_state`` или авто-старт, 1.8.A), начало ряда стоит там,
+    где лёд известен, а снег наблюдения — на своей дате. ``index`` — позиция часа в
+    ряду, переданном в :func:`integrate` (ряд упорядочен, точка ряда и
+    :class:`~icewizard.models.base.Forcing` стоят в нём на одном месте), начиная с
+    которого масса и возраст слоя берутся из наблюдения. Лёд наблюдение не
+    трогает: при отсутствии льда слой всё равно сходит — «снега без льда не бывает».
+    """
+
+    index: int
+    column: SnowColumn
+
+
 def _resolve_model(model: IceModel | str) -> IceModel:
     return create_model(model) if isinstance(model, str) else model
 
@@ -206,19 +223,24 @@ def integrate(
     step_seconds: float = SECONDS_PER_HOUR,
     melt: MeltParams | None = None,
     snow: SnowParams | None = None,
+    snow_seed: SnowSeed | None = None,
 ) -> StateSeries:
     """Проинтегрировать часовой ряд: :class:`Forcing` → :class:`StateSeries`.
 
     ``model`` — имя из реестра или готовая модель; ``init_state`` — состояние на
     начало ряда; ``step_seconds`` — длительность шага (по умолчанию 1 ч);
-    ``melt`` — параметры таяния (1.8.D); ``snow`` — параметры снега (1.8.E).
+    ``melt`` — параметры таяния (1.8.D); ``snow`` — параметры снега (1.8.E);
+    ``snow_seed`` — наблюдённый слой снега и час, с которого он действует (§1.6).
 
     Без ``melt`` модель работает как есть: ядро ``energy`` тает само, а пресеты —
     нет (см. :mod:`icewizard.melt`). Без ``snow`` снег не ведётся вовсе: модели
     пользуются сопротивлением ``init_state.r_snow_m2k_w``, как задал вызывающий.
     Со ``snow`` масса и плотность слоя считаются по осадкам и возрасту (1.8.E), а
     ``init_state.m_snow_kg_m2`` задаёт снег на начало ряда — слой считается свежим,
-    потому что возраст слоя в конфиге не хранится.
+    потому что возраст слоя в конфиге не хранится. ``snow_seed`` (полевой замер
+    1.6) этим не ограничен: он назван своим часом, задаёт и массу, и возраст, и
+    заменяет накопленный до него слой — замер важнее расчёта, а после него снег
+    снова идёт по осадкам.
 
     Поток ``q_w_m2`` в точке — поток модели через поверхность, а ``dh_ice_m`` —
     фактическое изменение льда: по 1.8.E таяние сначала съедает снег, и лёд
@@ -234,6 +256,10 @@ def integrate(
     column = SnowColumn(m_snow_kg_m2=max(0.0, state.m_snow_kg_m2))
     points: list[StatePoint] = []
     for index, hour in enumerate(forcing):
+        if cover is not None and snow_seed is not None and index == snow_seed.index:
+            # Наблюдение снега важнее расчёта: слой заменяется на наблюдённый (1.6).
+            column = snow_seed.column
+            state = _state_with_snow(state, h_ice_m=state.h_ice_m, column=column, cover=cover)
         state_before, column_before = state, column
         uncertain = False
         if cover is not None and hour.temp_c is not None:

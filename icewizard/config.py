@@ -52,6 +52,7 @@ from .snow import (
     DEFAULT_DENSITY_MAX_KG_M3,
     DEFAULT_DENSITY_NEW_KG_M3,
     DEFAULT_MAX_DEPTH_M,
+    DEFAULT_OBSERVED_DENSITY_KG_M3,
     DEFAULT_RAIN_SNOW_THRESHOLD_C,
     SNOW_CUTOFFS,
     SnowParams,
@@ -462,6 +463,7 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "density_new_kg_m3",
         "density_max_kg_m3",
         "compaction_tau_h",
+        "observed_density_kg_m3",
         "rain_snow_threshold_c",
         "max_depth_m",
         "cutoff",
@@ -481,6 +483,9 @@ class SnowConfig:
     density_new_kg_m3: float = DEFAULT_DENSITY_NEW_KG_M3
     density_max_kg_m3: float = DEFAULT_DENSITY_MAX_KG_M3
     compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
+    observed_density_kg_m3: float = DEFAULT_OBSERVED_DENSITY_KG_M3
+    """Плотность слоя из полевого замера снега, кг/м³ (1.6, ``[!]`` — Q20)."""
+
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
     cutoff: str = "exclude"
@@ -496,6 +501,7 @@ class SnowConfig:
             density_new_kg_m3=self.density_new_kg_m3,
             density_max_kg_m3=self.density_max_kg_m3,
             compaction_tau_h=self.compaction_tau_h,
+            observed_density_kg_m3=self.observed_density_kg_m3,
             rain_snow_threshold_c=self.rain_snow_threshold_c,
             max_depth_m=self.max_depth_m,
             cutoff=self.cutoff,
@@ -520,6 +526,21 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
             f"свежий снег ({density_new:g} кг/м³) не может быть плотнее предела"
             f" уплотнения ({density_max:g} кг/м³)",
         )
+    observed_density = _number_field(
+        section,
+        "observed_density_kg_m3",
+        where,
+        DEFAULT_OBSERVED_DENSITY_KG_M3,
+        exclusive_min=0.0,
+    )
+    if not density_new <= observed_density < density_max:
+        _fail(
+            f"{where}.observed_density_kg_m3",
+            f"плотность наблюдённого слоя ({observed_density:g} кг/м³) должна быть"
+            f" в диапазоне [{density_new:g}, {density_max:g}) кг/м³: свежий снег"
+            f" плотностью {density_new:g} кг/м³ закон уплотнения уже даёт, а предел"
+            f" {density_max:g} кг/м³ им не достигается (1.8.E п.2)",
+        )
     return SnowConfig(
         enabled=_bool_field(section, "enabled", where, True),
         density_new_kg_m3=density_new,
@@ -527,6 +548,7 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
         compaction_tau_h=_number_field(
             section, "compaction_tau_h", where, DEFAULT_COMPACTION_TAU_H, exclusive_min=0.0
         ),
+        observed_density_kg_m3=observed_density,
         rain_snow_threshold_c=_number_field(
             section,
             "rain_snow_threshold_c",
@@ -1060,7 +1082,7 @@ class _ProviderPool:
 INITIAL_STATE_KINDS: frozenset[str] = frozenset({"auto", "ice_thickness", "water_temp"})
 
 _INITIAL_STATE_KEYS: frozenset[str] = frozenset({"date", "ice_thickness_m", "water_temp_c"})
-_MEASUREMENT_KEYS: frozenset[str] = frozenset({"date", "ice_thickness_m"})
+_MEASUREMENT_KEYS: frozenset[str] = frozenset({"date", "snow_depth_m", "ice_thickness_m"})
 
 LOCATION_KEYS: frozenset[str] = frozenset(
     {
@@ -1097,10 +1119,18 @@ class InitialState:
 
 @dataclass(frozen=True)
 class Measurement:
-    """Полевой замер толщины льда ``{date, ice_thickness_m}`` (1.6, FR-02)."""
+    """Полевое наблюдение ``{date, snow_depth_m, ice_thickness_m?}`` (1.6, FR-02, FR-14).
+
+    Наблюдение — это то, что владелец увидел на льду своими глазами, поэтому
+    толщина снега в нём **обязательна** (снег на льду измерить можно всегда), а
+    толщина льда — **необязательна**: ``None`` означает «не измерена», а не ноль
+    (P7). Снег задаёт слой снега на дату наблюдения (1.8.A), а измеренный лёд —
+    толщину ``h0`` и дату старта расчёта.
+    """
 
     date: date
-    ice_thickness_m: float
+    snow_depth_m: float
+    ice_thickness_m: float | None = None
 
 
 def _parse_initial_state(raw: object, where: str) -> InitialState:
@@ -1139,7 +1169,13 @@ def _parse_initial_state(raw: object, where: str) -> InitialState:
 
 
 def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measurement, ...]:
-    """Разобрать полевые замеры: каждый — ``{date, ice_thickness_m}`` (1.6)."""
+    """Разобрать полевые наблюдения: ``{date, snow_depth_m, ice_thickness_m?}`` (1.6).
+
+    Толщина снега обязательна (в том числе нулевая — «снега на льду нет»), толщина
+    льда необязательна: измерить её удаётся не всегда, и отсутствие измерения не
+    превращается в ноль (P7). Толщины ограничены сверху разумным пределом: замер в
+    сантиметрах вместо метров иначе прошёл бы как «снег 50 м».
+    """
     if section.get("measurements") is None:
         return ()
     spot = f"{where}.measurements"
@@ -1148,11 +1184,19 @@ def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measure
         item_where = f"{spot}[{index}]"
         item = _mapping(raw, item_where)
         _check_keys(item, _MEASUREMENT_KEYS, item_where)
+        ice_measured = item.get("ice_thickness_m") is not None
         items.append(
             Measurement(
                 date=_date_field(item, "date", item_where, required=True),
-                ice_thickness_m=_number_field(
-                    item, "ice_thickness_m", item_where, required=True, exclusive_min=0.0
+                snow_depth_m=_number_field(
+                    item, "snow_depth_m", item_where, required=True, minimum=0.0, maximum=1.0
+                ),
+                ice_thickness_m=(
+                    None
+                    if not ice_measured
+                    else _number_field(
+                        item, "ice_thickness_m", item_where, exclusive_min=0.0, maximum=3.0
+                    )
                 ),
             )
         )
@@ -1177,7 +1221,12 @@ class LocationConfig:
     notes: str | None = None
 
     def latest_measurement(self, before: date) -> Measurement | None:
-        """Последний полевой замер строго до даты ``before`` (1.6: толщина «от замера»)."""
+        """Последнее полевое наблюдение строго до даты ``before`` (1.6: «от замера»).
+
+        Сюда попадает и наблюдение без толщины льда: снег в нём измерен, и слой
+        снега задаётся по нему, а лёд берётся из ``initial_state`` или авто-старта
+        (1.8.A).
+        """
         earlier = [item for item in self.measurements if item.date < before]
         return max(earlier, key=lambda item: item.date, default=None)
 

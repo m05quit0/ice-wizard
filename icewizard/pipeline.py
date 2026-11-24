@@ -15,8 +15,10 @@
 * **Окно** — :class:`RunSettings`: ``run`` считает от начала окна на ``--days``
   вперёд (в этом окне живёт и прогноз), ``history`` — от ``--from`` до ``--to``
   без прогноза (FR-15, FR-16).
-* **Начальное состояние** (FR-14a): замер важнее авто-старта, авто-старт ищет
-  ледостав стратегией ``onset`` и не уходит дальше ``general.history_days`` —
+* **Начальное состояние** (FR-14a): полевое наблюдение важнее авто-старта, и оно же
+  даёт слой снега на дату наблюдения (§1.6): лёд берётся из наблюдения, когда он
+  там измерен, а без толщины льда — из ``initial_state`` или авто-старта, который
+  ищет ледостав стратегией ``onset`` и не уходит дальше ``general.history_days`` —
   иначе прогон по расписанию тянул бы архив за годы.
 * **Целевое окно ранжирования** (FR-23, FR-24): в ``run`` — стык архива и
   прогноза, в ``history`` — начало запрошенного периода. Окно расчёта при этом
@@ -36,10 +38,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 
-from .config import Config, LocationConfig, ProviderConfig
+from .config import Config, LocationConfig, Measurement, ProviderConfig
 from .models import PRESET_MODELS
 from .models.base import Forcing, IceState
 from .onset import find_onset
@@ -64,7 +66,8 @@ from .report import (
     cm_text,
     number_text,
 )
-from .state import StateSeries, integrate
+from .snow import SnowColumn, SnowCover
+from .state import SnowSeed, StateSeries, integrate
 from .units import SECONDS_PER_HOUR
 
 __all__ = [
@@ -426,6 +429,20 @@ class RunOutcome:
 
 
 @dataclass(frozen=True)
+class _SnowObservation:
+    """Снег из полевого наблюдения: день, толщина и слой модели по ней (1.6, 1.8.E)."""
+
+    day: date
+    """День наблюдения: с его первых суток слой снега считается наблюдённым."""
+
+    h_snow_m: float
+    """Измеренная толщина снега, м — как в конфиге, для строки отчёта."""
+
+    column: SnowColumn
+    """Слой модели по наблюдению: масса и возраст (:meth:`SnowCover.column_from_depth`)."""
+
+
+@dataclass(frozen=True)
 class _Seed:
     """Чем заводится расчёт локации: момент старта, состояние и что скажет отчёт (1.8.A)."""
 
@@ -446,6 +463,14 @@ class _Seed:
 
     clamped: bool = False
     """Запрошенный старт обрезан глубиной доступного архива: покрытие ограничено (R-6)."""
+
+    snow: _SnowObservation | None = None
+    """Снег полевого наблюдения: слой встаёт на дату наблюдения (1.6, ``None`` — нет).
+
+    Лёд из наблюдения берётся только тогда, когда он измерен: без толщины льда
+    ``start``/``state`` остаются от ``initial_state`` или авто-старта, а слой снега
+    приходит сюда и встаёт внутри ряда (:class:`~icewizard.state.SnowSeed`).
+    """
 
 
 @dataclass(frozen=True)
@@ -666,6 +691,7 @@ def _prepare(
             forecast_missing = True
             forecast_note = "прогноз не добавил часов: ряд кончается архивом"
             logger.warning("локация %s: %s", location.id, forecast_note)
+    snow_seed = _place_snow(seed.snow, merged)
     forcing = merged.to_forcing()
     states = integrate(
         forcing,
@@ -674,11 +700,15 @@ def _prepare(
         step_seconds=settings.step_seconds,
         melt=config.melt_params() if settings.with_melt else None,
         snow=config.snow_params(location),
+        snow_seed=snow_seed,
     )
     span = _clip_span(merged, settings, location_id=location.id)
     series = merged.window(*span)
+    # Строка о снеге наблюдения считается по ряду до обрезки: её индекс — позиция
+    # часа в полном ряду состояний (P7: о пропаже наблюдения отчёт говорит сам).
+    snow_note = _snow_note(seed.snow, snow_seed, states, merged)
     states = _clip_states(states, merged, *span)
-    corridor = _preset_states(config, location, settings, merged, forcing, state, span)
+    corridor = _preset_states(config, location, settings, merged, forcing, state, span, snow_seed)
     forecast_from = min(series.seams) if series.seams else None
     #: Короткая подпись источников для сводки отчёта (ICE-91): точка данных у каждого
     #: водоёма своя (FR-03), поэтому в общую подпись она не идёт — иначе имя и лицензию
@@ -702,7 +732,7 @@ def _prepare(
         archive_attribution=archive.source,
         forecast_attribution=forecast_note or ("" if forecast is None else forecast.source),
         source_summary=source_summary,
-        initial_state=_state_note(seed, onset_note, coverage_limited, state_start),
+        initial_state=_state_note(seed, onset_note, coverage_limited, state_start, snow_note),
     )
     logger.info("локация %s: %s", location.id, series.summary)
     return _Prepared(
@@ -753,11 +783,19 @@ def _forecast(
     return forecast, "", False
 
 
-def _state_note(seed: _Seed, onset_note: str, coverage_limited: bool, state_start: datetime) -> str:
+def _state_note(
+    seed: _Seed,
+    onset_note: str,
+    coverage_limited: bool,
+    state_start: datetime,
+    snow_note: str = "",
+) -> str:
     """Собрать строку происхождения начального состояния для отчёта (1.8.A, FR-32)."""
     notes = [seed.note]
     if onset_note:
         notes.append(onset_note)
+    if snow_note:
+        notes.append(snow_note)
     if seed.estimated:
         notes.append("начальное состояние оценено (start_estimated)")
     if coverage_limited:
@@ -766,22 +804,50 @@ def _state_note(seed: _Seed, onset_note: str, coverage_limited: bool, state_star
 
 
 def _seed_state(config: Config, location: LocationConfig, settings: RunSettings) -> _Seed:
-    """Определить, с чего начинать расчёт локации (1.8.A: замер, вода, авто).
+    """Определить, с чего начинать расчёт локации (1.8.A: наблюдение, вода, авто).
 
-    Порядок ровно такой, как в 1.8.A: последний полевой замер строго до начала
+    Порядок ровно такой, как в 1.8.A: последнее полевое наблюдение строго до начала
     окна важнее явного ``initial_state``, а явное состояние — авто-старта. Авто
     ищет ледостав стратегией ``onset`` от ``onset.season_start``, но не раньше
     :attr:`RunSettings.floor`: прогон по расписанию не тянет архив за годы, а
     обрезанный старт отмечается как ограниченное покрытие (R-6).
+
+    Наблюдение (§1.6) задаёт **снег** всегда: слой снега встаёт на дату наблюдения
+    (``_Seed.snow``). Лёд наблюдение задаёт тогда, когда толщина в нём измерена —
+    из неё берутся ``h0`` и дата старта. Без толщины льда старт не сдвигается:
+    лёд приходит оттуда, где он вообще известен (``initial_state`` или авто-старт),
+    и наблюдение не подменяется выдуманной толщиной (P7).
     """
     measurement = location.latest_measurement(settings.start_day)
-    if measurement is not None:
-        return _seed_at(
+    if measurement is None:
+        return _fallback_seed(config, location, settings)
+    snow, snow_note = _observed_snow(config, location, measurement)
+    thickness_m = measurement.ice_thickness_m
+    if thickness_m is not None:
+        seed = _seed_at(
             _midnight(measurement.date),
-            IceState(h_ice_m=measurement.ice_thickness_m),
-            f"замер {measurement.date.isoformat()} ({cm_text(measurement.ice_thickness_m)})",
+            IceState(h_ice_m=thickness_m),
+            _measurement_note(measurement.date, thickness_m, snow),
             settings,
         )
+    else:
+        # Толщины льда в наблюдении нет: старт и лёд остаются там, где лёд известен
+        # (initial_state или авто-старт), а снег наблюдения встаёт внутри ряда (1.8.A).
+        fallback = _fallback_seed(config, location, settings)
+        seed = replace(
+            fallback,
+            note=(
+                f"замер {measurement.date.isoformat()}: "
+                f"снег {cm_text(measurement.snow_depth_m)}, толщина льда не измерена; "
+                f"{fallback.note}"
+            ),
+        )
+    seed = replace(seed, snow=snow)
+    return seed if not snow_note else replace(seed, note=f"{seed.note}; {snow_note}")
+
+
+def _fallback_seed(config: Config, location: LocationConfig, settings: RunSettings) -> _Seed:
+    """Завести расчёт без наблюдения: ``initial_state``, затем авто-старт (1.8.A)."""
     state = location.initial_state
     if state.explicit:
         if state.date is None or (state.ice_thickness_m is None and state.water_temp_c is None):
@@ -850,6 +916,84 @@ def _seed_at(
     )
 
 
+def _observed_snow(
+    config: Config, location: LocationConfig, measurement: Measurement
+) -> tuple[_SnowObservation | None, str]:
+    """Слой снега из полевого наблюдения и причина, если он не заведён (1.6, 1.8.E).
+
+    Наблюдение даёт толщину снега, а модель ведёт слой массой и возрастом, поэтому
+    перевод делает :meth:`~icewizard.snow.SnowCover.column_from_depth` по плотности
+    ``snow.observed_density_kg_m3``. При ``snow.enabled: false`` слоя нет вовсе:
+    это не ошибка наблюдения, но и не повод считать снег, которого модель не ведёт.
+    """
+    params = config.snow_params(location)
+    if not params.enabled:
+        return None, "снег наблюдения не заведён: снег выключен (snow.enabled: false)"
+    cover = SnowCover(params)
+    return (
+        _SnowObservation(
+            day=measurement.date,
+            h_snow_m=measurement.snow_depth_m,
+            column=cover.column_from_depth(measurement.snow_depth_m),
+        ),
+        "",
+    )
+
+
+def _measurement_note(day: date, thickness_m: float, snow: _SnowObservation | None) -> str:
+    """Строка происхождения старта «от замера» (1.8.A): лёд и, если он есть, снег."""
+    parts = [f"лёд {cm_text(thickness_m)}"]
+    if snow is not None:
+        parts.append(f"снег {cm_text(snow.h_snow_m)}")
+    return f"замер {day.isoformat()} ({', '.join(parts)})"
+
+
+def _place_snow(snow: _SnowObservation | None, series: HourlySeries) -> SnowSeed | None:
+    """Найти час ряда, с которого действует наблюдённый снег (1.6, 1.8.E).
+
+    Суть наблюдения — состояние суток его даты, а сутки начинаются в первый их час
+    (та же полночь UTC, что и у старта «от замера», 1.10). Раньше начала ряда слоя
+    ставить негде: тогда берётся первый его час, а сдвиг называет
+    :func:`_snow_note` — наблюдение не подменяется молча (P7).
+    """
+    if snow is None:
+        return None
+    moment = _midnight(snow.day)
+    for index, point in enumerate(series.points):
+        if point.time_utc >= moment:
+            return SnowSeed(index=index, column=snow.column)
+    return None
+
+
+def _snow_note(
+    snow: _SnowObservation | None,
+    snow_seed: SnowSeed | None,
+    states: StateSeries,
+    series: HourlySeries,
+) -> str:
+    """Чем кончилось наблюдение снега: применён (молча), позже или не удержался.
+
+    Молчание здесь — только у слоя, вставшего на свои сутки: P7 не позволяет ни
+    сдвиг наблюдения, ни его пропажу оставить читателю отчёта на догадки.
+    """
+    if snow is None:
+        return ""
+    day = snow.day.isoformat()
+    if snow_seed is None:
+        last = series.last_utc
+        where = f" (ряд кончается {last.date().isoformat()})" if last is not None else ""
+        return f"снег наблюдения {day} не применён: расчёт кончается раньше этого дня{where}"
+    applied = series.points[snow_seed.index].time_utc.date()
+    if snow.h_snow_m > 0.0 and states.points[snow_seed.index].h_snow_m <= 0.0:
+        return f"снег наблюдения {day} не удержался: на этот час модель льда не видит (1.8.E п.5)"
+    if applied > snow.day:
+        return (
+            f"снег наблюдения {day} применён с {applied.isoformat()}: раньше этого дня расчёт "
+            "не заведён (1.8.A)"
+        )
+    return ""
+
+
 def _clip_span(
     series: HourlySeries, settings: RunSettings, *, location_id: str
 ) -> tuple[datetime, datetime]:
@@ -897,14 +1041,18 @@ def _preset_states(
     forcing: Sequence[Forcing],
     state: IceState,
     span: tuple[datetime, datetime],
+    snow_seed: SnowSeed | None = None,
 ) -> dict[str, StateSeries]:
     """Посчитать эмпирические пресеты по тем же данным — «коридор» отчёта (ICE-50).
 
     Данные, начальное состояние и параметры берутся те же, что у ядра: коридор
     обязан отличаться только моделью, иначе разброс показывал бы не выбор модели,
-    а разницу входов. Пресет, совпавший с моделью прогона (``--model stefan``),
-    считается наравне с остальными: тогда его число в коридоре и в строке рейтинга
-    совпадут, и это видно, а не скрыто (P7).
+    а разницу входов. Снег наблюдения (§1.6) приходит сюда тем же
+    :class:`~icewizard.state.SnowSeed`, что и ядру, — иначе пресеты считали бы снег
+    не по замеру, и коридор разошёлся бы с ядром по входу, а не по модели. Пресет,
+    совпавший с моделью прогона (``--model stefan``), считается наравне с
+    остальными: тогда его число в коридоре и в строке рейтинга совпадут, и это
+    видно, а не скрыто (P7).
     """
     corridor: dict[str, StateSeries] = {}
     for name in PRESET_MODELS:
@@ -915,6 +1063,7 @@ def _preset_states(
             step_seconds=settings.step_seconds,
             melt=config.melt_params() if settings.with_melt else None,
             snow=config.snow_params(location),
+            snow_seed=snow_seed,
         )
         corridor[name] = _clip_states(preset, merged, *span)
     return corridor

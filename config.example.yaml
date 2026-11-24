@@ -45,6 +45,8 @@ snow:
   density_new_kg_m3: 100.0       # свежевыпавший снег
   density_max_kg_m3: 400.0       # предел уплотнения: с возрастом слоя плотность растёт до него
   compaction_tau_h: 120.0        # характерное время уплотнения, ч
+  observed_density_kg_m3: 300.0  # [!] плотность слоя из полевого наблюдения (1.6): замер даёт
+                                 # толщину, а модель ведёт массу; 300 — справочная (1.8.E п.3, Q20)
   rain_snow_threshold_c: 0.5     # выше этой температуры осадки без типа считаем дождём (FR-20)
   max_depth_m: 0.05              # отсечка: снег глубже 5 см даёт snow_blocked (FR-23)
   cutoff: exclude                # exclude (вне рейтинга) | flag (только пометка)
@@ -148,7 +150,8 @@ locations:
     initial_state:
       date: 2024-12-01           # ЛИБО ice_thickness_m, ЛИБО water_temp_c, ЛИБО auto
       ice_thickness_m: 0.08
-    measurements: []             # полевые замеры: [{date: 2024-12-20, ice_thickness_m: 0.11}]
+    measurements: []             # полевые наблюдения: [{date: 2024-12-20, snow_depth_m: 0.05,
+                                 #   ice_thickness_m: 0.11}] — снег обязателен, толщина льда — нет (1.6)
     thresholds:
       min_ice_m: 0.07
       snow_max_m: 0.05
@@ -170,7 +173,8 @@ locations:
     initial_state:
       date: 2024-12-01           # ЛИБО ice_thickness_m, ЛИБО water_temp_c, ЛИБО auto
       ice_thickness_m: 0.08
-    measurements: []             # полевые замеры: [{date: 2024-12-20, ice_thickness_m: 0.11}]
+    measurements: []             # полевые наблюдения: [{date: 2024-12-20, snow_depth_m: 0.05,
+                                 #   ice_thickness_m: 0.11}] — снег обязателен, толщина льда — нет (1.6)
     thresholds:
       min_ice_m: 0.07
       snow_max_m: 0.05

@@ -18,11 +18,12 @@ from icewizard.models.base import Forcing, IceState
 from icewizard.snow import (
     DEFAULT_DENSITY_MAX_KG_M3,
     DEFAULT_DENSITY_NEW_KG_M3,
+    DEFAULT_OBSERVED_DENSITY_KG_M3,
     SnowColumn,
     SnowCover,
     SnowParams,
 )
-from icewizard.state import integrate
+from icewizard.state import SnowSeed, integrate
 from icewizard.units import SECONDS_PER_HOUR
 
 HOUR = SECONDS_PER_HOUR
@@ -102,6 +103,93 @@ def test_five_centimetres_of_snow_equal_half_metre_of_ice() -> None:
     assert cover.r_snow_m2k_w(column) == pytest.approx(0.25, rel=0.05)
     assert cover.r_snow_m2k_w(column) == pytest.approx(0.56 / 2.24, rel=0.05)
     assert cover.r_snow_m2k_w(SnowColumn()) == pytest.approx(0.0)
+
+
+# --- Наблюдение снега из полевого замера (1.6, Q20) ---------------------------
+
+
+def test_column_from_depth_keeps_observed_thickness() -> None:
+    """Полевой замер даёт толщину: слой её сохраняет, а R — по плотности наблюдения (1.6)."""
+    cover = SnowCover()
+    column = cover.column_from_depth(0.05)
+    assert cover.h_snow_m(column) == pytest.approx(0.05)
+    assert cover.density_kg_m3(column.age_s) == pytest.approx(DEFAULT_OBSERVED_DENSITY_KG_M3)
+    # 5 см наблюдения дают ориентир 1.8.E п.4: R ≈ 0.25 м²·К/Вт, как 0.56 м льда.
+    assert cover.r_snow_m2k_w(column) == pytest.approx(0.25, rel=0.05)
+    assert cover.column_from_depth(0.0).is_empty  # «снега на льду нет» — пустой слой
+    # Плотнее наблюдённый слой — та же толщина, но больше массы и меньше изоляции.
+    dense = SnowCover(SnowParams(observed_density_kg_m3=350.0)).column_from_depth(0.05)
+    assert cover.h_snow_m(dense) == pytest.approx(0.05)
+    assert dense.m_snow_kg_m2 > column.m_snow_kg_m2
+    assert SnowCover().r_snow_m2k_w(dense) < cover.r_snow_m2k_w(column)
+
+
+def test_age_for_density_inverts_compaction() -> None:
+    """Возраст для плотности — обратная задача к закону уплотнения (1.8.E п.2)."""
+    cover = SnowCover()
+    for age_s in (0.0, 12.0 * HOUR, TAU_S, 1000.0 * HOUR):
+        density = cover.density_kg_m3(age_s)
+        assert cover.density_kg_m3(cover.age_for_density(density)) == pytest.approx(density)
+    assert cover.age_for_density(DEFAULT_DENSITY_NEW_KG_M3 / 2.0) == pytest.approx(0.0)
+    with pytest.raises(ValueError, match="недостижима"):
+        cover.age_for_density(DEFAULT_DENSITY_MAX_KG_M3)
+
+
+def _observed_seed(index: int, depth_m: float = 0.05) -> SnowSeed:
+    """Наблюдённый слой для интегратора: тот же перевод, что делает конвейер (1.6)."""
+    return SnowSeed(index=index, column=SnowCover().column_from_depth(depth_m))
+
+
+def test_snow_seed_replaces_layer_at_its_hour() -> None:
+    """Слой наблюдения встаёт со своего часа и дальше живёт по осадкам (1.6)."""
+    series = integrate(
+        _hours(48, -10.0, snowfall=0.0),
+        model="energy",
+        init_state=ICE_10CM,
+        snow=SnowParams(),
+        snow_seed=_observed_seed(24),
+    )
+    assert all(point.m_snow_kg_m2 == pytest.approx(0.0) for point in series.points[:24])
+    assert series.points[23].h_snow_m == pytest.approx(0.0)
+    assert series.points[24].h_snow_m == pytest.approx(0.05, rel=0.01)
+    assert series.m_snow_kg_m2 == pytest.approx(0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3)
+    assert series.h_snow_m < 0.05  # слой уплотнился, масса та же (FR-22)
+
+
+def test_snow_seed_changes_growth_from_its_hour() -> None:
+    """До наблюдения лёд растёт как без снега, после — медленнее (1.8.E п.4)."""
+    hours = _hours(48, -10.0)
+    bare = integrate(hours, model="energy", init_state=ICE_10CM)
+    seeded = integrate(
+        hours,
+        model="energy",
+        init_state=ICE_10CM,
+        snow=SnowParams(),
+        snow_seed=_observed_seed(24),
+    )
+    assert seeded.points[23].h_ice_m == pytest.approx(bare.points[23].h_ice_m)
+    assert seeded.h_ice_m < bare.h_ice_m
+
+
+def test_snow_seed_without_ice_does_not_hold() -> None:
+    """Снега без льда не бывает: без льда наблюдённый слой сходит (1.8.E п.5)."""
+    series = integrate(
+        _hours(6, -10.0),
+        model="energy",
+        init_state=IceState(),
+        snow=SnowParams(),
+        snow_seed=_observed_seed(0),
+    )
+    assert series.points[0].h_snow_m == pytest.approx(0.0)
+    assert series.m_snow_kg_m2 == pytest.approx(0.0)
+
+
+def test_snow_seed_is_ignored_without_snow_module() -> None:
+    """Без ``snow`` слой не ведётся, и наблюдение его не заводит (совместимость)."""
+    hours = _hours(6, -10.0)
+    seeded = integrate(hours, model="energy", init_state=ICE_10CM, snow_seed=_observed_seed(0))
+    assert seeded.m_snow_kg_m2 == pytest.approx(0.0)
+    assert seeded.points == integrate(hours, model="energy", init_state=ICE_10CM).points
 
 
 def test_snow_slows_growth_almost_to_a_stop() -> None:

@@ -232,6 +232,11 @@ def _factory(
     return lambda config: providers[config.id]
 
 
+def _warm_then_frost(index: int) -> float:
+    """Температура архива: двадцать тёплых суток, дальше мороз — ледостав на 21-е сутки (1.8.B)."""
+    return WARM_C if index < 20 * 24 else FROST_C
+
+
 def _clock(*moments: datetime) -> Callable[[], datetime]:
     """Часы прогона: моменты выдаются по порядку, последний повторяется (NFR-8)."""
     remaining = list(moments)
@@ -750,7 +755,7 @@ def test_auto_start_searches_onset() -> None:
     data["onset"]["strategy"] = "air_temp_negative"
     config = _config(data)
     # Двадцать тёплых суток, дальше мороз: суточная средняя переходит через ноль на 21-е сутки.
-    provider = _StubProvider(archive_temp=lambda index: WARM_C if index < 20 * 24 else FROST_C)
+    provider = _StubProvider(archive_temp=_warm_then_frost)
     outcome = run_pipeline(
         config,
         config.locations,
@@ -770,11 +775,11 @@ def test_auto_start_searches_onset() -> None:
 
 
 def test_measurement_wins_over_configured_state() -> None:
-    """Полевой замер до окна важнее ``initial_state``: старт и лёд берутся из замера (1.8.A)."""
+    """Полевое наблюдение до окна важнее ``initial_state``: старт и лёд из него (1.8.A)."""
     data = _data()
     data["locations"][0]["measurements"] = [
-        {"date": "2024-12-20", "ice_thickness_m": 0.11},
-        {"date": "2025-01-20", "ice_thickness_m": 0.25},  # позже окна — в расчёт не берётся
+        {"date": "2024-12-20", "snow_depth_m": 0.03, "ice_thickness_m": 0.11},
+        {"date": "2025-01-20", "snow_depth_m": 0.05, "ice_thickness_m": 0.25},  # позже окна
     ]
     config = _config(data)
     provider = _StubProvider()
@@ -788,7 +793,83 @@ def test_measurement_wins_over_configured_state() -> None:
     assert provider.calls[0][2] == datetime(2024, 12, 20, tzinfo=UTC)
     assert run.state_start == datetime(2024, 12, 20, tzinfo=UTC)
     assert "замер 2024-12-20" in run.initial_note
+    assert "лёд 11.0 см" in run.initial_note
+    assert "снег 3.0 см" in run.initial_note
     assert run.start_estimated is False
+
+
+def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
+    """Наблюдение без толщины льда старт не двигает, а снег заводит (1.6, 1.8.A).
+
+    Лёд берётся авто-стартом (он ищет ледостав от ``onset.season_start``), поэтому
+    архив просится как обычно, а слой снега приходит с даты наблюдения: масса слоя
+    к окну та же, что в наблюдении (мороз без осадков, FR-22), а толщина меньше —
+    слой уплотнился.
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    data["onset"]["strategy"] = "air_temp_negative"
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "snow_depth_m": 0.03}]
+    config = _config(data)
+    provider = _StubProvider(archive_temp=_warm_then_frost)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"senezh": provider}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert provider.calls[0][2] == datetime(2024, 10, 15, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
+    assert "замер 2024-12-20: снег 3.0 см, толщина льда не измерена" in run.initial_note
+    assert "авто: поиск ледостава" in run.initial_note
+    assert "снег наблюдения" not in run.initial_note  # слой встал на свои сутки — молча
+    # Масса 0.03 м × 300 кг/м³ (наблюдённая плотность, 1.8.E п.3).
+    assert run.states.m_snow_kg_m2 == pytest.approx(9.0)
+    assert run.states.h_snow_m < 0.03
+    assert run.entry.h_ice_m > 0.0
+    assert run.start_estimated is True  # лёд оценён авто-стартом, а не измерен
+
+
+def test_observation_without_thickness_keeps_configured_start() -> None:
+    """С наблюдением без толщины льда расчёт идёт от ``initial_state``, а не от замера (1.8.A)."""
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "ice_thickness_m": 0.08}
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "snow_depth_m": 0.05}]
+    config = _config(data)
+    provider = _StubProvider()
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"senezh": provider}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert provider.calls[0][2] == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
+    assert "замер 2024-12-20: снег 5.0 см, толщина льда не измерена" in run.initial_note
+    assert "начальное состояние из конфига: лёд 8.0 см" in run.initial_note
+    assert run.states.m_snow_kg_m2 == pytest.approx(15.0)
+    assert run.start_estimated is False  # лёд из конфига, как и без наблюдения
+
+
+def test_observation_before_modelled_onset_does_not_hold() -> None:
+    """Наблюдение раньше ледостава по модели: слой не удерживается, и это сказано (1.8.E п.5)."""
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    data["onset"]["strategy"] = "air_temp_negative"
+    data["locations"][0]["measurements"] = [{"date": "2024-11-01", "snow_depth_m": 0.04}]
+    config = _config(data)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"senezh": _StubProvider(archive_temp=_warm_then_frost)}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
+    assert "снег наблюдения 2024-11-01 не удержался" in run.initial_note
+    assert run.states.m_snow_kg_m2 == pytest.approx(0.0)
 
 
 def test_water_temperature_seed_counts_ice_from_zero() -> None:

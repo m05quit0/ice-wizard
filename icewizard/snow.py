@@ -20,7 +20,10 @@
 масса берётся по порогу ``snow.rain_snow_threshold_c`` и помечается флагом
 ``snow_uncertain`` (P7: пропуск температуры массу не домысливает). Измеренная высота
 покрова (``Forcing.snow_depth_m``, у rp5 — колонка ``sss``) сравнивается с моделью:
-расхождение более чем вдвое — флаг ``snow_mismatch`` (1.8.E п.6). Отсечка
+расхождение более чем вдвое — флаг ``snow_mismatch`` (1.8.E п.6). Полевой замер
+снега (§1.6) даёт ту же высоту покрова, но не сверяется с моделью, а **заводит**
+слой: :meth:`SnowCover.column_from_depth` переводит наблюдённую толщину в массу и
+возраст по плотности ``snow.observed_density_kg_m3``. Отсечка
 ``snow.max_depth_m`` вычисляется по ряду состояний —
 :meth:`icewizard.state.StateSeries.snow_blocked` (FR-23).
 
@@ -42,6 +45,7 @@ __all__ = [
     "DEFAULT_DENSITY_MAX_KG_M3",
     "DEFAULT_DENSITY_NEW_KG_M3",
     "DEFAULT_MAX_DEPTH_M",
+    "DEFAULT_OBSERVED_DENSITY_KG_M3",
     "DEFAULT_RAIN_SNOW_THRESHOLD_C",
     "SNOW_CUTOFFS",
     "SNOW_DENSITY_REFERENCE_KG_M3",
@@ -75,6 +79,21 @@ SNOW_CUTOFFS: frozenset[str] = frozenset({"exclude", "flag"})
 SNOW_DENSITY_REFERENCE_KG_M3: float = 300.0
 """Плотность, при которой ``k_snow`` равен опорному значению, кг/м³ (1.8.E п.3)."""
 
+DEFAULT_OBSERVED_DENSITY_KG_M3: float = SNOW_DENSITY_REFERENCE_KG_M3
+"""Плотность наблюдённого полевого слоя снега, кг/м³ (``snow.observed_density_kg_m3``).
+
+Полевой замер даёт **толщину** снега, а модель ведёт слой массой, поэтому
+наблюдение переводится в массу по этой плотности (:meth:`SnowCover.column_from_depth`).
+По умолчанию берётся справочная плотность 1.8.E п.3: слой, лежащий на льду,
+пришёл сюда не свежевыпавшим, а уже уплотнённым — тогда 5 см наблюдения дают
+``R_snow`` ≈ 0.25 м²·К/Вт, как и в ориентире 1.8.E п.4.
+
+.. note::
+   ``[!]`` Значение — оценка: середину зимы и весеннюю оттепель один и тот же
+   слой проходит с разной плотностью, а замер её не сообщает (в ``1.6``
+   хранится только толщина). Калибруется вместе с ``k_snow`` (Q9, Q20).
+"""
+
 SNOW_MISMATCH_FACTOR: float = 2.0
 """Во сколько раз модель может разойтись с наблюдением, прежде чем поднять флаг (1.8.E п.6)."""
 
@@ -90,6 +109,13 @@ class SnowParams:
     density_new_kg_m3: float = DEFAULT_DENSITY_NEW_KG_M3
     density_max_kg_m3: float = DEFAULT_DENSITY_MAX_KG_M3
     compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
+    observed_density_kg_m3: float = DEFAULT_OBSERVED_DENSITY_KG_M3
+    """Плотность слоя из полевого замера — наблюдение даёт толщину, а не массу (1.6).
+
+    ``[!]`` Значение оценочное (:data:`DEFAULT_OBSERVED_DENSITY_KG_M3`), калибруется
+    вместе с ``k_snow`` (Q9, Q20).
+    """
+
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
     cutoff: str = "exclude"
@@ -142,19 +168,64 @@ class SnowCover:
 
     # --- плотность, толщина, теплоизоляция (1.8.E п.2–4) ----------------------
 
+    def _tau_seconds(self) -> float:
+        """Характерное время уплотнения ``τ`` в секундах (FR-22)."""
+        tau_h = self.params.compaction_tau_h
+        if tau_h <= 0.0:
+            raise ValueError(f"compaction_tau_h должно быть положительным, получено {tau_h}")
+        return tau_h * SECONDS_PER_HOUR
+
     def density_kg_m3(self, age_s: float) -> float:
         """Плотность слоя возраста ``age_s``: ``ρ_new + (ρ_max − ρ_new)·(1 − e^{−t/τ})``.
 
         Уплотнение — «старение»: слой сам тяжелеет, масса при этом сохраняется
         (FR-22), поэтому толщина падает.
         """
-        tau_h = self.params.compaction_tau_h
-        if tau_h <= 0.0:
-            raise ValueError(f"compaction_tau_h должно быть положительным, получено {tau_h}")
-        tau_s = tau_h * SECONDS_PER_HOUR
         spread = self.params.density_max_kg_m3 - self.params.density_new_kg_m3
         return self.params.density_new_kg_m3 + spread * (
-            1.0 - math.exp(-max(0.0, float(age_s)) / tau_s)
+            1.0 - math.exp(-max(0.0, float(age_s)) / self._tau_seconds())
+        )
+
+    def age_for_density(self, density_kg_m3: float) -> float:
+        """Возраст слоя, при котором закон уплотнения даёт эту плотность, с (1.8.E п.2).
+
+        Обратная задача к :meth:`density_kg_m3`: нужна полевому наблюдению, которое
+        сообщает толщину слоя и его плотность, а модель хранит массу и возраст.
+        Свежий слой (или более лёгкий) — возраст ``0``; плотность предела
+        уплотнения законом не достигается, и это ошибка входа, а не ``inf``.
+        """
+        fresh = self.params.density_new_kg_m3
+        spread = self.params.density_max_kg_m3 - fresh
+        if density_kg_m3 <= fresh:
+            return 0.0
+        share = (float(density_kg_m3) - fresh) / spread
+        if share >= 1.0:
+            raise ValueError(
+                f"плотность {density_kg_m3:g} кг/м³ недостижима: предел уплотнения "
+                f"{self.params.density_max_kg_m3:g} кг/м³"
+            )
+        return -self._tau_seconds() * math.log(1.0 - share)
+
+    def column_from_depth(self, h_snow_m: float) -> SnowColumn:
+        """Слой по наблюдённой толщине: масса и возраст из плотности наблюдения (1.6).
+
+        Полевой замер даёт толщину снега, а состояние модели — массу и возраст
+        (FR-19): масса считается по ``snow.observed_density_kg_m3``, а возраст — из
+        закона уплотнения (1.8.E п.2), поэтому толщина слоя равна наблюдённой, а его
+        теплоизоляция — той, что даёт эта плотность. Ноль наблюдения — пустой слой
+        («снега на льду нет»), а не отсутствие данных (P7).
+        """
+        depth = max(0.0, float(h_snow_m))
+        if depth <= 0.0:
+            return SnowColumn()
+        density = self.params.observed_density_kg_m3
+        if density <= 0.0:
+            raise ValueError(
+                f"observed_density_kg_m3 должно быть положительным, получено {density}"
+            )
+        return SnowColumn(
+            m_snow_kg_m2=depth * density,
+            age_s=self.age_for_density(density),
         )
 
     def h_snow_m(self, column: SnowColumn) -> float:

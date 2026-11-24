@@ -388,31 +388,62 @@ def test_initial_state_unknown_key() -> None:
 
 
 def test_measurements_and_latest_lookup() -> None:
-    """Из полевых замеров берётся последний строго до даты старта (1.6)."""
+    """Из полевых наблюдений берётся последнее строго до даты старта (1.6)."""
     from datetime import date
 
     data = _example()
     data["locations"][0]["measurements"] = [
-        {"date": "2024-12-20", "ice_thickness_m": 0.11},
-        {"date": "2024-12-05", "ice_thickness_m": 0.09},
-        {"date": "2025-01-05", "ice_thickness_m": 0.15},
+        {"date": "2024-12-20", "snow_depth_m": 0.03, "ice_thickness_m": 0.11},
+        {"date": "2024-12-05", "snow_depth_m": 0.0, "ice_thickness_m": 0.09},
+        {"date": "2025-01-05", "snow_depth_m": 0.07},  # толщина льда не измерена
     ]
     location = _parse(data).locations[0]
     latest = location.latest_measurement(date(2025, 1, 1))
     assert latest is not None
     assert latest.date.isoformat() == "2024-12-20"
+    assert latest.snow_depth_m == pytest.approx(0.03)
     assert latest.ice_thickness_m == pytest.approx(0.11)
     assert location.latest_measurement(date(2024, 12, 1)) is None
+    # Ноль снега — тоже наблюдение («снега на льду нет»), а отсутствие толщины
+    # льда — «не измерена», а не ноль (1.6, P7).
+    second = location.measurements[1]
+    assert second.snow_depth_m == pytest.approx(0.0)
+    assert location.measurements[2].ice_thickness_m is None
+    assert location.measurements[2].snow_depth_m == pytest.approx(0.07)
 
 
-def test_measurement_requires_thickness() -> None:
-    """Замер без толщины или с нулём — ошибка (1.6)."""
+def test_measurement_requires_snow_depth() -> None:
+    """Наблюдение без толщины снега — ошибка, толщина льда необязательна (1.6, FR-14)."""
     data = _example()
-    data["locations"][0]["measurements"] = [{"date": "2024-12-20"}]
-    _rejects(data, "'ice_thickness_m'")
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "ice_thickness_m": 0.11}]
+    _rejects(data, "'snow_depth_m'")
     data = _example()
-    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "ice_thickness_m": 0.0}]
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.05, "ice_thickness_m": 0.0}
+    ]
     _rejects(data, "должно быть больше 0")
+    # Снег 50 м — это потерянный знак после запятой, а не наблюдение (1.6).
+    data = _example()
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "snow_depth_m": 50.0}]
+    _rejects(data, "больше допустимого 1")
+
+
+def test_observed_snow_density_is_validated() -> None:
+    """Плотность наблюдённого слоя снега: умолчание — справочные 300 кг/м³ (1.6, 1.8.E)."""
+    config = _parse(_example())
+    assert config.snow.observed_density_kg_m3 == pytest.approx(300.0)
+    assert config.snow_params(config.locations[0]).observed_density_kg_m3 == pytest.approx(300.0)
+    data = _example()
+    data["snow"]["observed_density_kg_m3"] = 250.0
+    assert _parse(data).snow.observed_density_kg_m3 == pytest.approx(250.0)
+    # Предел уплотнения законом не достигается, а свежевыпавший слой уже даёт
+    # плотность density_new: вне этого диапазона перевод замера не определён (1.8.E п.2).
+    data = _example()
+    data["snow"]["observed_density_kg_m3"] = 400.0
+    _rejects(data, "observed_density_kg_m3")
+    data = _example()
+    data["snow"]["observed_density_kg_m3"] = 50.0
+    _rejects(data, "observed_density_kg_m3")
 
 
 # --- Наследование порогов «глобальное → локальное» (ICE-34) --------------------
