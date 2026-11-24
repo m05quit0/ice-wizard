@@ -35,6 +35,7 @@ from icewizard.report.chart import (
     GRID,
     ICE,
     ICE_FILL,
+    INK,
     PRECIP,
     PRECIP_FILL,
     PRECIP_ICON_BAND,
@@ -281,6 +282,29 @@ def test_chart_has_six_tracks_with_own_scales() -> None:
     assert precip.y_top == pytest.approx(precip.plot_top + TRACK_PAD + PRECIP_ICON_BAND)
     snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
     assert snow.y_top == pytest.approx(snow.plot_top + TRACK_PAD)
+
+
+def test_track_caption_row_carries_no_grey_explanation() -> None:
+    """В строке подписи дорожки стоит только сама подпись: серых пояснений справа нет (ICE-89).
+
+    Пояснения к дорожкам («ступени суток», «макс и мин суток»…) убраны по просьбе
+    владельца: справа от подписи они повторяли то, что и так видно по картинке, а у
+    тесного окна пропадали целыми, оставляя пустое место. Расшифровка значков осадков
+    осталась в подвале (``PRECIP_KEY``): она про значки, а не про дорожку, и нужна на
+    любой картинке. Проверка смотрит всю строку подписи, а не только правый край: подпись
+    дорожки в ней одна — слева и чернилами, — и второй строки текста в ней быть не может.
+    """
+    chart = build_chart(_location())
+    assert chart is not None
+    for track in chart.tracks:
+        row = [
+            prim
+            for prim in chart.primitives
+            if isinstance(prim, Text) and track.top <= prim.y < track.plot_top
+        ]
+        assert [(prim.text, prim.color, prim.align) for prim in row] == [
+            (track.title, INK, "left")
+        ]
 
 
 def test_ice_and_snow_stand_on_their_own_tracks() -> None:

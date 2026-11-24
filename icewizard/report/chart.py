@@ -19,7 +19,8 @@
 Лёд и снег стоят на отдельных дорожках (ICE-88): у величин разные пороги
 (пригодность льда и отсечка снега) и разные шкалы, и на общей дорожке снег спорил
 за место с порогами льда, а шкала льда тянулась за снегом. Порядок дорожек назван
-владельцем: сначала толщина льда.
+владельцем: сначала толщина льда. Пояснений у дорожек нет (ICE-89): в строке подписи
+стоит только она сама, а расшифровка значков осадков живёт в подвале картинки.
 
 Вёрстка ничего не считает (P2): все величины приходят из готового отчёта
 (:class:`~icewizard.report.model.DailyBreakdown` и :class:`DailyCorridor`), а здесь
@@ -95,22 +96,17 @@ PRECIP_HEIGHT = 124
 WIND_HEIGHT = 98
 
 #: Подписи дорожек: что на них смотреть (FR-30: у каждой дорожки своя шкала), в том же
-#: порядке, в каком дорожки идут сверху вниз (ICE-88).
+#: порядке, в каком дорожки идут сверху вниз (ICE-88). Пояснений к дорожке нет: в строке
+#: подписи стоит только она сама (ICE-89).
 ICE_TITLE = "ТОЛЩИНА ЛЬДА, СМ"
-ICE_LEGEND = "СТУПЕНИ СУТОК, ЗАЛИВКА ПОД ЛЬДОМ; ПОЛОСА — КОРИДОР ПРЕСЕТОВ"
 TEMPERATURE_TITLE = "ТЕМПЕРАТУРА, °C"
-TEMPERATURE_LEGEND = "МАКС И МИН СУТОК, ЗАЛИВКА — РАЗБРОС, ПУНКТИР — 0 °C"
 CLOUD_TITLE = "ОБЛАЧНОСТЬ, %"
-CLOUD_LEGEND = "СРЕДНЯЯ ЗА СУТКИ ДОЛЯ НЕБА"
 SNOW_TITLE = "ТОЛЩИНА СНЕГА, СМ"
-SNOW_LEGEND = "СТУПЕНИ СУТОК ТОНКОЙ ЛИНИЕЙ, ПУНКТИР — ОТСЕЧКА СНЕГА"
 PRECIP_TITLE = "ОСАДКИ, ММ"
-PRECIP_LEGEND = "СУММА ЗА СУТКИ СТОЛБИКОМ; ЗНАЧОК — КАПЛЯ ДОЖДЬ, СНЕЖИНКА СНЕГ, ОБЕ СМЕШАННЫЕ"
 WIND_TITLE = "ВЕТЕР, М/С"
-WIND_LEGEND = "СРЕДНЯЯ ЗА СУТКИ СКОРОСТЬ"
 
-#: Расшифровка значков дорожки осадков: подпись дорожки с легендой видна только на
-#: широком окне, а значок обязан быть объяснён на любой картинке (FR-30, P7).
+#: Расшифровка значков дорожки осадков: пояснений у дорожек нет (ICE-89), а значок обязан
+#: быть объяснён на любой картинке (FR-30, P7).
 PRECIP_KEY = (
     "ОСАДКИ: ЗНАЧОК — КАПЛЯ ДОЖДЬ, СНЕЖИНКА СНЕГ, ОБЕ СМЕШАННЫЕ;"
     " БЕЗ ЗНАЧКА — ВИД НЕ НАЗВАН"
@@ -181,7 +177,6 @@ class Track:
     """
 
     title: str
-    legend: str
     top: float
     bottom: float
     low: float
@@ -433,34 +428,32 @@ def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...
         _bounds([*scene.series(lambda row: row.precip_kg_m2), 0.0], 3),
         _bounds(winds, 3),
     )
-    # Строка дорожки: подпись, легенда, высота вместе со строкой подписи, множитель
-    # единиц подписи (1/м → см), знаков после запятой и отступ верха шкалы от верха
-    # области данных (у осадков он больше — см. ``Track.pad_top``).
+    # Строка дорожки: подпись, высота вместе со строкой подписи, множитель единиц подписи
+    # (1/м → см), знаков после запятой и отступ верха шкалы от верха области данных
+    # (у осадков он больше — см. ``Track.pad_top``).
     definitions = (
-        (ICE_TITLE, ICE_LEGEND, ICE_HEIGHT, 100.0, 0, TRACK_PAD),
-        (TEMPERATURE_TITLE, TEMPERATURE_LEGEND, TEMPERATURE_HEIGHT, 1.0, 0, TRACK_PAD),
-        (CLOUD_TITLE, CLOUD_LEGEND, CLOUD_HEIGHT, 100.0, 0, TRACK_PAD),
-        (SNOW_TITLE, SNOW_LEGEND, SNOW_HEIGHT, 100.0, 0, TRACK_PAD),
+        (ICE_TITLE, ICE_HEIGHT, 100.0, 0, TRACK_PAD),
+        (TEMPERATURE_TITLE, TEMPERATURE_HEIGHT, 1.0, 0, TRACK_PAD),
+        (CLOUD_TITLE, CLOUD_HEIGHT, 100.0, 0, TRACK_PAD),
+        (SNOW_TITLE, SNOW_HEIGHT, 100.0, 0, TRACK_PAD),
         # Осадки — миллиметры с десятыми: шкала начинается с нуля, а шаг у такого
         # ряда бывает половинным (0.5 мм), поэтому целые знаки дали бы «0 0 1».
         (
             PRECIP_TITLE,
-            PRECIP_LEGEND,
             PRECIP_HEIGHT,
             1.0,
             1,
             TRACK_PAD + PRECIP_ICON_BAND,
         ),
-        (WIND_TITLE, WIND_LEGEND, WIND_HEIGHT, 1.0, 0, TRACK_PAD),
+        (WIND_TITLE, WIND_HEIGHT, 1.0, 0, TRACK_PAD),
     )
     tracks: list[Track] = []
-    for (title, legend, height, scale, decimals, pad_top), (low, high, ticks) in zip(
+    for (title, height, scale, decimals, pad_top), (low, high, ticks) in zip(
         definitions, axes, strict=True
     ):
         tracks.append(
             Track(
                 title=title,
-                legend=legend,
                 top=top,
                 bottom=top + height,
                 low=low,
@@ -534,17 +527,14 @@ def _draw_days(scene: _Scene, plot_top: float, plot_bottom: float) -> None:
 
 
 def _draw_frames(scene: _Scene, tracks: Sequence[Track]) -> None:
-    """Рамка каждой дорожки: подпись, легенда, деления шкалы и линия низа.
+    """Рамка каждой дорожки: подпись, деления шкалы и линия низа.
 
-    Легенда ставится справа в строке подписи и только если действительно
-    помещается: у короткого окна она отняла бы место у подписи дорожки, а
-    обрезанная легенда хуже её отсутствия.
+    Строка подписи несёт только саму подпись: пояснений справа нет (ICE-89) — они
+    повторяли то, что видно по картинке (линия, заливка, полоса), а у тесного окна
+    всё равно пропадали, оставляя пустое место справа от подписи дорожки.
     """
     for track in tracks:
         scene.add(Text(scene.x_left, track.top, track.title, INK))
-        fits = scene.x_right - scene.x_left - font.text_width(track.title) - 24
-        if font.text_width(track.legend) <= fits:
-            scene.add(Text(scene.x_right, track.top, track.legend, MUTED, align="right"))
         scene.add(Line(scene.x_left, track.bottom, scene.x_right, track.bottom, AXIS))
         for value in track.ticks:
             y = track.y(value)
@@ -906,8 +896,8 @@ def _footer_lines(item: LocationReport, width: int) -> tuple[str, ...]:
 
     Оговорка обязана быть на картинке: её отчуждают отдельно от отчёта (её
     пересылают), а без оговорки и атрибуции расчёт читался бы как измерение
-    безымянного источника. Значки осадков расшифрованы здесь, а не в легенде
-    дорожки: легенда видна только на широком окне, а значок — на любой картинке.
+    безымянного источника. Значки осадков расшифрованы здесь: на дорожке вид
+    осадков только нарисован, а пояснений у дорожки нет (ICE-89).
     """
     if item.forecast_from is None:
         hints = "ТОЛЬКО АРХИВ: ПРОГНОЗА В ОКНЕ НЕТ; РАЗРЫВ ЛИНИИ — ПРОПУСК СУТОК"
