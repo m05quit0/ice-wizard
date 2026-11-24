@@ -13,8 +13,9 @@
   (``--out``) и эксплуатация (``--quiet``, ``--debug``, ``--dry-run``, ``--lock``,
   ``--max-runtime``, ``--offline``/``--refresh``).
 * **Вывод** — через :func:`icewizard.report.render`: второй вёрстки отчёта нет (P2).
-  ``console`` печатается в stdout, ``file[:PATH]`` пишется в файл (FR-30). Файлы всегда
-  пишутся в UTF-8, а потоки консоли переводятся в замену непечатаемых символов: русская
+  ``console`` печатается в stdout, ``file[:PATH]`` пишется в файл (FR-30), а ``{date}``
+  в пути — штамп момента расчёта по минутам в поясе ``delivery.time_zone`` (FR-30).
+  Файлы всегда пишутся в UTF-8, а потоки консоли переводятся в замену непечатаемых символов: русская
   консоль Windows (cp866/cp1251) не знает «→», «≥» и «…», и печать отчёта падала бы
   ``UnicodeEncodeError`` вместо вывода (FR-33). У ``md`` рядом с отчётом кладутся
   картинки (ICE-73, ICE-79): графики водоёмов ``img/<имя отчёта>/<location_id>.png``
@@ -54,7 +55,7 @@ from .pipeline import (
     utc_now,
 )
 from .providers.base import ProviderError, SeriesError
-from .ranking import RankingError, TargetDay
+from .ranking import RankingError, TargetDay, local_zone
 from .report import (
     FILE_FORMATS,
     RANKING_IMAGE_KEY,
@@ -496,12 +497,24 @@ def _file_format(path: str, config: Config) -> str:
     return suffix if suffix in FILE_FORMATS else config.delivery.file.format
 
 
-def _write_report(
-    report: Report, path_template: str, config: Config, *, day: date, dry_run: bool
-) -> str:
+def _file_stamp(moment: datetime, time_zone: str) -> str:
+    """Штамп имени файла: момент расчёта в поясе ``delivery.time_zone`` (FR-30).
+
+    Имя отчёта различается по минутам генерации, а не по последним суткам окна:
+    два прогона одной сессии больше не затирают файл друг друга, а по имени видно,
+    когда отчёт собран. Двоеточие в имени файла на Windows невозможно, поэтому
+    время пишется через дефис: ``2026-11-25-0110``. Пояс берётся из конфига
+    (по умолчанию UTC); без базы зон IANA остаётся UTC (:func:`local_zone`) —
+    выдумывать смещение вслепую нельзя (P7).
+    """
+    return moment.astimezone(local_zone(time_zone)).strftime("%Y-%m-%d-%H%M")
+
+
+def _write_report(report: Report, path_template: str, config: Config, *, dry_run: bool) -> str:
     """Записать отчёт в файл и вернуть строку для лога (FR-30).
 
-    ``{date}`` в пути заменяется последними сутками окна отчёта; суффикс пути
+    ``{date}`` в пути заменяется штампом момента расчёта (``Report.generated_at``)
+    в поясе ``delivery.time_zone``, а не последними сутками окна; суффикс пути
     выбирает формат (``report.csv``), иначе берётся ``delivery.file.format``.
     У ``md`` вместе с отчётом пишутся картинки-спутники (ICE-73, ICE-79), а в самом
     отчёте остаётся относительная ссылка на них. ``pdf`` (ICE-74) отдаёт байты и
@@ -511,7 +524,9 @@ def _write_report(
     ``--dry-run`` оставляет файлы незаписанными: команда только говорит, куда они
     легли бы, и картинок тоже не рисует.
     """
-    path = Path(path_template.replace("{date}", day.isoformat()))
+    stamp = _file_stamp(report.generated_at, config.delivery.time_zone)
+    path = Path(path_template.replace("{date}", stamp))
+
     format = _file_format(str(path), config)
     if dry_run:
         return f"dry-run: {path} не записан"
@@ -639,13 +654,7 @@ def _deliver(
     for item in outputs:
         if item == "console":
             continue
-        note = _write_report(
-            report,
-            _file_path(item, config),
-            config,
-            day=outcome.settings.end_day,
-            dry_run=args.dry_run,
-        )
+        note = _write_report(report, _file_path(item, config), config, dry_run=args.dry_run)
         print(f"icewizard: {note}", file=sys.stderr)
     if history and not args.quiet:
         for stats in outcome.day_stats():

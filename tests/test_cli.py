@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 from icewizard import cli
-from icewizard.config import Config, ProviderConfig
+from icewizard.config import Config, ProviderConfig, tz_database_available
 from icewizard.pipeline import RunOutcome, run_pipeline
 from icewizard.providers.base import (
     HourlyPoint,
@@ -39,8 +39,9 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
 FROST_C = -12.0
 WIND_MS = 3.0
 CLOUD_FRACTION = 0.5
-#: Последние сутки окна ``run --days 3`` от :data:`NOW` — их подставляет ``{date}``.
-THREE_DAY_END = date(2025, 1, 12)
+#: Штамп имени файла: момент прогона :data:`NOW` в поясе ``delivery.time_zone`` (FR-30).
+#: Пример конфига задаёт UTC, поэтому штамп совпадает с UTC-временем момента расчёта.
+RUN_STAMP = "2025-01-10-0930"
 
 
 # --- Заглушки источника и часов ------------------------------------------------
@@ -189,16 +190,48 @@ def test_run_prints_ranked_report(
 def test_run_writes_file_with_date_in_name(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
-    """``--out file:PATH``: ``{date}`` — последние сутки окна, каталог создаётся (FR-30)."""
+    """``--out file:PATH``: ``{date}`` — штамп момента расчёта, каталог создаётся (FR-30)."""
     config = _write_config(tmp_path)
     target = tmp_path / "reports" / "ice-{date}.md"
     code = cli.main(
         ["run", "--config", str(config), "--days", "3", "--out", f"console,file:{target}"]
     )
-    written = tmp_path / "reports" / f"ice-{THREE_DAY_END.isoformat()}.md"
+    written = tmp_path / "reports" / f"ice-{RUN_STAMP}.md"
     assert code == cli.EXIT_OK
     assert written.read_text(encoding="utf-8").startswith("# ice-wizard")
     assert str(written) in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not tz_database_available(), reason="нет базы зон IANA (tzdata)")
+def test_run_file_stamp_follows_delivery_time_zone(
+    tmp_path: Path, providers: dict[str, _StubProvider]
+) -> None:
+    """Штамп ``{date}`` — момент расчёта в поясе ``delivery.time_zone`` (FR-30).
+
+    Пример конфига задаёт UTC, а файл владельца — МСК: имя отчёта должно
+    различаться по минутам генерации и стоять в настроенном поясе, а не по
+    последним суткам окна.
+    """
+    data = _data()
+    data["delivery"]["time_zone"] = "Europe/Moscow"
+    config = _write_config(tmp_path, data)
+    target = tmp_path / "reports" / "ice-{date}.md"
+    code = cli.main(["run", "--config", str(config), "--days", "3", "--out", f"file:{target}"])
+    assert code == cli.EXIT_OK
+    # Момент прогона 09:30 UTC — в Москве 12:30, значит в имени сутки те же, а часы другие.
+    assert (tmp_path / "reports" / "ice-2025-01-10-1230.md").exists()
+    assert not (tmp_path / "reports" / f"ice-{RUN_STAMP}.md").exists()
+
+
+def test_file_stamp_is_minutes_of_generation() -> None:
+    """``_file_stamp``: минуты генерации и дефис вместо двоеточия (FR-30).
+
+    Пояс, которого нет в базе (``Nowhere/Nowhere``), — тот же случай, что Windows
+    без ``tzdata``: остаётся UTC, а выдуманное смещение в имя файла не попадает (P7).
+    """
+    moment = datetime(2026, 11, 25, 22, 10, tzinfo=UTC)
+    assert cli._file_stamp(moment, "UTC") == "2026-11-25-2210"
+    assert cli._file_stamp(moment, "Nowhere/Nowhere") == "2026-11-25-2210"
 
 
 def test_run_writes_csv_by_suffix(tmp_path: Path, providers: dict[str, _StubProvider]) -> None:
@@ -258,7 +291,7 @@ def test_run_writes_pdf_with_embedded_font(
     config = _write_config(tmp_path, data)
     target = tmp_path / "reports" / "ice-{date}.pdf"
     code = cli.main(["run", "--config", str(config), "--days", "3", "--out", f"file:{target}"])
-    written = tmp_path / "reports" / f"ice-{THREE_DAY_END.isoformat()}.pdf"
+    written = tmp_path / "reports" / f"ice-{RUN_STAMP}.pdf"
     body = written.read_bytes()
     assert code == cli.EXIT_OK
     assert body.startswith(PDF_HEADER)
@@ -406,7 +439,7 @@ def test_run_writes_chart_images_next_to_markdown(
     config = _write_config(tmp_path)
     target = tmp_path / "reports" / "ice-{date}.md"
     code = cli.main(["run", "--config", str(config), "--days", "3", "--out", f"file:{target}"])
-    written = tmp_path / "reports" / f"ice-{THREE_DAY_END.isoformat()}.md"
+    written = tmp_path / "reports" / f"ice-{RUN_STAMP}.md"
     folder = written.parent / "img" / written.stem
     assert code == cli.EXIT_OK
     assert written.exists()
@@ -446,6 +479,8 @@ def test_run_dry_run_does_not_write_file(
     )
     assert code == cli.EXIT_OK
     assert not target.exists()
+    # Штамп подставлен, но файла с ним тоже нет: холостой прогон ничего не пишет.
+    assert not (tmp_path / "reports" / f"ice-{RUN_STAMP}.md").exists()
     assert not (tmp_path / "reports" / "img").exists()
     assert "не записан" in capsys.readouterr().err
 

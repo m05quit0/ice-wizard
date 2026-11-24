@@ -751,12 +751,15 @@ def _resolve_thresholds(
 REPORT_FORMATS: frozenset[str] = FILE_FORMATS
 
 _FILE_KEYS: frozenset[str] = frozenset({"path", "format", "font"})
-_DELIVERY_KEYS: frozenset[str] = frozenset({"out", "file"})
+_DELIVERY_KEYS: frozenset[str] = frozenset({"out", "file", "time_zone"})
 
 
 @dataclass(frozen=True)
 class FileDelivery:
     """Вывод в файл: путь с подстановкой ``{date}``, формат и шрифт PDF (FR-30).
+
+    ``{date}`` заменяется штампом момента расчёта, а не последними сутками окна
+    (FR-30): пояс штампа — ``DeliveryConfig.time_zone``.
 
     ``font`` — путь к TrueType-файлу с кириллицей для формата ``pdf`` (ICE-74, Q17):
     у четырнадцати базовых шрифтов PDF её нет, поэтому в файл вкладывается
@@ -772,10 +775,18 @@ class FileDelivery:
 
 @dataclass(frozen=True)
 class DeliveryConfig:
-    """Раздел ``delivery``: способы вывода — консоль и файл (FR-29, FR-30)."""
+    """Раздел ``delivery``: способы вывода — консоль и файл (FR-29, FR-30).
+
+    ``time_zone`` — пояс штампа времени в имени файла отчёта: он попадает туда,
+    где стоит ``{date}``. По умолчанию UTC: имя файла — вещь машинная, и без
+    настройки оно не должно зависеть от того, на какой машине шёл прогон. Это
+    не ``general.timezone``: тот задаёт пояс расчёта, отчёта и станции rp5, а
+    здесь речь только о названии файла (у каталога отчётов свои привычки).
+    """
 
     out: tuple[str, ...] = ("console",)
     file: FileDelivery = field(default_factory=FileDelivery)
+    time_zone: str = "UTC"
 
 
 def _parse_out(section: Mapping[str, Any], where: str) -> tuple[str, ...]:
@@ -812,7 +823,13 @@ def _parse_delivery(root: Mapping[str, Any]) -> DeliveryConfig:
         font=_optional_str_field(file_section, "font", f"{where}.file"),
     )
 
-    return DeliveryConfig(out=_parse_out(section, where), file=file_delivery)
+    return DeliveryConfig(
+        out=_parse_out(section, where),
+        file=file_delivery,
+        time_zone=validate_timezone(
+            _str_field(section, "time_zone", where, "UTC"), f"{where}.time_zone"
+        ),
+    )
 
 
 # --- Провайдеры (FR-03) -------------------------------------------------------

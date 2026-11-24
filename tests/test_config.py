@@ -62,6 +62,8 @@ def test_example_config_parses() -> None:
     assert config.data.min_coverage == pytest.approx(0.9)
     assert config.ranking.target_day == "last"
     assert config.delivery.out == ("console",)
+    # Штамп {date} в имени файла идёт по UTC (общий пояс расчёта — Москва, FR-30).
+    assert config.delivery.time_zone == "UTC"
     # Источник описан внутри локации и без своего ``id`` называется по ней (FR-03).
     assert [item.id for item in config.providers] == ["senezh"]
     assert config.locations[0].provider == "senezh"
@@ -714,6 +716,32 @@ def test_delivery_font_must_be_a_string() -> None:
     data = _example()
     data["delivery"]["file"]["font"] = ["arial.ttf"]
     _rejects(data, "delivery.file.font")
+
+
+def test_delivery_time_zone_defaults_to_utc() -> None:
+    """``delivery.time_zone`` без ключа — UTC, а не пояс расчёта ``general.timezone`` (FR-30).
+
+    Это разные вещи: ``general.timezone`` задаёт пояс расчёта, отчёта и станции
+    rp5, а здесь только штамп ``{date}`` в имени файла — без настройки он
+    машинный и не зависит от того, где стоит водоём.
+    """
+    data = _example()
+    assert data["general"]["timezone"] == "Europe/Moscow"
+    del data["delivery"]["time_zone"]
+    assert _parse(data).delivery.time_zone == "UTC"
+
+
+def test_delivery_time_zone_is_read_and_validated() -> None:
+    """Зона штампа имени файла читается из конфига и проверяется как зона IANA (FR-30)."""
+    data = _example()
+    data["delivery"]["time_zone"] = "Europe/Moscow"
+    assert _parse(data).delivery.time_zone == "Europe/Moscow"
+    data = _example()
+    data["delivery"]["time_zone"] = "не зона"
+    # Ошибка называет своё место (ключ, а не ``general.timezone``) и причину;
+    # точная формулировка зависит от наличия базы зон (см. тесты времени выше).
+    _rejects(data, "delivery.time_zone")
+    _rejects(data, "зона IANA")
 
 
 # --- Файл как источник: ошибки чтения и синтаксиса ----------------------------

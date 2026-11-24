@@ -74,6 +74,7 @@ safety:
 
 delivery:
   out: [console]                 # console | file:PATH
+  time_zone: UTC                 # пояс штампа {date} в имени файла (IANA); UTC по умолчанию
   file:
     path: reports/ice-wizard-{date}.md
     format: md                   # md | csv | json | pdf
