@@ -4,16 +4,22 @@
 отмечен, прогнозная часть подсвечена), а разноплановые величины показаны
 дорожками — общая ось дат, у каждой дорожки своя подписанная шкала:
 
-1. температура, °C — суточный максимум и ночной минимум с заливкой между ними и
+1. толщина льда, см — ступени суток заливкой и жирной линией, поверх — линии порогов
+   «катание» (``safety.min_ice_m``) и «комфорт» (``safety.comfortable_ice_m``) с
+   подписями, а если коридор пресетов посчитан — его полоса (FR-40);
+2. температура, °C — суточный максимум и ночной минимум с заливкой между ними и
    отдельной линией 0 °C;
-2. толщина, см — лёд и снег ступенями, поверх — горизонтальные линии порогов
-   «катание» (``safety.min_ice_m``), «комфорт» (``safety.comfortable_ice_m``) и
-   «отсечка снега» (``snow.max_depth_m``) с подписями, а если коридор пресетов
-   посчитан — его полоса (FR-40);
-3. ветер, м/с — линией;
-4. облачность, % — заливкой 0…100 %;
+3. облачность, % — заливкой 0…100 %;
+4. толщина снега, см — ступени суток тонкой линией и линия отсечки
+   (``snow.max_depth_m``) с подписью;
 5. осадки, мм — столбиком суммы за сутки, а вид осадков значком над столбиком:
-   капля — дождь, снежинка — снег, обе — смешанные осадки (ICE-87).
+   капля — дождь, снежинка — снег, обе — смешанные осадки (ICE-87);
+6. ветер, м/с — линией.
+
+Лёд и снег стоят на отдельных дорожках (ICE-88): у величин разные пороги
+(пригодность льда и отсечка снега) и разные шкалы, и на общей дорожке снег спорил
+за место с порогами льда, а шкала льда тянулась за снегом. Порядок дорожек назван
+владельцем: сначала толщина льда.
 
 Вёрстка ничего не считает (P2): все величины приходят из готового отчёта
 (:class:`~icewizard.report.model.DailyBreakdown` и :class:`DailyCorridor`), а здесь
@@ -75,26 +81,33 @@ PLOT_WIDTH_MIN = 320
 #: Сколько места нужно подписи даты ``ДД.ММ``, чтобы не слипнуться с соседней.
 LABEL_MIN_WIDTH = 46
 
-#: Высоты дорожек вместе со строкой их подписи, пиксели.
+#: Высоты дорожек вместе со строкой их подписи, пиксели: порядок тот же, что у дорожек
+#: сверху вниз (толщина льда, температура, облачность, толщина снега, осадки, ветер).
+#: Дорожка льда выше прочих: на ней умещаются полоса коридора пресетов и две подписи
+#: порогов, а дорожка снега — своя, и её шкала не тянется за льдом (ICE-88).
+ICE_HEIGHT = 150
 TEMPERATURE_HEIGHT = 122
-THICKNESS_HEIGHT = 158
-WIND_HEIGHT = 98
 CLOUD_HEIGHT = 98
-#: Осадки ниже облачности: столбику нужна высота, а значку вида — своя полоса над шкалой
+SNOW_HEIGHT = 118
+#: Осадки ниже снега: столбику нужна высота, а значку вида — своя полоса над шкалой
 #: (``PRECIP_ICON_BAND``), поэтому дорожка выше соседних на эту полосу.
 PRECIP_HEIGHT = 124
+WIND_HEIGHT = 98
 
-#: Подписи дорожек: что на них смотреть (FR-30: у каждой дорожки своя шкала).
+#: Подписи дорожек: что на них смотреть (FR-30: у каждой дорожки своя шкала), в том же
+#: порядке, в каком дорожки идут сверху вниз (ICE-88).
+ICE_TITLE = "ТОЛЩИНА ЛЬДА, СМ"
+ICE_LEGEND = "СТУПЕНИ СУТОК, ЗАЛИВКА ПОД ЛЬДОМ; ПОЛОСА — КОРИДОР ПРЕСЕТОВ"
 TEMPERATURE_TITLE = "ТЕМПЕРАТУРА, °C"
 TEMPERATURE_LEGEND = "МАКС И МИН СУТОК, ЗАЛИВКА — РАЗБРОС, ПУНКТИР — 0 °C"
-THICKNESS_TITLE = "ТОЛЩИНА, СМ"
-THICKNESS_LEGEND = "ЛЁД — ЖИРНАЯ ЛИНИЯ И ЗАЛИВКА, СНЕГ — ТОНКАЯ, ПОЛОСА — КОРИДОР ПРЕСЕТОВ"
-WIND_TITLE = "ВЕТЕР, М/С"
-WIND_LEGEND = "СРЕДНЯЯ ЗА СУТКИ СКОРОСТЬ"
 CLOUD_TITLE = "ОБЛАЧНОСТЬ, %"
 CLOUD_LEGEND = "СРЕДНЯЯ ЗА СУТКИ ДОЛЯ НЕБА"
+SNOW_TITLE = "ТОЛЩИНА СНЕГА, СМ"
+SNOW_LEGEND = "СТУПЕНИ СУТОК ТОНКОЙ ЛИНИЕЙ, ПУНКТИР — ОТСЕЧКА СНЕГА"
 PRECIP_TITLE = "ОСАДКИ, ММ"
 PRECIP_LEGEND = "СУММА ЗА СУТКИ СТОЛБИКОМ; ЗНАЧОК — КАПЛЯ ДОЖДЬ, СНЕЖИНКА СНЕГ, ОБЕ СМЕШАННЫЕ"
+WIND_TITLE = "ВЕТЕР, М/С"
+WIND_LEGEND = "СРЕДНЯЯ ЗА СУТКИ СКОРОСТЬ"
 
 #: Расшифровка значков дорожки осадков: подпись дорожки с легендой видна только на
 #: широком окне, а значок обязан быть объяснён на любой картинке (FR-30, P7).
@@ -349,11 +362,17 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
     _draw_weekends(scene, plot_top, plot_bottom, forecast_x)
     _draw_days(scene, plot_top, plot_bottom)
     _draw_frames(scene, tracks)
-    _draw_temperature(scene, tracks[0])
-    _draw_thickness(scene, item, tracks[1], target)
-    _draw_wind(scene, tracks[2])
-    _draw_cloud(scene, tracks[3])
-    _draw_precip(scene, tracks[4])
+    # Порядок рисования — порядок дорожек сверху вниз (ICE-88): толщина льда,
+    # температура, облачность, толщина снега, осадки, ветер. Дорожки берутся по
+    # имени, а не по индексу: подпись дорожки и её место — одно решение, и
+    # перестановка не должна молча поменять рисунок.
+    ice, temperature, cloud, snow, precip, wind = tracks
+    _draw_ice(scene, item, ice, target)
+    _draw_temperature(scene, temperature)
+    _draw_cloud(scene, cloud)
+    _draw_snow(scene, item, snow)
+    _draw_precip(scene, precip)
+    _draw_wind(scene, wind)
     _draw_right_labels(scene, item, tracks, target)
     _draw_forecast_line(scene, forecast_x, plot_top, plot_bottom)
     _draw_footer(scene, footer, plot_bottom)
@@ -374,12 +393,14 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
 
 
 def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...]:
-    """Собрать дорожки со своими шкалами: температура, толщина, ветер, облачность, осадки.
+    """Собрать дорожки со своими шкалами: лёд, температура, облачность, снег, осадки, ветер.
 
     ``top`` — где начинается первая дорожка (ниже шапки), дальше они идут вниз с
     промежутком. Границы шкал считаются по самим величинам ряда плюс пороги и
     коридор: ось обязана вместить всё, что на дорожке нарисовано, иначе линия
-    порога ушла бы за кадр. Порядок дорожек — порядок FR-30: сначала температура.
+    порога ушла бы за кадр. Порядок дорожек — порядок, названный владельцем
+    (ICE-88): сначала толщина льда. Лёд и снег разведены по дорожкам, поэтому у
+    каждого своя шкала и свой порог, а шкала льда не тянется за снегом.
     """
     thresholds = item.thresholds
     temps = [
@@ -388,34 +409,38 @@ def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...
         0.0,
     ]
     highs, lows = _corridor_values(item, scene)
-    thickness = [
+    ice = [
         *scene.series(lambda row: row.h_ice_m),
-        *scene.series(lambda row: row.h_snow_m),
         *highs,
         *lows,
         thresholds.min_ice_m,
         thresholds.comfortable_ice_m,
+        0.0,
+    ]
+    snow = [
+        *scene.series(lambda row: row.h_snow_m),
         thresholds.snow_max_m,
         0.0,
     ]
     winds = [*scene.series(lambda row: row.wind_ms), 0.0]
     axes = (
+        _bounds(ice, 4),
         _bounds(temps, 4),
-        _bounds(thickness, 4),
-        _bounds(winds, 3),
         (0.0, 1.0, (0.0, 0.5, 1.0)),
+        _bounds(snow, 4),
         # Ноль входит в шкалу осадков всегда: столбик читается от основания, и
         # «сутки без осадков» обязаны стоять на нём, а не висеть в воздухе.
         _bounds([*scene.series(lambda row: row.precip_kg_m2), 0.0], 3),
+        _bounds(winds, 3),
     )
     # Строка дорожки: подпись, легенда, высота вместе со строкой подписи, множитель
     # единиц подписи (1/м → см), знаков после запятой и отступ верха шкалы от верха
     # области данных (у осадков он больше — см. ``Track.pad_top``).
     definitions = (
+        (ICE_TITLE, ICE_LEGEND, ICE_HEIGHT, 100.0, 0, TRACK_PAD),
         (TEMPERATURE_TITLE, TEMPERATURE_LEGEND, TEMPERATURE_HEIGHT, 1.0, 0, TRACK_PAD),
-        (THICKNESS_TITLE, THICKNESS_LEGEND, THICKNESS_HEIGHT, 100.0, 0, TRACK_PAD),
-        (WIND_TITLE, WIND_LEGEND, WIND_HEIGHT, 1.0, 0, TRACK_PAD),
         (CLOUD_TITLE, CLOUD_LEGEND, CLOUD_HEIGHT, 100.0, 0, TRACK_PAD),
+        (SNOW_TITLE, SNOW_LEGEND, SNOW_HEIGHT, 100.0, 0, TRACK_PAD),
         # Осадки — миллиметры с десятыми: шкала начинается с нуля, а шаг у такого
         # ряда бывает половинным (0.5 мм), поэтому целые знаки дали бы «0 0 1».
         (
@@ -426,6 +451,7 @@ def _tracks(item: LocationReport, scene: _Scene, top: float) -> tuple[Track, ...
             1,
             TRACK_PAD + PRECIP_ICON_BAND,
         ),
+        (WIND_TITLE, WIND_LEGEND, WIND_HEIGHT, 1.0, 0, TRACK_PAD),
     )
     tracks: list[Track] = []
     for (title, legend, height, scale, decimals, pad_top), (low, high, ticks) in zip(
@@ -558,18 +584,18 @@ def _draw_temperature(scene: _Scene, track: Track) -> None:
 
 
 
-def _draw_thickness(
+def _draw_ice(
     scene: _Scene, item: LocationReport, track: Track, target: DailyBreakdown
 ) -> None:
-    """Дорожка толщины: коридор пресетов, снег, лёд ступенями и линии порогов.
+    """Дорожка льда: коридор пресетов, ступени льда заливкой и линии порогов.
 
-    Лёд рисуется заливкой и жирной линией, снег — тонкой: это разные величины
-    (P1), и спутать их по картинке нельзя. Пороги идут поверх данных: по ним
-    читатель и решает, годится ли лёд (FR-39). Коридор — полоса, а не линия: это
-    мера зависимости ответа от выбора модели, а не измеренная толщина (FR-40).
+    Лёд — главная величина графика, поэтому его дорожка идёт первой, а снег встаёт
+    ниже со своей шкалой (ICE-88): на общей дорожке снег спорил за место с порогами
+    льда, а его шкала тянулась за льдом. Пороги идут поверх данных: по ним читатель
+    и решает, годится ли лёд (FR-39). Коридор — полоса, а не линия: это мера
+    зависимости ответа от выбора модели, а не измеренная толщина (FR-40).
     """
-    ice = scene.series(lambda row: row.h_ice_m)
-    snow = scene.series(lambda row: row.h_snow_m)
+    values = scene.series(lambda row: row.h_ice_m)
     highs, lows = _corridor_values(item, scene)
     for run in _pairs(highs, lows):
         upper = _step(run, highs, scene, track)
@@ -579,14 +605,12 @@ def _draw_thickness(
             *_strokes(upper, CORRIDOR_BORDER),
             *_strokes(lower, CORRIDOR_BORDER),
         )
-    for run in _runs(ice):
-        points = _step(run, ice, scene, track)
+    for run in _runs(values):
+        points = _step(run, values, scene, track)
         scene.add(Polygon(points=_area(points, track.y(0.0)), color=ICE_FILL))
-    for run in _runs(snow):
-        scene.add(*_strokes(_step(run, snow, scene, track), SNOW))
-    for run in _runs(ice):
-        scene.add(*_strokes(_step(run, ice, scene, track), ICE, width=2))
-    _draw_thresholds(scene, item, track)
+    for run in _runs(values):
+        scene.add(*_strokes(_step(run, values, scene, track), ICE, width=2))
+    _draw_thresholds(scene, track, _ice_thresholds(item))
     label = _corridor_label(item, target)
     if label:
         scene.add(
@@ -599,6 +623,21 @@ def _draw_thickness(
                 valign="baseline",
             )
         )
+
+
+def _draw_snow(scene: _Scene, item: LocationReport, track: Track) -> None:
+    """Дорожка снега: ступени толщины снега тонкой линией и линия отсечки (ICE-88).
+
+    Снег — своя величина со своей шкалой и своим порогом: тонкая линия отличает его
+    от жирной линии льда (P1), а отсечка (``snow.max_depth_m``) стоит на той же
+    дорожке, где и сам снег, — по ней видно, с каких суток слой перестаёт пропускать
+    катание (FR-39). Шкала снега берёт только снег: величины разных дорожек друг
+    друга не тянут.
+    """
+    values = scene.series(lambda row: row.h_snow_m)
+    for run in _runs(values):
+        scene.add(*_strokes(_step(run, values, scene, track), SNOW))
+    _draw_thresholds(scene, track, _snow_thresholds(item))
 
 
 def _draw_wind(scene: _Scene, track: Track) -> None:
@@ -752,9 +791,14 @@ def _draw_snowflake(
                     scene.add(Line(foot[0], foot[1], tip[0], tip[1], color, width=2))
 
 
-def _draw_thresholds(scene: _Scene, item: LocationReport, track: Track) -> None:
-    """Три линии порогов локации с подписями (FR-39): катание, комфорт, отсечка снега.
+def _draw_thresholds(
+    scene: _Scene, track: Track, marks: Sequence[tuple[float, str, Color]]
+) -> None:
+    """Линии порогов одной дорожки с подписями (FR-39): у льда катание и комфорт, у снега отсечка.
 
+    Пороги рисуются на дорожке своей величины (ICE-88): отсечка снега — на дорожке
+    снега, катание и комфорт — на дорожке льда, потому что порог читают по той же
+    шкале, что и величину (P1), а общего у этих порогов только форма линии.
     Линии идут поверх данных, а подписи — поверх линий: подпись порога и есть то,
     что читают (FR-39), поэтому соседний порог её не перечёркивает. Раньше строка
     подписи добавлялась вперемешку со своей линией (строки идут по возрастанию
@@ -763,7 +807,7 @@ def _draw_thresholds(scene: _Scene, item: LocationReport, track: Track) -> None:
     rows = sorted(
         (
             (track.y(value), f"{name} {cm_value(value)} СМ", color)
-            for value, name, color in _thresholds(item)
+            for value, name, color in marks
         ),
         key=lambda row: row[0],
     )
@@ -783,13 +827,15 @@ def _draw_right_labels(
     Числа берутся из целевого момента (строки отчёта), а не с последнего часа
     ряда: картинка обязана сходиться с таблицей и со строкой «Лёд» в шапке.
     Осадки подписаны суммой суток: часового поля в отчёте нет, а столбик на
-    дорожке рисует ту же суточную величину, что и подпись (ICE-87).
+    дорожке рисует ту же суточную величину, что и подпись (ICE-87). Лёд и снег
+    подписаны каждый на своей дорожке (ICE-88): подпись величины обязана стоять на
+    той шкале, по которой её читают.
     """
-    temperature, thickness, wind, cloud, precip = tracks
+    ice, temperature, cloud, snow, precip, wind = tracks
     entry = item.entry
     rows: list[tuple[float, str, Color]] = [
-        (thickness.y(entry.h_ice_m), f"ЛЁД {cm_value(entry.h_ice_m)}", ICE),
-        (thickness.y(entry.h_snow_m), f"СНЕГ {cm_value(entry.h_snow_m)}", SNOW),
+        (ice.y(entry.h_ice_m), f"ЛЁД {cm_value(entry.h_ice_m)}", ICE),
+        (snow.y(entry.h_snow_m), f"СНЕГ {cm_value(entry.h_snow_m)}", SNOW),
     ]
     if target.temp_max_c is not None:
         rows.append((temperature.y(target.temp_max_c), f"МАКС {target.temp_max_c:.1f}", TEMP_MAX))
@@ -974,14 +1020,18 @@ def _corridor_label(item: LocationReport, target: DailyBreakdown) -> str:
     return f"КОРИДОР ПРЕСЕТОВ: {cm_value(rows[0].low_m)}…{cm_value(rows[0].high_m)} СМ"
 
 
-def _thresholds(item: LocationReport) -> tuple[tuple[float, str, Color], ...]:
-    """Пороги самой локации с подписями (FR-39): катание, комфорт, отсечка снега."""
+def _ice_thresholds(item: LocationReport) -> tuple[tuple[float, str, Color], ...]:
+    """Пороги льда с подписями (FR-39): катание и комфорт — на дорожке льда."""
     thresholds = item.thresholds
     return (
         (thresholds.min_ice_m, "КАТАНИЕ", THRESHOLD_MIN),
         (thresholds.comfortable_ice_m, "КОМФОРТ", THRESHOLD_COMFORT),
-        (thresholds.snow_max_m, "ОТСЕЧКА СНЕГА", THRESHOLD_SNOW),
     )
+
+
+def _snow_thresholds(item: LocationReport) -> tuple[tuple[float, str, Color], ...]:
+    """Порог снега с подписью (FR-39): отсечка снега — на дорожке снега (ICE-88)."""
+    return ((item.thresholds.snow_max_m, "ОТСЕЧКА СНЕГА", THRESHOLD_SNOW),)
 
 
 def _day_text(day: date) -> str:

@@ -39,11 +39,16 @@ from icewizard.report.chart import (
     PRECIP_FILL,
     PRECIP_ICON_BAND,
     SEAM,
+    SNOW,
+    THRESHOLD_COMFORT,
+    THRESHOLD_MIN,
+    THRESHOLD_SNOW,
     TRACK_PAD,
     WEEKEND_BAND,
     WEEKEND_FORECAST_BAND,
     WIND,
     Chart,
+    Track,
     build_chart,
     chart_name,
     chart_png,
@@ -64,6 +69,16 @@ DAY_4_HOURS = range(69, 93)
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
 #: Вид осадков по суткам окна: дождь, снег, смешанные, «без осадков» — по кругу (ICE-87).
 PRECIP_KINDS = (PrecipType.RAIN, PrecipType.SNOW, PrecipType.MIXED, PrecipType.NONE)
+#: Подписи дорожек сверху вниз (ICE-88) — тот же порядок, что и в вёрстке: по подписи
+#: проверки берут дорожку, а сам порядок сверяет отдельная проверка (``TRACK_TITLES``).
+TRACK_TITLES = (
+    "ТОЛЩИНА ЛЬДА, СМ",
+    "ТЕМПЕРАТУРА, °C",
+    "ОБЛАЧНОСТЬ, %",
+    "ТОЛЩИНА СНЕГА, СМ",
+    "ОСАДКИ, ММ",
+    "ВЕТЕР, М/С",
+)
 
 
 def _point(index: int, *, precip: bool = True) -> HourlyPoint:
@@ -157,6 +172,16 @@ def _location(
     )
 
 
+def _track(chart: Chart, title: str) -> Track:
+    """Дорожка по её подписи: проверка называет дорожку, а порядок сверяет отдельная.
+
+    Искать дорожку по имени, а не по индексу, — то же правило, что и в вёрстке
+    (ICE-88): проверка о порогах снега не должна сломаться от перестановки дорожек,
+    а перестановку ловит одна проверка со списком :data:`TRACK_TITLES`.
+    """
+    return next(track for track in chart.tracks if track.title == title)
+
+
 # --- Формат файла: настоящий PNG (ICE-73, NFR-8) -------------------------------
 
 
@@ -229,17 +254,11 @@ def test_chart_name_is_location_id() -> None:
 # --- Вёрстка: дорожки, пороги, стык и пропуски (ICE-73, FR-30, FR-39, FR-40) ----
 
 
-def test_chart_has_five_tracks_with_own_scales() -> None:
-    """Пять дорожек, у каждой своя подписанная шкала (FR-30, ICE-73, ICE-87)."""
+def test_chart_has_six_tracks_with_own_scales() -> None:
+    """Шесть дорожек в порядке владельца, у каждой своя подписанная шкала (FR-30, ICE-88)."""
     chart = build_chart(_location())
     assert chart is not None
-    assert [track.title for track in chart.tracks] == [
-        "ТЕМПЕРАТУРА, °C",
-        "ТОЛЩИНА, СМ",
-        "ВЕТЕР, М/С",
-        "ОБЛАЧНОСТЬ, %",
-        "ОСАДКИ, ММ",
-    ]
+    assert [track.title for track in chart.tracks] == list(TRACK_TITLES)
     # Дорожки идут сверху вниз, не перекрываясь, и каждая подписана делениями.
     tops = [track.top for track in chart.tracks]
     assert tops == sorted(tops)
@@ -247,19 +266,56 @@ def test_chart_has_five_tracks_with_own_scales() -> None:
         assert first.bottom < second.top
         assert len(first.ticks) >= 2
     # Пороги и ноль входят в шкалы своих дорожек: линия обязана попасть в кадр.
-    thickness = chart.tracks[1]
-    assert thickness.low <= 0.10 <= thickness.high
-    temperature = chart.tracks[0]
+    ice = _track(chart, "ТОЛЩИНА ЛЬДА, СМ")
+    assert ice.low <= 0.10 <= ice.high
+    temperature = _track(chart, "ТЕМПЕРАТУРА, °C")
     assert temperature.low <= 0.0 <= temperature.high
     assert temperature.tick_text(0.0) == "0"
     # Осадки — суммы суток: шкала начинается с нуля, и ноль подписан с десятой долей,
     # а над шкалой вырезана полоса значков вида — иначе большой столбик дошёл бы до самого
-    # значка и они спорили бы за одно место.
-    precip = chart.tracks[4]
+    # значка и они спорили бы за одно место. Полоса отнята у своей шкалы, а не у соседей:
+    # у дорожки выше отступ верха прежний.
+    precip = _track(chart, "ОСАДКИ, ММ")
     assert precip.low == 0.0
     assert precip.tick_text(0.0) == "0.0"
     assert precip.y_top == pytest.approx(precip.plot_top + TRACK_PAD + PRECIP_ICON_BAND)
-    assert precip.y_top > chart.tracks[3].y_top + TRACK_PAD  # полоса отнята у шкалы, не у соседей
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    assert snow.y_top == pytest.approx(snow.plot_top + TRACK_PAD)
+
+
+def test_ice_and_snow_stand_on_their_own_tracks() -> None:
+    """Лёд и снег — разные дорожки со своими шкалами (ICE-88, FR-30).
+
+    На одной дорожке снег спорил за место с порогами льда, а его шкала тянулась за
+    льдом: порогов у величин два набора (пригодность льда и отсечка снега), и читаются
+    они по разным шкалам (P1). Проверка требует, чтобы лёд и снег были нарисованы на
+    своих дорожках и шкала каждой вмещала свою величину со своим порогом.
+    """
+    item = _location()
+    chart = build_chart(item)
+    assert chart is not None
+    ice = _track(chart, "ТОЛЩИНА ЛЬДА, СМ")
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    assert ice is not snow  # это две дорожки, а не одна и та же дважды
+    assert ice.bottom < snow.top  # дорожки идут врозь, а не одна поверх другой
+    # Шкала каждой дорожки вмещает свою величину и свой порог.
+    assert ice.low <= min(row.h_ice_m for row in item.daily) <= ice.high
+    assert snow.low <= max(row.h_snow_m for row in item.daily) <= snow.high
+    assert ice.low <= item.thresholds.comfortable_ice_m <= ice.high
+    assert snow.low <= item.thresholds.snow_max_m <= snow.high
+    # Лёд — заливка и жирная линия, снег — тонкая, и ни одна линия не заходит в чужую
+    # дорожку: по высоте линий и видно, что величины разведены.
+    ice_steps = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == ICE and prim.width == 2
+    ]
+    snow_steps = [
+        prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW
+    ]
+    assert ice_steps and snow_steps
+    assert max(prim.y0 for prim in ice_steps) <= ice.bottom
+    assert min(prim.y0 for prim in snow_steps) >= snow.top
 
 
 def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
@@ -304,7 +360,12 @@ def test_all_labels_fit_the_stroke_font() -> None:
 
 
 def test_thresholds_are_labelled_with_location_values() -> None:
-    """Три порога локации подписаны своими числами (FR-39, ICE-73)."""
+    """Пороги локации подписаны своими числами на дорожках своих величин (FR-39, ICE-88).
+
+    Лёд и снег разведены по дорожкам, поэтому разошлись и пороги: катание и комфорт
+    стоят на шкале льда, отсечка снега — на шкале снега. Порог, нарисованный на чужой
+    шкале, читался бы не по той величине (P1).
+    """
     item = _location()
     chart = build_chart(item)
     assert chart is not None
@@ -312,18 +373,28 @@ def test_thresholds_are_labelled_with_location_values() -> None:
     assert "КАТАНИЕ 7.0 СМ" in labels
     assert "КОМФОРТ 10.0 СМ" in labels
     assert "ОТСЕЧКА СНЕГА 5.0 СМ" in labels
-    # Линии порогов идут через всю дорожку толщины и нарисованы пунктиром.
-    thickness = chart.tracks[1]
-    heights = {
-        round(prim.y0, 3)
+    ice = _track(chart, "ТОЛЩИНА ЛЬДА, СМ")
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    dashed = [
+        prim
         for prim in chart.primitives
-        if isinstance(prim, Line)
-        and prim.dash
-        and prim.y0 == pytest.approx(prim.y1)
-        and thickness.plot_top <= prim.y0 <= thickness.bottom
-    }
-    for value in item.thresholds.min_ice_m, item.thresholds.comfortable_ice_m:
-        assert round(thickness.y(value), 3) in heights
+        if isinstance(prim, Line) and prim.dash and prim.y0 == pytest.approx(prim.y1)
+    ]
+    for value, color, track in (
+        (item.thresholds.min_ice_m, THRESHOLD_MIN, ice),
+        (item.thresholds.comfortable_ice_m, THRESHOLD_COMFORT, ice),
+        (item.thresholds.snow_max_m, THRESHOLD_SNOW, snow),
+    ):
+        # Линия порога идёт через всю свою дорожку, нарисована пунктиром и стоит на
+        # своём числе: линия чужой величины её не заменяет.
+        assert any(
+            prim.color == color
+            and prim.y0 == pytest.approx(track.y(value))
+            and prim.x0 == pytest.approx(chart.x_left)
+            and prim.x1 == pytest.approx(chart.x_right)
+            and track.plot_top <= prim.y0 <= track.bottom
+            for prim in dashed
+        ), (value, color)
 
 
 
@@ -332,7 +403,7 @@ def test_ice_steps_stand_on_daily_values() -> None:
     item = _location()
     chart = build_chart(item)
     assert chart is not None
-    thickness = chart.tracks[1]
+    ice = _track(chart, "ТОЛЩИНА ЛЬДА, СМ")
     last = item.daily[-1]
     steps = [
         prim
@@ -341,18 +412,34 @@ def test_ice_steps_stand_on_daily_values() -> None:
     ]
     assert steps
     final = steps[-1]
-    assert final.y0 == pytest.approx(thickness.y(last.h_ice_m))
+    assert final.y0 == pytest.approx(ice.y(last.h_ice_m))
     assert final.x1 == pytest.approx(chart.x_of(len(item.daily)))
     # Заливка льда доходит до нуля шкалы: это ступень толщины, а не лента.
     fills = [
         prim for prim in chart.primitives if isinstance(prim, Polygon) and prim.color == ICE_FILL
     ]
     assert fills
-    base = thickness.y(0.0)
+    base = ice.y(0.0)
     assert all(point[1] == pytest.approx(base) for point in fills[-1].points[-2:])
     assert sorted(point[0] for point in fills[-1].points[-2:]) == pytest.approx(
         [chart.x_of(0), chart.x_of(len(item.daily))]
     )
+
+
+def test_snow_steps_stand_on_snow_values() -> None:
+    """Ступени снега стоят на величинах суток по своей шкале (P2, ICE-88)."""
+    item = _location()
+    chart = build_chart(item)
+    assert chart is not None
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    last = item.daily[-1]
+    steps = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW]
+    assert steps
+    final = steps[-1]
+    assert final.y0 == pytest.approx(snow.y(last.h_snow_m))
+    assert final.x1 == pytest.approx(chart.x_of(len(item.daily)))
+    # Толщина снега читается в сантиметрах — той же величиной, что в разбивке отчёта.
+    assert snow.scale == 100.0
 
 
 def test_missing_day_breaks_the_series() -> None:
@@ -483,6 +570,13 @@ def test_corridor_band_and_label() -> None:
         prim for prim in chart.primitives if isinstance(prim, Band) and prim.color == CORRIDOR_BAND
     ]
     assert bands
+    # Полоса стоит на дорожке льда: коридор — разброс толщины льда, а не снега (ICE-88).
+    ice = _track(chart, "ТОЛЩИНА ЛЬДА, СМ")
+    assert all(
+        ice.plot_top <= point[1] <= ice.bottom
+        for prim in bands
+        for point in (*prim.upper, *prim.lower)
+    )
     label = next(text for text in chart.labels if text.startswith("КОРИДОР ПРЕСЕТОВ"))
     assert cm_value(item.corridor.low_m) in label
     assert cm_value(item.corridor.high_m) in label
@@ -501,7 +595,7 @@ def test_wind_and_cloud_tracks_are_drawn() -> None:
     item = _location()
     chart = build_chart(item)
     assert chart is not None
-    wind, cloud = chart.tracks[2], chart.tracks[3]
+    wind, cloud = _track(chart, "ВЕТЕР, М/С"), _track(chart, "ОБЛАЧНОСТЬ, %")
     wind_steps = [
         prim
         for prim in chart.primitives
@@ -639,7 +733,7 @@ def test_precip_track_shows_daily_sums_and_kind_icons() -> None:
     item = _location()
     chart = build_chart(item)
     assert chart is not None
-    precip = chart.tracks[4]
+    precip = _track(chart, "ОСАДКИ, ММ")
     # В окне подставленного ряда есть все виды: дождь, снег, смесь и измеренный ноль.
     kinds = [row.precip_type for row in item.daily]
     assert set(kinds) == set(PRECIP_KINDS)
@@ -705,7 +799,7 @@ def test_precip_track_without_measurements_is_empty() -> None:
     """Источник без осадков: дорожка подписана, но пуста — ни столбиков, ни значков (P7)."""
     chart = build_chart(_location(precip=False))
     assert chart is not None
-    assert chart.tracks[4].title == "ОСАДКИ, ММ"
+    assert _track(chart, "ОСАДКИ, ММ").low == 0.0  # дорожка подписана и читается от нуля
     assert _precip_bars(chart) == []
     assert _precip_droplets(chart) == []
     assert _precip_strokes(chart) == []
