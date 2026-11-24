@@ -349,7 +349,9 @@ class RankingEntry:
 
     Сутки — календарные в поясе локации (:attr:`timezone`), а не UTC: ровно те же,
     что в суточной разбивке отчёта и на графике, поэтому столбцы ``+N`` и сутки
-    отчёта не разъезжаются даже у водоёма с поясом, отличным от UTC.
+    отчёта не разъезжаются даже у водоёма с поясом, отличным от UTC. Суток без
+    единого часа с температурой здесь нет (ICE-90): расчёт по ним не шёл, и
+    величина суток была бы перенесённой с прошлых суток.
     """
 
     timezone: str = "UTC"
@@ -600,13 +602,22 @@ def _daily_ice(
     разбивка отчёта: столбцы таблицы, сутки ``md``/``csv``/``json`` и график
     обязаны говорить про одни и те же сутки. Часы идут по возрастанию времени,
     поэтому последнее значение суток и есть итог суток. Часов без данных в списке
-    нет вовсе: у пропуска берётся соседний час, а не выдуманный ноль (P7).
+    нет вовсе: у пропуска берётся соседний час, а не выдуманный ноль (P7). Суток,
+    в которых не нашлось ни одного часа с температурой, в списке тоже нет
+    (ICE-90): расчёт по ним не шёл, величина суток была бы перенесённой, и отчёт
+    показывал бы сутки прогноза, которых в ряду не было. Правило то же, что у
+    разбивки отчёта (:func:`icewizard.report.model._daily_breakdown`), поэтому
+    сутки ``+N`` и сутки отчёта не разъезжаются (``_check_daily_scale``).
     """
     zone = local_zone(timezone)
     daily: dict[date, float] = {}
+    computed: set[date] = set()
     for index in range(start, len(points)):
-        daily[hours[index].time_utc.astimezone(zone).date()] = points[index].h_ice_m
-    return tuple(daily.items())
+        day = hours[index].time_utc.astimezone(zone).date()
+        daily[day] = points[index].h_ice_m
+        if hours[index].has_temp:
+            computed.add(day)
+    return tuple((day, value) for day, value in daily.items() if day in computed)
 
 
 def _cm(value_m: float) -> str:

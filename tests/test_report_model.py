@@ -508,6 +508,63 @@ def test_daily_temperature_keeps_gaps_visible() -> None:
     assert item.data_text == "120 ч, покрытие 95%, без температуры 6 ч"
 
 
+def test_days_without_temperature_are_not_report_days() -> None:
+    """Сутки без единого часа с температурой в отчёт не входят: расчёта по ним не было (ICE-90).
+
+    Так приходит хвост живого прогноза: последние часы запроса идут без значений, а
+    окно кончается по UTC — поэтому сутки пояса водоёма состоят целиком из пустых
+    часов. Шаг модели по ним пропущен, и лёд со снегом к концу суток остались бы
+    перенесёнными с прошлых суток: отчёт показывал бы сутки прогноза, которых в ряду
+    не было, а дорожки графика разошлись бы длиной. Сутки, где хоть один час с
+    температурой есть, пропадать не должны — часы без неё внутри них остаются
+    пропуском (P7), и часы пропуска называет строка «Данные».
+    """
+    temps: list[float | None] = [-10.0] * 114 + [None] * 6  # 05.01 21:00 МСК и дальше — без данных
+    case = _Case(temps=temps)
+    item = _report([case], corridor=True).locations[0]
+    assert item.hours == ARCHIVE_HOURS + FORECAST_HOURS
+    assert item.no_temp_hours == 6
+    assert item.data_text == "120 ч, покрытие 95%, без температуры 6 ч"
+    assert [row.day for row in item.daily] == [
+        date(2025, 1, 1),
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+        date(2025, 1, 4),
+        date(2025, 1, 5),
+    ]
+    assert date(2025, 1, 6) not in [row.day for row in item.daily]
+    # Сутки, в которых расчёт шёл, остаются целиком, хотя часть часов без температуры.
+    assert [row.hours for row in item.daily] == [21, 24, 24, 24, 24]
+    assert item.daily[-1].temp_min_c == pytest.approx(-10.0)
+    # Столбцы «+N» ранжирования — те же сутки, что у разбивки: вместе с сутками
+    # отчёта пропадают и они, иначе таблица показывала бы сутки, которых нет в md.
+    assert [row.day for row in item.corridor_daily] == [row.day for row in item.daily]
+    assert [day for day, _ in item.entry.h_ice_daily_m] == [
+        date(2025, 1, 4),
+        date(2025, 1, 5),
+    ]
+    assert item.entry.ice_on(date(2025, 1, 6)) is None
+    # Строка отчёта об этом говорит: пропавшие сутки не спрятаны (P7).
+    assert "без температуры 6 ч" in item.data_text
+
+
+def test_day_without_temperature_in_the_middle_is_skipped() -> None:
+    """Сутки без расчёта пропадают из разбивки и в середине окна (ICE-90, P7).
+
+    Состояние на пропущенных часах не меняется, поэтому прирост следующих суток
+    считается от конца прошлых суток отчёта и остаётся приростом за сутки, а не за
+    всё время пропуска.
+    """
+    temps: list[float | None] = [-10.0] * 69 + [None] * 24 + [-20.0] * (120 - 93)
+    item = _single(_Case(temps=temps)).locations[0]
+    days = {row.day: row for row in item.daily}
+    assert date(2025, 1, 4) not in days  # 04.01 целиком без температуры: расчёта не было
+    assert date(2025, 1, 5) in days
+    assert days[date(2025, 1, 5)].dh_m == pytest.approx(
+        days[date(2025, 1, 5)].h_ice_m - days[date(2025, 1, 3)].h_ice_m
+    )
+
+
 def test_daily_precipitation_sums_hours_and_folds_kinds() -> None:
     """Осадки суток — сумма часов и свёртка их видов (ICE-87, FR-27).
 

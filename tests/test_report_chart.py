@@ -41,6 +41,7 @@ from icewizard.report.chart import (
     PRECIP_ICON_BAND,
     SEAM,
     SNOW,
+    TEMP_BAND,
     THRESHOLD_COMFORT,
     THRESHOLD_MIN,
     THRESHOLD_SNOW,
@@ -82,8 +83,12 @@ TRACK_TITLES = (
 )
 
 
-def _point(index: int, *, precip: bool = True) -> HourlyPoint:
+def _point(index: int, *, precip: bool = True, no_temp: bool = False) -> HourlyPoint:
     """Час подставленного ряда: мороз с суточным ходом, ветер, облачность и осадки.
+
+    ``no_temp`` вынимает из часа температуру — так приходит хвост живого прогноза:
+    часы в ряду есть, а величин в них нет, поэтому шаг модели по ним пропускается
+    (ICE-90), а сутки целиком из таких часов в отчёт не входят.
 
     Вид осадков привязан к суткам пояса локации (МСК = UTC+3), а не к номеру часа:
     тогда у суток отчёта один вид, и проверка значка говорит о сутках, а не о
@@ -97,6 +102,8 @@ def _point(index: int, *, precip: bool = True) -> HourlyPoint:
         cloud_fraction=round((index % 10) / 10, 2),
         snowfall_kg_m2=0.5 if index % 37 == 0 else None,
     )
+    if no_temp:
+        point = replace(point, temp_c=None)
     if not precip:
         return point
     kind = PRECIP_KINDS[((index + 3) // 24) % len(PRECIP_KINDS)]
@@ -111,14 +118,22 @@ def _location(
     *,
     hours: int = ARCHIVE_HOURS + FORECAST_HOURS,
     drop: range | None = None,
+    no_temp: range | None = None,
     timezone: str = MOSCOW,
     corridor: bool = True,
     forecast: bool = True,
     precip: bool = True,
 ) -> LocationReport:
-    """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32)."""
+    """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32).
+
+    ``drop`` выбрасывает часы из ряда вовсе (их в ряду нет), ``no_temp`` оставляет
+    часы на месте, но без температуры: так приходит хвост живого прогноза, и сутки,
+    состоящие целиком из таких часов, в отчёт не входят (ICE-90).
+    """
     points = [
-        _point(index, precip=precip) for index in range(hours) if drop is None or index not in drop
+        _point(index, precip=precip, no_temp=no_temp is not None and index in no_temp)
+        for index in range(hours)
+        if drop is None or index not in drop
     ]
     forecast_from = START + timedelta(hours=ARCHIVE_HOURS) if forecast else None
     series = HourlySeries.from_points(
@@ -490,6 +505,90 @@ def _ice_fills(chart: object) -> list[Polygon]:
     """Заливки льда в сцене: по их числу видно, распался ряд на ступени или нет."""
     primitives = chart.primitives  # type: ignore[attr-defined]
     return [prim for prim in primitives if isinstance(prim, Polygon) and prim.color == ICE_FILL]
+
+
+def _data_right(chart: Chart, color: object) -> float:
+    """Правый край данных одного цвета — докуда дорожка дорисована.
+
+    Берутся формы, а не подписи: величины у правого края набраны той же краской,
+    что и дорожка («ЛЁД», «СНЕГ», «ВЕТЕР»), но стоят правее области данных, и
+    вёрстка это текст. Форма у каждой дорожки своя: лёд и облачность — заливка,
+    снег и ветер — линия, коридор и температура — полоса, осадки — столбик.
+    """
+    ends: list[float] = []
+    for prim in chart.primitives:
+        if prim.color != color:
+            continue
+        if isinstance(prim, Band):
+            ends.append(max(point[0] for point in prim.upper))
+        elif isinstance(prim, Polygon):
+            ends.append(max(point[0] for point in prim.points))
+        elif isinstance(prim, (Rect, Line)):
+            ends.append(prim.x1)  # правый край столбика или ступени
+    assert ends, color
+    return max(ends)
+
+
+def _track_ends(chart: Chart) -> dict[str, float]:
+    """Правый край каждой дорожки: у всех он обязан быть один (ICE-90, FR-30).
+
+    Дорожек шесть, и край берётся у каждой своей краской: лёд — заливкой ступеней,
+    снег — тонкой линией, коридор и температура — полосой, облачность — заливкой,
+    осадки — столбиком, ветер — линией.
+    """
+    return {
+        "лёд": _data_right(chart, ICE_FILL),
+        "снег": _data_right(chart, SNOW),
+        "коридор": _data_right(chart, CORRIDOR_BAND),
+        "температура": _data_right(chart, TEMP_BAND),
+        "облачность": _data_right(chart, CLOUD_FILL),
+        "осадки": _data_right(chart, PRECIP_FILL),
+        "ветер": _data_right(chart, WIND),
+    }
+
+
+def test_day_without_temperature_is_not_on_the_axis() -> None:
+    """Сутки без единого часа с температурой в отчёт не входят, а причина видна (ICE-90).
+
+    Так кончается окно прогона у живого источника: последние часы прогноза приходят
+    без значений, а сутки пояса водоёма собираются из последних часов суток UTC —
+    поэтому они состоят целиком из пустых часов. Расчёта в них не было, и в отчёте
+    таких суток нет: ни строки в таблице, ни столбца на оси.
+    """
+    tail = range(141, 144)  # 06.01 21:00…23:00 UTC = 07.01 00:00…02:00 МСК
+    item = _location(no_temp=tail)
+    assert item.no_temp_hours == len(tail)
+    assert item.data_text.endswith(f"без температуры {len(tail)} ч")
+    # Суток 07.01 в отчёте нет ни у разбивки, ни у полосы коридора, ни у оси картинки.
+    assert date(2025, 1, 7) not in [row.day for row in item.daily]
+    assert date(2025, 1, 7) not in [row.day for row in item.corridor_daily]
+    chart = build_chart(item)
+    assert chart is not None
+    assert chart.days[-1] == date(2025, 1, 6)
+    # Часы пропуска при этом названы: сутки не исчезли молча (P7).
+    assert item.last_utc == START + timedelta(hours=ARCHIVE_HOURS + FORECAST_HOURS - 1)
+
+
+def test_tracks_end_together() -> None:
+    """Все дорожки кончаются одними сутками: полоса льда не длиннее остальных (ICE-90).
+
+    До ICE-90 сутки, в которых не нашлось ни одного часа с температурой, попадали в
+    разбивку с перенесёнными льдом и снегом: на картинке их столбец был занят
+    заливкой льда, линией снега и полосой коридора, а температура, облачность,
+    осадки и ветер в нём молчали — дорожки расчёта тянулись на сутки дальше дорожек
+    погоды. Проверка берёт все дорожки разом и требует, чтобы правый край у них был
+    общий — тот же, что у оси дат.
+    """
+    chart = build_chart(_location(no_temp=range(141, 144)))
+    assert chart is not None
+    right = chart.x_of(len(chart.days))
+    assert right == pytest.approx(chart.x_right)
+    for name, end in _track_ends(chart).items():
+        assert end == pytest.approx(right), name
+    # И та же граница у полной локации: пропажа суток ничего не сдвинула у остальных.
+    whole = build_chart(_location())
+    assert whole is not None
+    assert len(whole.days) == len(chart.days) + 1
 
 
 def test_forecast_part_is_shaded_and_seam_is_marked() -> None:

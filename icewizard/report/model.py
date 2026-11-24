@@ -124,7 +124,10 @@ class DailyBreakdown:
     что считает ранжирование (``h_ice_daily_m``): столбцы ``+N`` консольной
     таблицы, сутки ``md``/``csv``/``json`` и график обязаны говорить об одних
     сутках. Набор суток — всё окно отчёта (архив и прогноз): графику нужна общая
-    ось дат со стыком, а не только прогнозная часть.
+    ось дат со стыком, а не только прогнозная часть. Суток без единого часа с
+    температурой в наборе нет (ICE-90): расчёт по ним не шёл, и величины суток
+    были бы перенесёнными с прошлых, — такие сутки остаются на оси картинки
+    разрывом, а часы пропуска названы строкой «Данные» (``no_temp_hours``).
     """
 
     day: date
@@ -181,7 +184,9 @@ class DailyCorridor:
 
     Коридор в отчёте — толщина пресетов в целевом моменте (FR-40); на графике он
     растёт во времени, поэтому нужны границы каждых суток. ``low_m``/``high_m`` —
-    минимум и максимум пресетов на конец суток в поясе локации.
+    минимум и максимум пресетов на конец суток в поясе локации. Сутки — те же, что
+    у разбивки отчёта (:class:`DailyBreakdown`): полоса идёт по суткам картинки, а
+    не по часам ряда, поэтому она кончается там же, где дорожки (ICE-90).
     """
 
     day: date
@@ -596,6 +601,30 @@ def _check_dropped(locations: Sequence[LocationReport], dropped: Sequence[Droppe
         raise ReportError("локации есть и в отчёте, и среди выпавших: " + ", ".join(both))
 
 
+def _hours_by_day(series: HourlySeries, timezone: str) -> dict[date, list[int]]:
+    """Индексы часов ряда по суткам пояса локации: сутки календарные (FR-32)."""
+    zone = local_zone(timezone)
+    by_day: dict[date, list[int]] = {}
+    for index, hour in enumerate(series.points):
+        by_day.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
+    return by_day
+
+
+def _computed_day(series: HourlySeries, indexes: Sequence[int]) -> bool:
+    """Состоялся ли в сутках расчёт: нужен хоть один час с температурой (ICE-90, P7).
+
+    Без температуры шаг модели пропущен (``StatePoint.gap``), и лёд со снегом к
+    концу суток остаются теми же, что были к концу прошлых: величина суток —
+    перенесённая, а не посчитанная. Дорожки графика берут сутки из разбивки, а
+    дорожки погоды в таких сутках пусты, поэтому сутки без расчёта — не сутки
+    отчёта: их нет ни в таблице, ни в выгрузках, ни на оси картинки, а часы
+    пропуска названы строкой «Данные» (``no_temp_hours``). Сутки, где хоть один
+    час с температурой есть, остаются — часы без неё внутри них остаются
+    пропуском, а не нулём.
+    """
+    return any(series.points[index].has_temp for index in indexes)
+
+
 def _daily_breakdown(
     series: HourlySeries,
     states: StateSeries,
@@ -606,23 +635,27 @@ def _daily_breakdown(
     Сутки — календарные в поясе локации и покрывают всё окно ряда (архив и
     прогноз): так сутки ``md``/``csv``/``json``, столбцы ``+N`` ранжирования и
     график считаются по одной шкале, а картинка получает общую ось дат со стыком.
-    Температура, ветер и облачность суток считаются по часам, что есть в ряду:
-    пропуски не подменяются нулём (P7), а ``hours < 24`` показывает, что сутки
-    неполные. Толщина и снег берутся на последний час суток — он и есть итог
+    Суток без единого часа с температурой в разбивке нет (ICE-90): шаг модели по
+    таким часам пропущен, и величины суток были бы перенесёнными — а дорожки
+    расчёта (лёд, снег, полоса коридора) тянулись бы на сутки дальше дорожек
+    погоды. Температура, ветер и облачность суток считаются по часам, что есть в
+    ряду: пропуски не подменяются нулём (P7), а ``hours < 24`` показывает, что
+    сутки неполные. Толщина и снег берутся на последний час суток — он и есть итог
     суток, как в ``h_ice_daily_m``. Осадки суток — сумма и свёртка видов часов
     (:func:`combine_precip_types`): дождь рядом со снегом дают смешанные осадки
     (ICE-87), а сутки без измеренных осадков остаются ``None``, не нулём (P7).
     """
-    zone = local_zone(timezone)
-    by_day: dict[date, list[int]] = {}
-    for index, hour in enumerate(series.points):
-        by_day.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
+    by_day = _hours_by_day(series, timezone)
     rows: list[DailyBreakdown] = []
     previous: float | None = None
     for day in sorted(by_day):
         indexes = by_day[day]
         last = indexes[-1]
         h_ice_m = states.points[last].h_ice_m
+        if not _computed_day(series, indexes):
+            # Суток без расчёта в разбивке нет: состояние на пропущенных часах не
+            # меняется, поэтому прирост следующих суток остаётся приростом за сутки.
+            continue
         temps = _values(series.points[index].temp_c for index in indexes)
         winds = _values(series.points[index].wind_ms for index in indexes)
         clouds = _values(series.points[index].cloud_fraction for index in indexes)
@@ -670,7 +703,9 @@ def _daily_corridor(
     ряды пресетов приходят из конвейера и совпадают с рядом прогона по индексам,
     иначе разброс показывал бы разницу входов, а не моделей. Пресет без ряда
     пропускается: пусть лучше полоса будет по двум методам, чем по выдуманным
-    числам (P7). Нет рядов вовсе — нет и полосы.
+    числам (P7). Нет рядов вовсе — нет и полосы. Сутки полосы — те же, что у
+    разбивки отчёта: суток без единого часа расчёта в ней нет (ICE-90), поэтому
+    полоса кончается там же, где дорожки погоды, а не тянется на сутки дальше.
     """
     if not preset_states:
         return ()
@@ -680,13 +715,13 @@ def _daily_corridor(
                 f"ряд пресета {name} — {preset.steps} шагов, у прогона {len(series.points)}: "
                 "коридор обязан считаться по тому же ряду"
             )
-    zone = local_zone(timezone)
-    indexes: dict[date, list[int]] = {}
-    for index, hour in enumerate(series.points):
-        indexes.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
+    by_day = _hours_by_day(series, timezone)
     rows: list[DailyCorridor] = []
-    for day in sorted(indexes):
-        last = indexes[day][-1]
+    for day in sorted(by_day):
+        indexes = by_day[day]
+        if not _computed_day(series, indexes):
+            continue  # суток без расчёта нет и у полосы: она идёт по суткам отчёта
+        last = indexes[-1]
         values = [preset.points[last].h_ice_m for preset in preset_states.values()]
         rows.append(DailyCorridor(day=day, low_m=min(values), high_m=max(values)))
     return tuple(rows)

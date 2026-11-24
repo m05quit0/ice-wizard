@@ -215,6 +215,36 @@ def test_daily_ice_uses_location_timezone() -> None:
     )
 
 
+def test_daily_ice_skips_a_day_without_temperature() -> None:
+    """Суток без единого часа с температурой в столбцах «+N» нет: расчёта по ним не было (ICE-90).
+
+    Так выглядит хвост живого прогноза: часы в ряду есть, а величин в них нет. Шаг
+    модели по таким часам пропущен, поэтому толщина суток была бы перенесённой с
+    прошлых суток: столбцы таблицы показывали бы сутки прогноза, которых в ряду не
+    было, а с ними разъехались бы и разбивка отчёта, и ось картинки. Целевой момент
+    от этого не съезжает: он назван последним часом ряда, а величина берётся из
+    состояния (P7).
+    """
+    temps: list[float | None] = [FROST_C] * (ARCHIVE_HOURS + FORECAST_HOURS - 24) + [None] * 24
+    item = _run(temps=temps)
+    entry = rank_locations([item]).best
+    assert entry is not None
+    assert [day for day, _ in entry.h_ice_daily_m] == [
+        date(2025, 1, 8),
+        date(2025, 1, 9),
+        date(2025, 1, 10),
+    ]
+    assert entry.ice_on(date(2025, 1, 11)) is None  # суток без расчёта в столбцах нет
+    assert entry.target_day == date(2025, 1, 11)  # а целевой момент остался на месте
+    assert entry.h_ice_m == pytest.approx(item.states.points[-1].h_ice_m)
+    # Сутки, где хоть один час с температурой есть, остаются: пропуск часов внутри
+    # них — не повод убрать сутки (P7).
+    partly = _run(temps=[FROST_C] * (ARCHIVE_HOURS + FORECAST_HOURS - 6) + [None] * 6)
+    partial = rank_locations([partly]).best
+    assert partial is not None
+    assert len(partial.h_ice_daily_m) == FORECAST_HOURS // 24
+
+
 def test_target_date_outside_series_is_error() -> None:
     """Даты нет в ряду — ошибка настроек с покрытым интервалом, а не «нет данных» (FR-24)."""
     with pytest.raises(RankingError, match="нет часов за"):
