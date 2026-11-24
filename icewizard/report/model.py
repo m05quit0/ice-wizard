@@ -95,7 +95,10 @@ class LocationMeta:
 
     Собирает его вызывающий (CLI): провайдер и точка данных известны до расчёта,
     а ``initial_state`` — это происхождение начального состояния, о котором
-    отчёт обязан сказать (замер / температура воды / авто-старт).
+    отчёт обязан сказать (замер / температура воды / авто-старт). Атрибуция
+    приходит двумя видами: полной (:attr:`archive_attribution`,
+    :attr:`forecast_attribution` — по одной на ряд) и короткой
+    (:attr:`source_summary` — для сводки отчёта, ICE-91).
     """
 
     location_id: str
@@ -111,6 +114,18 @@ class LocationMeta:
 
     forecast_attribution: str = ""
     """Атрибуция прогноза (FR-37); пусто — прогноза в прогоне не было."""
+
+    source_summary: str = ""
+    """Атрибуция источника без точки данных — для сводки отчёта (FR-37, ICE-91).
+
+    Ту же строку источник отдаёт в ряду
+    (:attr:`~icewizard.providers.base.HourlySeries.source_short`), а конвейер
+    переносит в паспорт. Точка данных (:attr:`point`) в неё не входит:
+    она у каждого водоёма своя (FR-03), и сводка называет её отдельно — иначе
+    лицензия и условия источника повторялись бы в отчёте столько раз, сколько
+    водоёмов в прогоне. Пусто — короткой подписи у источника нет: сводка печатает
+    полную атрибуцию, как раньше (FR-37 не отменяется).
+    """
 
     initial_state: str = ""
     """Происхождение начального состояния: «замер 2024-12-01 (8 см)», «авто: …»."""
@@ -432,14 +447,31 @@ class Report:
         return f"{self.target_day} — {target_day_note(self.target_day)}"
 
     @property
-    def archive_attributions(self) -> tuple[str, ...]:
-        """Уникальные атрибуции архивов прогона (FR-37), в порядке отчёта."""
-        return _unique(item.meta.archive_attribution for item in self.locations)
+    def source_summary(self) -> tuple[str, ...]:
+        """Сводка источников прогона (FR-37, ICE-91): одна строка на источник.
 
-    @property
-    def forecast_attributions(self) -> tuple[str, ...]:
-        """Уникальные атрибуции прогнозов прогона (FR-37)."""
-        return _unique(item.meta.forecast_attribution for item in self.locations)
+        Строка — «имя источника — лицензия и условия» со скобкой точек данных:
+        точку выбирает локация (:attr:`LocationMeta.point`, FR-03), поэтому она
+        идёт списком в конце, а не встаёт в саму подпись источника — иначе имя и
+        лицензию отчёт повторял бы столько раз, сколько водоёмов в прогоне.
+        Порядок — порядок отчёта: рейтинг, затем исключённые (устойчиво, NFR-8).
+
+        Источник без короткой подписи (сторонний провайдер знает только полную
+        атрибуцию) попадает сюда полной: отчёт не молчит об источнике (FR-37).
+        """
+        grouped: dict[str, list[str]] = {}
+        for item in self.locations:
+            meta = item.meta
+            text = meta.source_summary or _source_text(meta)
+            if not text:
+                continue
+            points = grouped.setdefault(text, [])
+            if meta.point and meta.point not in points:
+                points.append(meta.point)
+        return tuple(
+            f"{text} (точки данных: {'; '.join(points)})" if points else text
+            for text, points in grouped.items()
+        )
 
     def common_timezone(self) -> str | None:
         """Пояс, общий для всех локаций (FR-32); ``None`` — пояса разные."""
@@ -560,6 +592,15 @@ def _unique(values: Iterable[str]) -> tuple[str, ...]:
         if value:
             seen.setdefault(value, None)
     return tuple(seen)
+
+
+def _source_text(meta: LocationMeta) -> str:
+    """Источник без короткой подписи: его полная атрибуция (FR-37, ICE-91).
+
+    Совпадающие строки схлопываются: у координатного источника архив и прогноз
+    описываются одной атрибуцией, и повторять её в сводке дважды незачем.
+    """
+    return "; ".join(_unique((meta.archive_attribution, meta.forecast_attribution)))
 
 
 def _common(values: Iterable[_T]) -> _T | None:

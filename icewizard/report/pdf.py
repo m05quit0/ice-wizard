@@ -708,17 +708,19 @@ def _header(
 
 
 def _footer(font: EmbeddedFont, report: Report) -> list[str]:
-    """Подвал страницы: дисклеймер FR-38 и атрибуция источников FR-37.
+    """Подвал страницы: дисклеймер FR-38 и сводка источников FR-37 (ICE-91).
 
     Оговорка печатается на каждой странице, а не только на последней: отчёт
     пересылают и печатают постранично, и страница без дисклеймера читается как
-    обещание. Если строк не хватает, кегль подвала уменьшается, но текст не
-    пропадает.
+    обещание. Источники идут той же сводкой, что в консоли и ``md`` — одна
+    подпись на источник с точками данных прогона, — потому что каждая страница
+    должна назвать источник сама. Если строк не хватает, кегль подвала
+    уменьшается, но текст не пропадает.
     """
     text = " ".join((DISCLAIMER, CORRIDOR_NOTE if _has_corridor(report) else ""))
-    attributions = (*report.archive_attributions, *report.forecast_attributions)
-    if attributions:
-        text = f"{text} Источники данных: {'; '.join(attributions)}"
+    sources = "; ".join(report.source_summary)
+    if sources:
+        text = f"{text} Источники данных: {sources}"
     width = A4[0] - MARGIN_LEFT - MARGIN_RIGHT
     size = SMALL_SIZE
     lines = _wrap_text(text, font, size, width)

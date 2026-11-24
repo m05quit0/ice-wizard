@@ -52,6 +52,7 @@ from datetime import datetime, timezone
 from typing import Any, NamedTuple, cast
 
 from . import register_provider
+from .attribution import attribution
 from .base import (
     HOUR,
     HourlyPoint,
@@ -370,10 +371,15 @@ class MetNoProvider:
         if self._forecast_point is not None:
             place = f", {self._forecast_point[0]:.4f}/{self._forecast_point[1]:.4f}"
         #: Атрибуция источника для отчёта (FR-37): CC BY 4.0/NLOD требует ссылки на источник.
-        self.attribution = (
-            f"MET Norway (api.met.no){place} — CC BY 4.0/NLOD (ссылка на источник "
-            "обязательна); прогноз Locationforecast 2.0, архив — отдельный сервис Frost"
+        entry = attribution(
+            "MET Norway (api.met.no)",
+            "CC BY 4.0/NLOD (ссылка на источник обязательна); прогноз Locationforecast 2.0, "
+            "архив — отдельный сервис Frost",
+            point=place,
         )
+        self.attribution = entry.full
+        #: Сводка отчёта (ICE-91): имя и лицензия без координат — они у каждого водоёма свои.
+        self.source_short = entry.short
         self._now: Callable[[], datetime] = clock if clock is not None else _utc_now
         self._fetcher = (
             fetcher
@@ -419,7 +425,12 @@ class MetNoProvider:
                 f"MET Norway не отдал сроков прогноза {latitude:.4f}/{longitude:.4f} "
                 f"за {start.isoformat()}…{end.isoformat()}"
             )
-        return HourlySeries.from_points(inside, source=self.attribution, kind=SeriesKind.FORECAST)
+        return HourlySeries.from_points(
+            inside,
+            source=self.attribution,
+            source_short=self.source_short,
+            kind=SeriesKind.FORECAST,
+        )
 
     def _target(self, point: ProviderPoint) -> tuple[float, float]:
         """Координаты запроса: точка вызова важнее записи провайдера (FR-03)."""

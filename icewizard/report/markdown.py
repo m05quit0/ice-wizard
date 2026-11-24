@@ -2,9 +2,10 @@
 
 Консольный отчёт показывает главное — рейтинг и причины; ``md`` добавляет то, без
 чего прогон нельзя проверить: параметры модели, происхождение начального
-состояния, разбивку по суткам (толщина, снег, температура, ATDD), качество ряда и
-атрибуцию каждого источника (1.10, FR-32, FR-37). Файл пишется в UTF-8 (NFR-5) —
-это забота доставки (ICE-44), здесь только текст.
+состояния, разбивку по суткам (толщина, снег, температура, ATDD) и качество ряда
+(1.10, FR-32). Источники данных названы в подвале, и там же один раз (FR-37,
+ICE-91): в карточке локации стоит её точка данных, а лицензия источника — в сводке.
+Файл пишется в UTF-8 (NFR-5) — это забота доставки (ICE-44), здесь только текст.
 
 Рейтинг в ``md`` — картинка мест по суткам (ICE-79, ICE-80): она адресуется
 зарезервированным ключом, а не ``location_id`` — картинка одна на отчёт, — и
@@ -192,7 +193,14 @@ def _location(item: LocationReport, image: str) -> str:
 
 
 def _location_facts(item: LocationReport) -> list[str]:
-    """Список подробностей локации: по одному факту в пункте (FR-32)."""
+    """Список подробностей локации: по одному факту в пункте (FR-32).
+
+    Точка данных (станция или пункт) у локации своя и стоит здесь — по ней ищут
+    архив (FR-03, FR-37). Лицензия и условия источника — одни на прогон, поэтому
+    стоят в сводке подвала, а не в карточке каждого водоёма (ICE-91). Причина
+    отсутствия прогноза — не атрибуция, а факт локации (FR-16), и она остаётся
+    здесь: без неё читатель карточки не знает, почему окно кончилось архивом.
+    """
     meta, entry = item.meta, item.entry
     lines = [_bullet("Место", "вне рейтинга" if entry.rank is None else str(entry.rank))]
     if entry.h_ice_start_m is not None:
@@ -213,6 +221,10 @@ def _location_facts(item: LocationReport) -> list[str]:
         kind = "" if meta.provider_type in ("", provider) else f" ({meta.provider_type})"
         point = f", точка: {meta.point}" if meta.point else ""
         lines.append(_bullet("Провайдер", f"{provider}{kind}{point}"))
+    if item.forecast_from is None and meta.forecast_attribution:
+        # Прогноза в окне нет, и причина названа строкой паспорта (FR-16): это факт
+        # локации, а не атрибуция источника, — сама атрибуция стоит в сводке (ICE-91).
+        lines.append(_bullet("Прогноз", meta.forecast_attribution))
     if meta.initial_state:
         lines.append(_bullet("Начальное состояние", meta.initial_state))
     lines.append(_bullet("Данные", item.data_text))
@@ -225,10 +237,6 @@ def _location_facts(item: LocationReport) -> list[str]:
         lines.append(_bullet("Исключена", f"{note.text} (`{note.code}`)"))
     for note in entry.warnings:
         lines.append(_bullet("Предупреждение", f"{note.text} (`{note.code}`)"))
-    if meta.archive_attribution:
-        lines.append(_bullet("Атрибуция архива", meta.archive_attribution))
-    if meta.forecast_attribution:
-        lines.append(_bullet("Атрибуция прогноза", meta.forecast_attribution))
     return lines
 
 
@@ -313,12 +321,17 @@ def _warning_section(report: Report) -> str:
 
 
 def _footer(report: Report) -> str:
-    """Подвал отчёта: дисклеймер FR-38, оговорка о коридоре и атрибуция FR-37."""
+    """Подвал отчёта: дисклеймер FR-38, оговорка о коридоре и сводка источников.
+
+    Источники называются здесь, и здесь же один раз (ICE-91): атрибуции у локаций
+    нет — её заменила сводка «имя источника — лицензия и условия (точки данных: …)»
+    (FR-37), иначе лицензия повторялась бы в карточке каждого водоёма.
+    """
     lines = ["---", "", DISCLAIMER]
     if any(item.corridor is not None for item in report.locations):
         lines.extend(("", CORRIDOR_NOTE))
-    attributions = (*report.archive_attributions, *report.forecast_attributions)
-    if attributions:
+    sources = report.source_summary
+    if sources:
         lines.extend(("", "**Источники данных (FR-37):**", ""))
-        lines.extend(f"- {text}" for text in attributions)
+        lines.extend(f"- {text}" for text in sources)
     return "\n".join(lines)

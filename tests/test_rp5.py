@@ -500,6 +500,11 @@ def test_series_has_hourly_step_and_gaps() -> None:
     )
     assert series.kind is SeriesKind.ARCHIVE
     assert "rp5.ru" in series.source and "27612" in series.source
+    # Сводка отчёта — имя и условия без станции (ICE-91): станция у каждого водоёма
+    # своя (FR-03), и в общей подписи источника она повторялась бы на каждом водоёме.
+    assert series.source_short == provider.source_short
+    assert series.source_short.startswith("rp5.ru")
+    assert "27612" not in series.source_short
     assert series.first_utc == datetime(2024, 11, 1, 6, 0, tzinfo=UTC)
     assert series.last_utc == datetime(2024, 11, 2, 18, 0, tzinfo=UTC)
     assert series.hours == 6

@@ -737,6 +737,11 @@ def test_fetch_archive_reads_year_file() -> None:
     assert session.calls == [f"{BULK_URL}/2024/{STATION}.csv"]
     assert "NOAA ISD" in series.source
     assert STATION in series.source
+    # Сводка отчёта — без станции (ICE-91): её выбирает вызов, и у каждого водоёма она
+    # своя (FR-03) — в общей подписи станция повторялась бы на каждом водоёме.
+    assert series.source_short == provider.source_short
+    assert "NOAA ISD" in series.source_short
+    assert STATION not in series.source_short
 
 
 def test_fetch_archive_keeps_gaps() -> None:

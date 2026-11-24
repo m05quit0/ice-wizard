@@ -2,9 +2,13 @@
 
 Содержимое — то же, что в ``md``-файле (FR-30), но рассчитанное на взгляд в
 терминале: шапка прогона, таблица рейтинга с толщиной «сегодня» и по суткам,
-раздел «ИСКЛЮЧЕНЫ», предупреждения FR-39 и дисклеймер FR-38 с атрибуцией FR-37.
-Таблица выравнивается по фактической ширине ячеек: длинные названия водоёмов не
-ломают столбцы, а ``--quiet`` (FR-33) просто не печатает результат.
+раздел «ИСКЛЮЧЕНЫ», предупреждения FR-39 и подвал с дисклеймером FR-38 и
+источниками данных FR-37. Источники называются один раз, в подвале (ICE-91):
+сводка идёт строкой «имя источника — лицензия и условия (точки данных: …)» —
+точку выбирает локация (FR-03), поэтому в подписи источника она повторялась бы
+столько раз, сколько водоёмов в прогоне. Таблица выравнивается по фактической
+ширине ячеек: длинные названия водоёмов не ломают столбцы, а ``--quiet``
+(FR-33) просто не печатает результат.
 """
 
 from __future__ import annotations
@@ -130,7 +134,11 @@ def render_console(report: Report) -> str:
 
 
 def _header(report: Report) -> str:
-    """Шапка прогона: момент расчёта, модель, шаг, цель и источники (FR-32)."""
+    """Шапка прогона: момент расчёта, модель, шаг, цель и пороги (FR-32).
+
+    Источников здесь нет: их называет подвал, и по одному разу (ICE-91) — сводка
+    с точками данных прогона.
+    """
     tz_name = report.common_timezone()
     lines = [
         " | ".join(
@@ -142,7 +150,6 @@ def _header(report: Report) -> str:
                 f"цель: {report.target_text}",
             )
         ),
-        _sources(report),
         _limits(report),
     ]
     start = _common_initial_state(report)
@@ -157,15 +164,13 @@ def _step_text(report: Report) -> str:
 
 
 def _sources(report: Report) -> str:
-    """Строка источников: атрибуция архива и прогноза целиком (FR-37)."""
-    parts: list[str] = []
-    archive = report.archive_attributions
-    if archive:
-        parts.append("Архив: " + "; ".join(archive))
-    forecast = report.forecast_attributions
-    if forecast:
-        parts.append("Прогноз: " + "; ".join(forecast))
-    return " | ".join(parts)
+    """Строка источников: сводка отчёта — одна подпись на источник (FR-37, ICE-91).
+
+    Пусто — источников в отчёте нет (ни одна локация не назвала источник):
+    пустой подписи в подвале не бывает (P7).
+    """
+    summary = report.source_summary
+    return "" if not summary else "Источники данных: " + "; ".join(summary)
 
 
 def _limits(report: Report) -> str:
@@ -209,9 +214,6 @@ def _warnings(report: Report) -> str:
 
 
 def _footer(report: Report) -> str:
-    """Подвал отчёта: дисклеймер FR-38 и атрибуция источников FR-37."""
-    lines = [DISCLAIMER]
-    attributions = (*report.archive_attributions, *report.forecast_attributions)
-    if attributions:
-        lines.append("Источник данных: " + "; ".join(attributions))
-    return "\n".join(lines)
+    """Подвал отчёта: дисклеймер FR-38 и сводка источников FR-37 (ICE-91)."""
+    lines = [DISCLAIMER, _sources(report)]
+    return "\n".join(line for line in lines if line)

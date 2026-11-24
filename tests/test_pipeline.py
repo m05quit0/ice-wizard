@@ -141,6 +141,9 @@ class _StubProvider:
     id = "stub"
     type = "stub"
     attribution = "заглушка (тест)"
+    #: Короткая подпись того же источника для сводки отчёта (FR-37, ICE-91): точка
+    #: данных у каждого водоёма своя (FR-03), поэтому в общую подпись она не идёт.
+    source_short = "заглушка — условия теста"
 
     def __init__(
         self,
@@ -188,7 +191,12 @@ class _StubProvider:
         ]
         if not points:
             raise NoDataError("заглушка: архива за интервал нет")
-        return HourlySeries.from_points(points, source=self.attribution, kind=SeriesKind.ARCHIVE)
+        return HourlySeries.from_points(
+            points,
+            source=self.attribution,
+            source_short=self.source_short,
+            kind=SeriesKind.ARCHIVE,
+        )
 
     def fetch_forecast(self, point: ProviderPoint, hours: int) -> HourlySeries:
         """Прогноз от часа прогона на ``hours`` часов вперёд."""
@@ -204,7 +212,12 @@ class _StubProvider:
         ]
         if not points:
             raise NoDataError("заглушка: прогноза нет")
-        return HourlySeries.from_points(points, source=self.attribution, kind=SeriesKind.FORECAST)
+        return HourlySeries.from_points(
+            points,
+            source=self.attribution,
+            source_short=self.source_short,
+            kind=SeriesKind.FORECAST,
+        )
 
 
 def _constant(temp_c: float) -> Callable[[int], float]:
@@ -279,6 +292,11 @@ def test_run_builds_ranked_report() -> None:
     assert "прогноз 55.75583/37.61778" in row.meta.point
     assert row.meta.initial_state == "начальное состояние из конфига: лёд 8.0 см, дата 2024-12-01"
     assert row.meta.forecast_attribution == provider.attribution
+    # Сводка источников (ICE-91) — короткой подписью и один раз: архив и прогноз здесь от
+    # одной записи источника (один водоём — одна запись, FR-03), поэтому его имя и условия
+    # стоят в отчёте единожды, а не дважды («архив + прогноз»), и без полной подписи ряда.
+    assert row.meta.source_summary == provider.source_short
+    assert provider.attribution not in row.meta.source_summary
 
 
 def test_report_window_covers_whole_run_window() -> None:
@@ -572,6 +590,10 @@ def test_missing_forecast_keeps_run_alive() -> None:
     assert run.forecast_missing is True
     assert run.forecast_from is None
     assert "прогноза нет: на пункт нет прогноза" in run.report.meta.forecast_attribution
+    # Источником окна прогноз не стал (FR-16): сводка называет только архив, а причина
+    # пропажи прогноза остаётся оговоркой локации — это два разных факта.
+    assert run.report.meta.source_summary == provider.source_short
+    assert "прогноза нет" not in run.report.meta.source_summary
     assert run.report.first_utc == datetime(2025, 1, 10, tzinfo=UTC)
     assert run.report.last_utc == hour_key(NOW)
     assert run.report.hours == 10  # 00:00…09:00 UTC

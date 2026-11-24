@@ -91,6 +91,14 @@ MOSCOW = "Europe/Moscow"
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
 FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на источник обязательна)"
 INITIAL = "замер 2024-12-01 (8 см)"
+POINT = "станция ВМО 27612"
+#: Короткая подпись архива (ICE-91): та же лицензия, но без точки данных — точка у
+#: каждого водоёма своя (FR-03), и её называет сводка отчёта, а не сама подпись.
+SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погоды»"
+#: Сводка источников локации так, как её собирает конвейер: архив и прогноз (ICE-91).
+SOURCE_SUMMARY = f"{SOURCE_SHORT}; {FORECAST_ATTRIBUTION}"
+#: Сводка источников отчёта: строка на источник, точки данных прогона — при ней (FR-37).
+REPORT_SOURCES = (f"{SOURCE_SUMMARY} (точки данных: {POINT})",)
 
 
 def _hour(
@@ -138,7 +146,7 @@ class _Case:
     forecast_from_hour: int | None = ARCHIVE_HOURS
     timezone: str = MOSCOW
     provider_id: str = "rp5"
-    point: str = "станция ВМО 27612"
+    point: str = POINT
     initial_state: str = INITIAL
 
     def series(self) -> HourlySeries:
@@ -183,7 +191,7 @@ class _Case:
         )
 
     def meta(self) -> LocationMeta:
-        """Паспорт локации: провайдер, точка, атрибуция и старт сезона (FR-32, FR-37)."""
+        """Паспорт локации: провайдер, точка, атрибуция, сводка и старт сезона (FR-32, FR-37)."""
         return LocationMeta(
             location_id=self.location_id,
             name=self.name,
@@ -193,6 +201,7 @@ class _Case:
             point=self.point,
             archive_attribution=ATTRIBUTION,
             forecast_attribution=FORECAST_ATTRIBUTION,
+            source_summary=SOURCE_SUMMARY,
             initial_state=self.initial_state,
         )
 
@@ -728,7 +737,7 @@ def test_location_without_data_has_no_moment() -> None:
 
 
 def test_report_summary_fields() -> None:
-    """Шапка отчёта: модель, шаг, цель, пояс, окно и атрибуции без повторов (FR-32, FR-37)."""
+    """Шапка отчёта: модель, шаг, цель, пояс, окно и источники сводкой (FR-32, FR-37)."""
     report = _report([_Case(), _Case(location_id="second", name="Озеро Второе", h_ice_m=0.15)])
     assert report.model == "energy"
     assert report.step_hours == pytest.approx(1.0)
@@ -742,9 +751,60 @@ def test_report_summary_fields() -> None:
     assert window is not None
     assert window.startswith("2025-01-04 00:00 UTC")
     assert window.endswith("(2 сут)")
-    assert report.archive_attributions == (ATTRIBUTION,)
-    assert report.forecast_attributions == (FORECAST_ATTRIBUTION,)
+    # Источники — сводкой (ICE-91), а не парой строк «архив/прогноз»: у двух водоёмов
+    # одного источника лицензия стоит один раз, а точки данных идут при ней.
+    assert report.source_summary == REPORT_SOURCES
     assert report.model_params == {"h_bulk_w_m2k": 2.0}
+
+
+def test_source_summary_groups_points_of_one_source() -> None:
+    """Сводка: одна строка на источник, точки данных всех его локаций — в скобке (ICE-91).
+
+    Иначе у десяти водоёмов одного источника имя и лицензия встали бы десять раз
+    подряд, а точка данных (FR-03) у каждого водоёма своя — её и перечисляет сводка.
+    """
+    case = _Case()
+    item = case.rank_input()
+    report = _raw_report(
+        RankingThresholds(),
+        tuple(
+            build_location_report(
+                replace(case.meta(), location_id=where, name=f"Озеро {where}", point=point),
+                series=item.series,
+                states=item.states,
+                entry=_entry(where, rank=rank),
+                forecast_from=item.forecast_from,
+            )
+            for rank, (where, point) in enumerate(
+                (("senezh", POINT), ("ivan", "пункт Иваньково")), start=1
+            )
+        ),
+    )
+    assert report.source_summary == (
+        f"{SOURCE_SUMMARY} (точки данных: {POINT}; пункт Иваньково)",
+    )
+    assert report.source_summary[0].count(SOURCE_SHORT) == 1  # лицензия названа однажды
+
+
+def test_source_summary_falls_back_to_full_attribution() -> None:
+    """Источник без короткой подписи назван полной атрибуцией: отчёт не молчит (FR-37)."""
+    case = _Case()
+    item = case.rank_input()
+    report = _raw_report(
+        RankingThresholds(),
+        (
+            build_location_report(
+                replace(case.meta(), source_summary=""),
+                series=item.series,
+                states=item.states,
+                entry=_entry(rank=1),
+                forecast_from=item.forecast_from,
+            ),
+        ),
+    )
+    assert report.source_summary == (
+        f"{ATTRIBUTION}; {FORECAST_ATTRIBUTION} (точки данных: {POINT})",
+    )
 
 
 def test_report_summary_is_silent_about_differences() -> None:
@@ -758,7 +818,7 @@ def test_report_summary_is_silent_about_differences() -> None:
 
 
 def test_empty_attribution_is_not_reported() -> None:
-    """Локация без атрибуции не добавляет пустую строку в источники (FR-37)."""
+    """Локация без атрибуции не добавляет пустую строку в сводку источников (FR-37)."""
     case = _Case()
     item = case.rank_input()
     report = _raw_report(
@@ -773,8 +833,7 @@ def test_empty_attribution_is_not_reported() -> None:
             ),
         ),
     )
-    assert report.archive_attributions == ()
-    assert report.forecast_attributions == ()
+    assert report.source_summary == ()
     assert report.window_text() is not None
 
 
@@ -874,10 +933,11 @@ def test_console_report_has_header_table_and_footer() -> None:
     assert f"модель: {report.model}" in head
     assert "шаг: 1 ч" in head
     assert head.endswith(f"цель: {report.target_text}")
-    assert lines[1] == f"Архив: {ATTRIBUTION} | Прогноз: {FORECAST_ATTRIBUTION}"
-    assert lines[2].startswith(f"Пороги: {thresholds_line(report.thresholds)}")
-    assert lines[2].endswith(f"окно: {report.window_text()}")
-    assert lines[3] == f"Старт: {INITIAL}"
+    assert lines[1].startswith(f"Пороги: {thresholds_line(report.thresholds)}")
+    assert lines[1].endswith(f"окно: {report.window_text()}")
+    assert lines[2] == f"Старт: {INITIAL}"
+    # Источников в шапке нет: лицензия стоит в подвале, и там по одному разу (ICE-91).
+    assert "Архив:" not in text and "Прогноз:" not in text
 
     days = day_days(report)
     # Сутки окна — в поясе локации: целевой момент — 02:00 MSK следующих суток.
@@ -899,7 +959,12 @@ def test_console_report_has_header_table_and_footer() -> None:
 
     assert "ИСКЛЮЧЕНЫ:" not in text
     assert "Предупреждения:" not in text
-    assert text.rstrip().endswith(f"Источник данных: {ATTRIBUTION}; {FORECAST_ATTRIBUTION}")
+    # Подвал называет источник сводкой (ICE-91): одна подпись с точками данных прогона,
+    # а не строка на каждый ряд — иначе лицензия повторялась бы у каждого водоёма.
+    assert text.rstrip().endswith(
+        f"Источники данных: {SOURCE_SUMMARY} (точки данных: {POINT})"
+    )
+    assert ATTRIBUTION not in text  # полной формы архива с точкой данных в отчёте нет
     assert DISCLAIMER in text
 
 
@@ -955,7 +1020,7 @@ def test_console_table_is_aligned_by_content() -> None:
 
 
 def test_markdown_carries_details_and_sources() -> None:
-    """``md``: то же, что в консоли, плюс параметры, сутки и атрибуция (FR-32, FR-37, FR-38)."""
+    """``md``: то же, что в консоли, плюс параметры, сутки и сводка источников (FR-32, FR-37)."""
     report = _single()
     text = render_markdown(report)
     assert text.endswith("\n")
@@ -981,9 +1046,13 @@ def test_markdown_carries_details_and_sources() -> None:
     start = entry.h_ice_start_m
     assert start is not None
     assert f"- **Лёд сегодня:** {cm_text(start)}" in text
-    assert f"- **Атрибуция архива:** {ATTRIBUTION}" in text
+    # Точка данных у локации своя и стоит в её карточке (FR-03), а лицензия и условия
+    # источника — одни на прогон: они в подвале, и там один раз (FR-37, ICE-91).
+    assert f"- **Провайдер:** rp5, точка: {POINT}" in text
+    assert "- **Атрибуция" not in text  # атрибуций у локаций нет — их заменила сводка
+    assert ATTRIBUTION not in text  # полной формы архива с точкой данных в отчёте нет
     assert "**Источники данных (FR-37):**" in text
-    assert f"- {ATTRIBUTION}" in text and f"- {FORECAST_ATTRIBUTION}" in text
+    assert f"- {SOURCE_SUMMARY} (точки данных: {POINT})" in text
     assert DISCLAIMER in text
 
 
@@ -1146,10 +1215,9 @@ def test_json_carries_structure_and_nulls() -> None:
     assert payload["window"] == report.window_text()
     assert payload["generated_at_utc"] == "2025-01-04T06:00:00+00:00"
     assert payload["disclaimer"] == DISCLAIMER
-    assert payload["attributions"] == {
-        "archive": [ATTRIBUTION],
-        "forecast": [FORECAST_ATTRIBUTION],
-    }
+    # Лицензия и условия — на верхнем уровне, сводкой прогона (ICE-91): в карточке
+    # локации их нет, там остаётся точка данных (``provider.point``).
+    assert payload["sources"] == list(REPORT_SOURCES)
     assert payload == report_dict(report)
 
     first, blank = payload["locations"]
@@ -1163,11 +1231,12 @@ def test_json_carries_structure_and_nulls() -> None:
     assert first["provider"] == {
         "id": "rp5",
         "type": "rp5",
-        "point": "станция ВМО 27612",
+        "point": POINT,
         "timezone": MOSCOW,
     }
     assert first["initial_state"] == INITIAL
-    assert first["attributions"] == {"archive": ATTRIBUTION, "forecast": FORECAST_ATTRIBUTION}
+    assert "attributions" not in first  # лицензия — в ``sources`` отчёта (ICE-91)
+    assert first["forecast_note"] == ""  # прогноз в окне был — оговорки FR-16 нет
     assert first["data"]["hours"] == ARCHIVE_HOURS + FORECAST_HOURS
     assert first["data"]["no_temp_hours"] == 0
     assert first["data"]["coverage"] == pytest.approx(1.0)

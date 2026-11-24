@@ -63,6 +63,10 @@ FORECAST_HOURS = 96
 MOSCOW = "Europe/Moscow"
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
 FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на источник обязательна)"
+#: Короткая подпись архива (ICE-91) и сводка источников так, как их собирает конвейер:
+#: та же лицензия, но без точки данных — точку называет сводка, а не подпись источника.
+SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погоды»"
+SOURCE_SUMMARY = f"{SOURCE_SHORT}; {FORECAST_ATTRIBUTION}"
 INITIAL = "замер 2024-12-01 (9 см)"
 POINT = "станция ВМО 27612"
 
@@ -152,7 +156,7 @@ class _Case:
         )
 
     def meta(self) -> LocationMeta:
-        """Паспорт локации: источник, точка, атрибуции и старт сезона (FR-32, FR-37)."""
+        """Паспорт локации: источник, точка, сводка источника и старт сезона (FR-32, FR-37)."""
         return LocationMeta(
             location_id=self.location_id,
             name=self.name,
@@ -162,6 +166,7 @@ class _Case:
             point=POINT,
             archive_attribution=ATTRIBUTION,
             forecast_attribution=FORECAST_ATTRIBUTION,
+            source_summary=SOURCE_SUMMARY,
             initial_state=INITIAL,
         )
 
@@ -322,12 +327,16 @@ def test_every_page_is_a4_with_header_and_footer() -> None:
     assert _PAGE_BREAK.findall(stream_text(data)) == [
         f"стр. {number} из {total}" for number in range(1, total + 1)
     ]
-    # Оговорка FR-38 и атрибуция FR-37 стоят на каждой странице, а не только на последней.
+    # Оговорка FR-38 и сводка источников FR-37 стоят на каждой странице, а не только
+    # на последней. Источники — сводкой прогона (ICE-91): одна подпись на источник
+    # с точками данных, иначе лицензия повторялась бы в карточке каждого водоёма.
     opening = " ".join(DISCLAIMER.split()[:6])
     with_corridor = CORRIDOR_NOTE.split()[0]
     for page in pages:
         assert opening in page
         assert "rp5.ru" in page
+        assert f"Источники данных: {SOURCE_SUMMARY} (точки данных: {POINT})" in page
+        assert ATTRIBUTION not in page  # полной подписи с точкой внутри подписи нет
         assert with_corridor in page  # коридор посчитан, оговорка Q7 обязательна
     names = [name for _, name in PLACES[:3]]
     text = stream_text(data)

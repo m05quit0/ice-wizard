@@ -556,11 +556,18 @@ def test_fetch_forecast_sends_contact_user_agent() -> None:
 
 
 def test_fetch_forecast_carries_attribution() -> None:
-    """Ряд несёт атрибуцию источника: она попадает в отчёт (FR-37)."""
+    """Ряд несёт атрибуцию источника, а сводка отчёта — её короткую подпись (FR-37, ICE-91).
+
+    Короткая подпись — та же лицензия без координат: точка данных у каждого водоёма
+    своя (FR-03), и в общей подписи источника она повторялась бы на каждом водоёме.
+    """
     provider, _ = _provider(_fixture(), clock=_clock(START))
     series = provider.fetch_forecast(_point(), 1)
     assert "MET Norway" in series.source
     assert "CC BY 4.0/NLOD" in series.source
+    assert series.source_short == provider.source_short
+    assert "MET Norway" in series.source_short and "CC BY 4.0/NLOD" in series.source_short
+    assert "55.7558/37.6178" not in series.source_short  # точки данных в сводке нет
 
 
 def test_fetch_forecast_tail_keeps_gaps() -> None:

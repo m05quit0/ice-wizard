@@ -88,6 +88,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import register_provider
+from .attribution import attribution
 from .base import (
     HourlyPoint,
     HourlySeries,
@@ -1048,10 +1049,15 @@ class Rp5Provider:
         self._now: Callable[[], datetime] = clock if clock is not None else _utc_now
         station = f", станция ВМО {self.station_code}" if self.station_code else ""
         #: Атрибуция источника для отчёта (FR-37): rp5.ru требует ссылку на пункт.
-        self.attribution = (
-            f"rp5.ru{station} — данные ООО «Расписание Погоды»; "
-            "ссылка на пункт обязательна, дальнейшая передача данных не допускается"
+        entry = attribution(
+            "rp5.ru",
+            "данные ООО «Расписание Погоды»; ссылка на пункт обязательна, "
+            "дальнейшая передача данных не допускается",
+            point=station,
         )
+        self.attribution = entry.full
+        #: Сводка отчёта (ICE-91): имя и условия без станции — она у каждого водоёма своя.
+        self.source_short = entry.short
         self._fetcher = (
             fetcher
             if fetcher is not None
@@ -1085,7 +1091,12 @@ class Rp5Provider:
                 f"rp5 не отдал наблюдений станции {station} "
                 f"за {start.isoformat()}…{end.isoformat()}"
             )
-        return HourlySeries.from_points(points, source=self.attribution, kind=SeriesKind.ARCHIVE)
+        return HourlySeries.from_points(
+            points,
+            source=self.attribution,
+            source_short=self.source_short,
+            kind=SeriesKind.ARCHIVE,
+        )
 
     def fetch_forecast(self, point: ProviderPoint, hours: int) -> HourlySeries:
         """Прогноз на ``hours`` часов вперёд от текущего часа, в СИ и UTC (FR-06, FR-07).
@@ -1123,6 +1134,7 @@ class Rp5Provider:
         return HourlySeries.from_points(
             inside,
             source=f"{self.attribution}, пункт {self._place(settlement)}",
+            source_short=self.source_short,
             kind=SeriesKind.FORECAST,
         )
 

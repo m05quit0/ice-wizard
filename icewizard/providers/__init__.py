@@ -14,6 +14,7 @@ import importlib
 from collections.abc import Callable
 from typing import Any
 
+from .attribution import Attribution
 from .base import (
     HOUR,
     HourlyPoint,
@@ -36,6 +37,7 @@ __all__ = [
     "HOUR",
     "PLANNED_PROVIDER_TYPES",
     "PROVIDER_REGISTRY",
+    "Attribution",
     "Fetcher",
     "HourlyPoint",
     "HourlySeries",

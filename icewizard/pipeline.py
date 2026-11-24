@@ -658,9 +658,11 @@ def _prepare(
         provider, provider_config, location, settings
     )
     merged = warmup
+    forecast_used = False
     if forecast is not None and not forecast.is_empty:
         merged = merge_series(warmup, forecast)
-        if merged.last_utc is not None and merged.last_utc <= archive_end:
+        forecast_used = merged.last_utc is not None and merged.last_utc > archive_end
+        if not forecast_used:
             forecast_missing = True
             forecast_note = "прогноз не добавил часов: ряд кончается архивом"
             logger.warning("локация %s: %s", location.id, forecast_note)
@@ -678,6 +680,18 @@ def _prepare(
     states = _clip_states(states, merged, *span)
     corridor = _preset_states(config, location, settings, merged, forcing, state, span)
     forecast_from = min(series.seams) if series.seams else None
+    #: Короткая подпись источников для сводки отчёта (ICE-91): точка данных у каждого
+    #: водоёма своя (FR-03), поэтому в общую подпись она не идёт — иначе имя и лицензию
+    #: источника отчёт повторял бы столько раз, сколько водоёмов в прогоне. Источников
+    #: в окне бывает два (архив и прогноз, FR-10) — тогда стоят оба: без подписи
+    #: прогноза его лицензия пропала бы из отчёта (FR-37). Прогноз, не добавивший
+    #: часов, источником окна не считается (FR-16): ряд кончается архивом, а почему
+    #: прогноза нет — сказано в ``forecast_attribution``. Один источник обслуживает
+    #: оба ряда (rp5 отдаёт и архив, и прогноз) — его подпись стоит один раз, а не
+    #: дважды: лицензия у него одна, и короткая подпись у обоих рядов совпадает.
+    forecast_short = forecast.source_short if forecast is not None and forecast_used else ""
+    shorts = dict.fromkeys(short for short in (archive.source_short, forecast_short) if short)
+    source_summary = "; ".join(shorts)
     meta = LocationMeta(
         location_id=location.id,
         name=location.name,
@@ -687,6 +701,7 @@ def _prepare(
         point=_point_text(provider_config),
         archive_attribution=archive.source,
         forecast_attribution=forecast_note or ("" if forecast is None else forecast.source),
+        source_summary=source_summary,
         initial_state=_state_note(seed, onset_note, coverage_limited, state_start),
     )
     logger.info("локация %s: %s", location.id, series.summary)

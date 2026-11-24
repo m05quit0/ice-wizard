@@ -617,11 +617,13 @@ def _subtitle_lines(
 def _footer_lines(
     report: Report, *, shown: int, total: int, forecast: bool, width: int
 ) -> tuple[str, ...]:
-    """Подвал: что значит клетка и ломаная, атрибуция и оговорка (FR-37, FR-38).
+    """Подвал: что значит клетка и ломаная, источники и оговорка (FR-37, FR-38).
 
     Оговорка обязана быть на картинке: её пересылают отдельно от отчёта, а без неё
     перенесённое число читалось бы как замер этих суток, а расчёт — как измерение
-    безымянного источника.
+    безымянного источника. Источники идут сводкой отчёта (ICE-91): одна подпись на
+    источник с точками данных всех его локаций — у картинки места стоят сразу все
+    водоёмы, и лицензия, повторённая у каждого, заняла бы подвал целиком.
     """
     marks = "ЛОМАНАЯ — МЕСТО ЛОКАЦИИ ПО СУТКАМ; ПУНКТИР — СУТКИ СОСТАВЛЕНИЯ ПРОГНОЗА"
     if forecast:
@@ -636,15 +638,11 @@ def _footer_lines(
             f"ОКНО ДЛИННЕЕ {MAX_DAYS} СУТОК: ПОКАЗАНО {shown} СТОЛБЦОВ ИЗ {total} — НЕ ПОДРЯД;"
             " ПОЛНЫЙ РЯД СУТОК ЕСТЬ В ОТЧЁТЕ"
         )
-    source = "; ".join(report.archive_attributions)
-    forecast_source = "; ".join(report.forecast_attributions)
-    if forecast_source:
-        separated = f"ПРОГНОЗ: {forecast_source}"
-        source = f"{source}; {separated}" if source else separated
-    if not source:
-        source = "; ".join(item.meta.point for item in report.locations if item.meta.point)
-    if source:
-        lines.append(f"ИСТОЧНИК: {source}")
+    sources = "; ".join(report.source_summary)
+    if not sources:
+        sources = "; ".join(item.meta.point for item in report.locations if item.meta.point)
+    if sources:
+        lines.append(f"ИСТОЧНИК: {sources}")
     lines.append(CHART_NOTE)
     wrapped: list[str] = []
     for line in lines:

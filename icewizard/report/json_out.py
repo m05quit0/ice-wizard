@@ -2,11 +2,17 @@
 
 Структура повторяет ``md``: шапка прогона (модель, параметры, пороги, целевой
 день), список локаций с паспортом, причинами, величинами и сутками, а также
-дисклеймер FR-38 и атрибуция FR-37. Рядом с локациями стоит ``dropped`` —
+дисклеймер FR-38 и источники данных FR-37. Рядом с локациями стоит ``dropped`` —
 локации, по которым прогон не состоялся (FR-35, ICE-83): машинному читателю
 пропажа водоёма так же небезразлична, как человеку. Отличие от ``csv`` — в
 записанных связях: причина исключения приходит вместе с кодом и текстом, а
-аттрибуции не потеряются при добавлении столбца.
+сводка источников — списком строк, а не парой столбцов.
+
+Атрибуция стоит на верхнем уровне (``sources``) и повторяет сводку человеческих
+форматов: одна строка на источник, точки данных прогона — при ней (ICE-91). В
+карточке локации её нет: точка данных осталась в ``provider.point``, а лицензия
+и условия источника одни на прогон — печатать их у каждой локации значило бы
+повторить один и тот же текст столько раз, сколько водоёмов в отчёте.
 
 Байты не фиксируются здесь: кодировку и перевод строки задаёт доставка (ICE-44),
 но текст всегда UTF-8-совместим (``ensure_ascii=False``, NFR-5).
@@ -43,10 +49,7 @@ def report_dict(report: Report) -> dict[str, Any]:
         "thresholds": _thresholds(report),
         "window": report.window_text(),
         "disclaimer": DISCLAIMER,
-        "attributions": {
-            "archive": list(report.archive_attributions),
-            "forecast": list(report.forecast_attributions),
-        },
+        "sources": list(report.source_summary),
         "locations": [_location(item) for item in report.locations],
         "dropped": [_dropped(item) for item in report.dropped],
     }
@@ -78,6 +81,10 @@ def _location(item: LocationReport) -> dict[str, Any]:
     Величины к целевому моменту выгружаются только при самом моменте: у строки
     «нет данных» они ``null``, а не ``0`` — ноль читался бы как измеренный лёд
     (FR-25, P7). Качество ряда (часы, покрытие) остаётся числом: это факт о ряде.
+    Источника данных в карточке нет: лицензия и условия одни на прогон и стоят в
+    ``sources`` отчёта (ICE-91), а точка данных остаётся в ``provider.point``.
+    ``forecast_note`` — причина, по которой в окне нет часов прогноза (FR-16):
+    это факт локации, и он выгружается, пока прогноза нет.
     """
     entry, meta = item.entry, item.meta
     known = entry.target_time is not None
@@ -107,10 +114,7 @@ def _location(item: LocationReport) -> dict[str, Any]:
             "timezone": meta.timezone,
         },
         "initial_state": meta.initial_state,
-        "attributions": {
-            "archive": meta.archive_attribution,
-            "forecast": meta.forecast_attribution,
-        },
+        "forecast_note": "" if item.forecast_from is not None else meta.forecast_attribution,
         "corridor": _corridor(item.corridor),
         "data": _data(item),
         "daily": [_day(day) for day in item.daily],

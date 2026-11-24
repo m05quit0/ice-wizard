@@ -78,6 +78,12 @@ DAY_5 = date(2025, 1, 5)
 LAST_DAY = date(2025, 1, 7)
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
 FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на источник обязательна)"
+POINT = "станция ВМО 27612"
+#: Короткая подпись архива (ICE-91) — та же лицензия без точки данных: точка у каждого
+#: водоёма своя (FR-03), её называет сводка отчёта, а не сама подпись источника.
+SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погоды»"
+#: Сводка источников локации так, как её собирает конвейер: архив и прогноз (ICE-91).
+SOURCE_SUMMARY = f"{SOURCE_SHORT}; {FORECAST_ATTRIBUTION}"
 
 
 @dataclass(frozen=True)
@@ -150,16 +156,17 @@ def _location(case: _Case) -> RankingInput:
 
 
 def _meta(item: RankingInput) -> LocationMeta:
-    """Паспорт локации: картинке нужны имя и пояс, отчёту — ещё и атрибуция (FR-32)."""
+    """Паспорт локации: картинке нужны имя и пояс, отчёту — ещё и сводка источника (FR-32)."""
     return LocationMeta(
         location_id=item.location_id,
         name=item.name,
         timezone=item.timezone,
         provider_id="rp5",
         provider_type="rp5",
-        point="станция ВМО 27612",
+        point=POINT,
         archive_attribution=ATTRIBUTION,
         forecast_attribution=FORECAST_ATTRIBUTION,
+        source_summary=SOURCE_SUMMARY,
         initial_state="замер 2024-12-01 (9 см)",
     )
 
@@ -657,11 +664,13 @@ def test_forecast_band_and_grid_frame_the_table() -> None:
 
 
 def test_footer_explains_marks_and_names_sources() -> None:
-    """Подвал объясняет клетку и ломаную, называет источники и оговорку (FR-37, FR-38).
+    """Подвал объясняет клетку и ломаную, называет источники сводкой и оговорку (FR-37, FR-38).
 
     Картинку пересылают отдельно от отчёта: без подвала перенесённое число читалось
     бы как замер этих суток, а расчёт — как измерение безымянного источника. Потому
-    оговорка :data:`CHART_NOTE` и атрибуции стоят на самой картинке.
+    оговорка :data:`CHART_NOTE` и сводка источников стоят на самой картинке, а
+    источники называются сводкой отчёта (ICE-91): мест на картинке сразу все, и
+    лицензия, повторённая у каждого водоёма, заняла бы подвал целиком.
     """
     chart = _chart()
     footer = " ".join(chart.footer)
@@ -670,9 +679,11 @@ def test_footer_explains_marks_and_names_sources() -> None:
     assert "ЛОМАНАЯ — МЕСТО ЛОКАЦИИ ПО СУТКАМ" in footer
     assert "ПУНКТИР — СУТКИ СОСТАВЛЕНИЯ ПРОГНОЗА" in footer
     assert "ПОДСВЕТКА — ПРОГНОЗНАЯ ЧАСТЬ ОКНА" in footer
-    assert ATTRIBUTION in footer and FORECAST_ATTRIBUTION in footer
+    assert FORECAST_ATTRIBUTION in footer  # второй источник окна назван
+    assert f"(точки данных: {POINT})" in footer  # точка данных прогона — при источнике
+    assert ATTRIBUTION not in footer  # полной подписи с точкой внутри подписи нет
     assert CHART_NOTE in footer
-    assert chart.sources and chart.sources[0].startswith("ИСТОЧНИК: rp5.ru")
+    assert chart.sources and chart.sources[0].startswith(f"ИСТОЧНИК: {SOURCE_SHORT}")
     assert chart.title == TITLE
     assert any("Озеро Сенеж" in label for label in chart.labels)
 

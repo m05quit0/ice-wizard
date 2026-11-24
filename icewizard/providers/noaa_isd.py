@@ -69,6 +69,7 @@ from math import exp
 from typing import Any
 
 from . import register_provider
+from .attribution import attribution
 from .base import (
     HourlyPoint,
     HourlySeries,
@@ -571,10 +572,15 @@ class NoaaIsdProvider:
         place = f", {settlement}" if settlement else ""
         #: Атрибуция набора для отчёта (FR-37): станция добавляется в ряд при запросе, потому что
         #: её выбирает вызов (одна запись источника может обслуживать несколько станций, FR-03).
-        self.attribution = (
-            f"NOAA ISD (NCEI Global Hourly){place} — открытые данные NOAA/NCEI; наблюдения "
-            "неамериканских станций — под резолюцией 40 ВМО"
+        entry = attribution(
+            "NOAA ISD (NCEI Global Hourly)",
+            "открытые данные NOAA/NCEI; наблюдения неамериканских станций — "
+            "под резолюцией 40 ВМО",
+            point=place,
         )
+        self.attribution = entry.full
+        #: Сводка отчёта (ICE-91): имя и условия без пункта — он у каждого водоёма свой.
+        self.source_short = entry.short
         self._fetcher = (
             fetcher
             if fetcher is not None
@@ -636,7 +642,10 @@ class NoaaIsdProvider:
                 "выкладывает годы с задержкой, а станции РФ в ISD после 2020 года редки"
             )
         return HourlySeries.from_points(
-            points, source=f"{self.attribution}, станция ISD {station}", kind=SeriesKind.ARCHIVE
+            points,
+            source=f"{self.attribution}, станция ISD {station}",
+            source_short=self.source_short,
+            kind=SeriesKind.ARCHIVE,
         )
 
     def fetch_forecast(self, point: ProviderPoint, hours: int) -> HourlySeries:

@@ -197,7 +197,10 @@ def _normalize_points(points: Iterable[HourlyPoint]) -> tuple[HourlyPoint, ...]:
 class HourlySeries:
     """Непрерывный по смыслу часовой ряд в СИ с временем в UTC (FR-06, FR-10).
 
-    ``source`` — атрибуция источника для отчёта (FR-37), ``kind`` — архив это,
+    ``source`` — атрибуция источника для отчёта (FR-37), ``source_short`` — та же
+    атрибуция без точки данных: её печатает сводка отчёта, один раз на источник
+    (ICE-91), потому что точка у каждого водоёма своя (FR-03) и в общей подписи
+    повторялась бы столько раз, сколько водоёмов в прогоне. ``kind`` — архив это,
     прогноз или склейка, ``seams`` — часы стыка архива и прогноза. Ряд не
     заполняет пропуски: отсутствующие часы и часы без температуры видны через
     :attr:`gap_hours` и уменьшают :attr:`coverage`.
@@ -205,6 +208,9 @@ class HourlySeries:
 
     points: tuple[HourlyPoint, ...] = ()
     source: str = "неизвестный источник"
+    #: Имя источника, лицензия и условия — без точки данных (FR-37, ICE-91).
+    #: Пусто — источник короткой подписи не дал: сводка отчёта печатает полную.
+    source_short: str = ""
     kind: SeriesKind = SeriesKind.ARCHIVE
     seams: frozenset[datetime] = frozenset()
 
@@ -220,9 +226,20 @@ class HourlySeries:
         source: str,
         kind: SeriesKind = SeriesKind.ARCHIVE,
         seams: Iterable[datetime] = (),
+        source_short: str = "",
     ) -> HourlySeries:
-        """Собрать ряд из точек: ``source`` и ``kind`` обязательны (атрибуция, FR-37)."""
-        return cls(points=tuple(points), source=source, kind=kind, seams=frozenset(seams))
+        """Собрать ряд из точек: ``source`` и ``kind`` обязательны (атрибуция, FR-37).
+
+        ``source_short`` — та же атрибуция без точки данных: источник передаёт её
+        из :class:`~icewizard.providers.attribution.Attribution` (ICE-91).
+        """
+        return cls(
+            points=tuple(points),
+            source=source,
+            source_short=source_short,
+            kind=kind,
+            seams=frozenset(seams),
+        )
 
     @property
     def hours(self) -> int:
@@ -326,7 +343,13 @@ class HourlySeries:
             )
         points = tuple(point for point in self.points if start <= point.time_utc <= end)
         seams = frozenset(item for item in self.seams if start <= item <= end)
-        return HourlySeries(points=points, source=self.source, kind=self.kind, seams=seams)
+        return HourlySeries(
+            points=points,
+            source=self.source,
+            source_short=self.source_short,
+            kind=self.kind,
+            seams=seams,
+        )
 
     def to_forcing(self) -> tuple[Forcing, ...]:
         """Весь ряд как вход ядра расчёта (:func:`icewizard.state.integrate`, FR-12)."""
@@ -345,10 +368,19 @@ def merge_series(archive: HourlySeries, forecast: HourlySeries) -> HourlySeries:
     (FR-10), поэтому их не больше двух: прогноз не может быть «размазан» по архиву.
     """
     source = f"{archive.source} + {forecast.source}"
+    # Короткая подпись склейки — из подписей слагаемых, без пустых частей (ICE-91):
+    # источниками склейка уже не называется, но и «имя без имени» здесь не годится.
+    source_short = " + ".join(
+        item for item in (archive.source_short, forecast.source_short) if item
+    )
     if archive.is_empty or forecast.is_empty:
         donor = forecast if archive.is_empty else archive
         return HourlySeries(
-            points=donor.points, source=source, kind=SeriesKind.MERGED, seams=donor.seams
+            points=donor.points,
+            source=source,
+            source_short=source_short,
+            kind=SeriesKind.MERGED,
+            seams=donor.seams,
         )
 
     archive_hours = {point.time_utc for point in archive.points}
@@ -362,6 +394,7 @@ def merge_series(archive: HourlySeries, forecast: HourlySeries) -> HourlySeries:
     return HourlySeries(
         points=archive.points + forecast_only,
         source=source,
+        source_short=source_short,
         kind=SeriesKind.MERGED,
         seams=frozenset(seams),
     )
@@ -420,7 +453,12 @@ class WeatherProvider(Protocol):
     """Тип источника из реестра провайдеров (``providers[].type``)."""
 
     attribution: str
-    """Строка атрибуции для отчёта: имя источника, лицензия и ссылка (FR-37)."""
+    """Строка атрибуции для отчёта: имя источника, лицензия и ссылка (FR-37).
+
+    Точка данных в неё входит у источников, чей ряд её несёт (:attr:`HourlySeries.source`):
+    отчёт печатает её в карточке водоёма, а лицензию — сводкой без точки, и в ряд
+    источник кладёт её же как :attr:`HourlySeries.source_short` (ICE-91).
+    """
 
     def fetch_archive(
         self, point: ProviderPoint, t_from: datetime, t_to: datetime

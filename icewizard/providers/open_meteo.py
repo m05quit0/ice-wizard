@@ -46,6 +46,7 @@ from datetime import datetime, timezone
 from typing import Any, cast
 
 from . import register_provider
+from .attribution import attribution
 from .base import (
     HOUR,
     HourlyPoint,
@@ -376,10 +377,15 @@ class OpenMeteoProvider:
         place = self._forecast_point if self._forecast_point is not None else self._archive_point
         where = f", {place[0]:.4f}/{place[1]:.4f}" if place is not None else ""
         #: Атрибуция источника для отчёта (FR-37): лицензия CC BY 4.0 требует ссылки на источник.
-        self.attribution = (
-            f"Open-Meteo.com{where} — CC BY 4.0 (ссылка на источник обязательна); "
-            "архив — реанализ ERA5/ERA5-Land, прогноз — модели Open-Meteo"
+        entry = attribution(
+            "Open-Meteo.com",
+            "CC BY 4.0 (ссылка на источник обязательна); архив — реанализ ERA5/ERA5-Land, "
+            "прогноз — модели Open-Meteo",
+            point=where,
         )
+        self.attribution = entry.full
+        #: Сводка отчёта (ICE-91): имя и лицензия без координат — они у каждого водоёма свои.
+        self.source_short = entry.short
         self._now: Callable[[], datetime] = clock if clock is not None else _utc_now
         self._fetcher = (
             fetcher
@@ -405,7 +411,12 @@ class OpenMeteoProvider:
                 f"Open-Meteo не отдал часов {latitude:.4f}/{longitude:.4f} "
                 f"за {start.isoformat()}…{end.isoformat()}"
             )
-        return HourlySeries.from_points(inside, source=self.attribution, kind=SeriesKind.ARCHIVE)
+        return HourlySeries.from_points(
+            inside,
+            source=self.attribution,
+            source_short=self.source_short,
+            kind=SeriesKind.ARCHIVE,
+        )
 
     def fetch_forecast(self, point: ProviderPoint, hours: int) -> HourlySeries:
         """Прогноз на ``hours`` часов вперёд от текущего момента, в СИ и UTC (FR-06).
@@ -432,7 +443,12 @@ class OpenMeteoProvider:
                 f"Open-Meteo не отдал часов прогноза {latitude:.4f}/{longitude:.4f} "
                 f"за {start.isoformat()}…{end.isoformat()}"
             )
-        return HourlySeries.from_points(inside, source=self.attribution, kind=SeriesKind.FORECAST)
+        return HourlySeries.from_points(
+            inside,
+            source=self.attribution,
+            source_short=self.source_short,
+            kind=SeriesKind.FORECAST,
+        )
 
     def _target(
         self,

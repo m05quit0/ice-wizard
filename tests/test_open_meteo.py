@@ -450,6 +450,11 @@ def test_archive_series_is_archive_kind_with_attribution() -> None:
     assert series.points[0].snowfall_kg_m2 == pytest.approx(0.4)
     assert "Open-Meteo" in series.source
     assert "CC BY" in series.source
+    # Сводка отчёта — та же лицензия без координат (ICE-91): координаты у каждого
+    # водоёма свои (FR-03), и в общей подписи источника они стояли бы у каждого.
+    assert series.source_short == provider.source_short
+    assert "Open-Meteo" in series.source_short and "CC BY" in series.source_short
+    assert "55.7558/37.6178" not in series.source_short
 
 
 def test_archive_window_includes_both_bounds() -> None:
