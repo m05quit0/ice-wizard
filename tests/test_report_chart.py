@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import struct
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
@@ -24,8 +25,14 @@ import pytest
 from icewizard.models import PRESET_MODELS
 from icewizard.models.base import IceState, PrecipType
 from icewizard.providers.base import HourlyPoint, HourlySeries, SeriesKind
-from icewizard.ranking import RankingInput, RankingThresholds, rank_locations
-from icewizard.report import LocationMeta, LocationReport, build_location_report, font
+from icewizard.ranking import RankingInput, RankingThresholds, local_zone, rank_locations
+from icewizard.report import (
+    LocationMeta,
+    LocationReport,
+    MeasurementRecord,
+    build_location_report,
+    font,
+)
 from icewizard.report.chart import (
     CLOUD_FILL,
     CORRIDOR_BAND,
@@ -36,6 +43,8 @@ from icewizard.report.chart import (
     ICE,
     ICE_FILL,
     INK,
+    MEASUREMENT,
+    MEASUREMENT_LABEL,
     PRECIP,
     PRECIP_FILL,
     PRECIP_ICON_BAND,
@@ -124,6 +133,7 @@ def _location(
     forecast: bool = True,
     precip: bool = True,
     window: tuple[datetime, datetime] | None = None,
+    measurements: Sequence[MeasurementRecord] = (),
 ) -> LocationReport:
     """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32).
 
@@ -131,7 +141,9 @@ def _location(
     часы на месте, но без температуры: так приходит хвост живого прогноза, и сутки,
     состоящие целиком из таких часов, в отчёт не входят (ICE-90). ``window`` —
     окно отчёта, по которому строится ось суток (ICE-94); без него ось идёт
-    сутками разбивки, как у отчёта, собранного без конвейера.
+    сутками разбивки, как у отчёта, собранного без конвейера. ``measurements`` —
+    хроника полевых замеров (ICE-95), и приходят они готовыми: ряд ставил замеры
+    конвейер, а вёрстка только показывает то, что ей дали (P2).
     """
     points = [
         _point(index, precip=precip, no_temp=no_temp is not None and index in no_temp)
@@ -188,6 +200,7 @@ def _location(
         thresholds=thresholds,
         forecast_from=forecast_from,
         corridor_states=presets,
+        measurements=measurements,
         report_start=None if window is None else window[0],
         report_end=None if window is None else window[1],
     )
@@ -395,8 +408,13 @@ def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
 
 
 def test_all_labels_fit_the_stroke_font() -> None:
-    """Все подписи картинки покрыты шрифтом: рамки на месте буквы нет (NFR-9)."""
-    chart = build_chart(_location(), model="energy")
+    """Все подписи картинки покрыты шрифтом: рамки на месте буквы нет (NFR-9).
+
+    Проверяется картинка с замером: у метки своё слово, а в подвале — её расшифровка
+    (ICE-95), и обе подписи обязаны быть в шрифте, а не рамками на месте букв.
+    """
+    hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
+    chart = build_chart(_location(measurements=(_measurement(hour),)), model="energy")
     assert chart is not None
     labels = chart.labels
     assert "Озеро Сенеж" in labels  # имя водоёма
@@ -612,6 +630,79 @@ def test_charts_of_one_window_share_the_axis() -> None:
     assert len(part.days) == 8  # сутки окна: 01.01…08.01 МСК
     assert part.width == whole.width
     assert part.x_right == pytest.approx(whole.x_right)
+
+
+def _measurement(hour: datetime, *, applied: bool = True) -> MeasurementRecord:
+    """Замер для проверки: момент, измеренные величины и час, с которого он действует."""
+    return MeasurementRecord(
+        moment=hour,
+        snow_depth_m=0.05,
+        ice_thickness_m=0.11,
+        applied_at=hour if applied else None,
+        ice_reset=applied,
+        snow_reset=applied,
+    )
+
+
+def test_measurement_mark_stands_on_its_hour_and_is_explained() -> None:
+    """Час замера отмечен вертикалью через дорожки, подписан и объяснён (1.6, ICE-95).
+
+    Метка стоит на часе ряда, с которого действует замер: там расчёт переходит с
+    расчётной толщины на измеренную, и на дорожке льда это излом. Место метки — сутки
+    и доля суток в поясе водоёма, как у стыка архива и прогноза (FR-32).
+    """
+    hour = START + timedelta(hours=ARCHIVE_HOURS + 9)  # 09:00 UTC = 12:00 МСК
+    chart = build_chart(_location(measurements=(_measurement(hour),)))
+    assert chart is not None
+    marks = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == MEASUREMENT and prim.dash
+    ]
+    assert len(marks) == 1
+    # 09:00 UTC — полдень суток 03.01 по поясу водоёма: метка стоит в середине столбца.
+    assert chart.days.index(hour.astimezone(local_zone(MOSCOW)).date()) == 2
+    assert marks[0].x0 == pytest.approx(chart.x_of(2) + chart.day_width / 2)
+    assert marks[0].y0 == pytest.approx(chart.tracks[0].plot_top)
+    assert marks[0].y1 == pytest.approx(chart.tracks[-1].bottom)
+    assert MEASUREMENT_LABEL in chart.labels
+    assert "МЕТКА ЗАМЕРА" in " ".join(chart.footer)
+
+
+def test_close_measurements_keep_marks_but_drop_the_twin_label() -> None:
+    """У замеров рядом — обе вертикали, а слово одно: тесная подпись пропущена (ICE-95).
+
+    Подписи, слипшиеся в одно чужое слово, читались бы как новая величина (P1), а
+    смысл метки держат вертикаль, подвал и строка отчёта, поэтому лишний повтор
+    пропускается — но только подпись: сами метки рисуются обе (P7).
+    """
+    first = START + timedelta(hours=ARCHIVE_HOURS + 9)
+    chart = build_chart(_location(measurements=(_measurement(first), _measurement(first))))
+    assert chart is not None
+    marks = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == MEASUREMENT and prim.dash
+    ]
+    assert len(marks) == 2
+    assert [text for text in chart.labels if text == MEASUREMENT_LABEL] == [MEASUREMENT_LABEL]
+
+
+def test_measurement_out_of_row_leaves_no_mark() -> None:
+    """Замер, не вошедший в ряд, метки не оставляет — и подвал о ней молчит (P7).
+
+    Метка обещает, что с этого часа дорожки идут от измеренного; там, где этого не
+    случилось, вертикаль врала бы о данных. О том, что замер не вошёл, говорит строка
+    отчёта, а картинка о нём молчит — как молчала бы о любой чужой величине.
+    """
+    hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
+    chart = build_chart(_location(measurements=(_measurement(hour, applied=False),)))
+    assert chart is not None
+    assert not [
+        prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == MEASUREMENT
+    ]
+    assert MEASUREMENT_LABEL not in chart.labels
+    assert "МЕТКА ЗАМЕРА" not in " ".join(chart.footer)
 
 
 def test_forecast_part_is_shaded_and_seam_is_marked() -> None:

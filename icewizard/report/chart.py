@@ -16,6 +16,10 @@
    капля — дождь, снежинка — снег, обе — смешанные осадки (ICE-87);
 6. ветер, м/с — линией.
 
+Час полевого замера отмечен вертикалью через все дорожки и словом «ЗАМЕР» у неё
+(1.6, ICE-95): до метки дорожки идут расчётом, с неё — от измеренного, и на картинке
+это видно изломом. У локации без замеров метки нет, и подвал о ней тогда молчит.
+
 Лёд и снег стоят на отдельных дорожках (ICE-88): у величин разные пороги
 (пригодность льда и отсечка снега) и разные шкалы, и на общей дорожке снег спорил
 за место с порогами льда, а шкала льда тянулась за снегом. Порядок дорожек назван
@@ -114,6 +118,17 @@ PRECIP_KEY = (
     "ОСАДКИ: ЗНАЧОК — КАПЛЯ ДОЖДЬ, СНЕЖИНКА СНЕГ, ОБЕ СМЕШАННЫЕ;"
     " БЕЗ ЗНАЧКА — ВИД НЕ НАЗВАН"
 )
+#: Подпись метки замера и её расшифровка в подвале (1.6, ICE-95). Места на дату у метки нет —
+#: момент читают по оси дат, — а слово говорит, что за вертикаль идёт через все дорожки. Подвал
+#: объясняет то, чего по картинке не видно: до метки дорожки — расчёт, с неё — счёт от
+#: измеренного, и в этом её смысл (P7). Цвет смысла не несёт (P1).
+MEASUREMENT_LABEL = "ЗАМЕР"
+#: Просвет между вертикалью метки и её подписью, пиксели.
+MEASUREMENT_GAP = 3.0
+MEASUREMENT_KEY = (
+    "МЕТКА ЗАМЕРА — ПОЛЕВОЕ НАБЛЮДЕНИЕ: С ЕГО ЧАСА ЛЁД И СНЕГ ИДУТ ОТ ИЗМЕРЕННОГО,"
+    " ДО НЕГО — РАСЧЁТ"
+)
 #: Размер квадрата под значок вида и промежуток между двумя значками, пиксели.
 PRECIP_ICON_SIZE = 16.0
 PRECIP_ICON_GAP = 4.0
@@ -168,6 +183,10 @@ THRESHOLD_MIN: Color = (198, 50, 50)
 THRESHOLD_COMFORT: Color = (24, 138, 70)
 THRESHOLD_SNOW: Color = (146, 58, 166)
 SEAM: Color = (176, 92, 28)
+#: Метка момента полевого замера (1.6, ICE-95): замер по ICE-87 — худшая пара с цветами
+#: графика у неё THRESHOLD_SNOW, ΔE 31.8 (порог `palette.DELTA_E_MIN` 20), контраст к
+#: белому листу 6.81: вертикаль метки не спорит ни с одной дорожкой.
+MEASUREMENT: Color = (138, 24, 204)
 
 
 @dataclass(frozen=True)
@@ -378,6 +397,7 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
     _draw_wind(scene, wind)
     _draw_right_labels(scene, item, tracks, target)
     _draw_forecast_line(scene, forecast_x, plot_top, plot_bottom)
+    _draw_measure_marks(scene, item, plot_top, plot_bottom)
     _draw_footer(scene, footer, plot_bottom)
     return Chart(
         title=item.name,
@@ -865,6 +885,40 @@ def _draw_forecast_line(
     scene.add(Line(forecast_x, plot_top, forecast_x, plot_bottom, SEAM, dash=5))
 
 
+def _draw_measure_marks(
+    scene: _Scene, item: LocationReport, plot_top: float, plot_bottom: float
+) -> None:
+    """Метки полевых замеров: вертикаль через дорожки и слово у неё (1.6, ICE-95).
+
+    Метка стоит на часе ряда, с которого действует замер (``applied_at``), а не на
+    моменте из конфига: именно там расчёт переходит с расчётной толщины на измеренную,
+    и метка встаёт ровно на излом дорожек. Замер, которому в ряду места не нашлось,
+    остаётся без метки: о том, что он не вошёл, говорит строка отчёта (P7), а замер
+    за окном отчёта на оси не рисуется — суток нет, и метки нет.
+
+    Слово стоит у самой метки: подвал объясняет, что это за линия, но не говорит, где
+    она. Слово короткое, и две подписи вплотную слились бы в чужое слово, поэтому
+    подпись, которой места не хватило, пропускается — вертикаль и подвал о метке всё
+    равно говорят (P7: молчит только повтор, а не смысл).
+    """
+    label_width = float(font.text_width(MEASUREMENT_LABEL))
+    busy_until = 0.0
+    for record in item.measurements:
+        if record.applied_at is None:
+            continue
+        x = _moment_x(item, scene, record.applied_at)
+        if x is None:
+            continue
+        scene.add(Line(x, plot_top, x, plot_bottom, MEASUREMENT, dash=5))
+        left = x + MEASUREMENT_GAP
+        if left + label_width > scene.x_right:  # у правого края слово уходит влево от метки
+            left = x - MEASUREMENT_GAP - label_width
+        if left < busy_until:
+            continue
+        scene.add(Text(left, plot_top + 2, MEASUREMENT_LABEL, MEASUREMENT))
+        busy_until = left + label_width + MEASUREMENT_GAP
+
+
 def _draw_footer(scene: _Scene, footer: Sequence[str], plot_bottom: float) -> None:
     """Подвал картинки: что значат штрихи, оговорка и атрибуция (FR-37, FR-38)."""
     for index, line in enumerate(footer):
@@ -905,7 +959,9 @@ def _footer_lines(item: LocationReport, width: int) -> tuple[str, ...]:
     Оговорка обязана быть на картинке: её отчуждают отдельно от отчёта (её
     пересылают), а без оговорки и атрибуции расчёт читался бы как измерение
     безымянного источника. Значки осадков расшифрованы здесь: на дорожке вид
-    осадков только нарисован, а пояснений у дорожки нет (ICE-89).
+    осадков только нарисован, а пояснений у дорожки нет (ICE-89). Здесь же
+    расшифрована метка замера (ICE-95): по картинке видно линию, но не то, что до
+    неё дорожки посчитаны, а с неё идут от измеренного.
 
     Атрибуция здесь полная — с точкой данных, — хотя отчёт называет источники
     сводкой без точек (ICE-91): у карточки водоёма одна точка, и лицензия при ней
@@ -920,6 +976,10 @@ def _footer_lines(item: LocationReport, width: int) -> tuple[str, ...]:
             " РАЗРЫВ ЛИНИИ — ПРОПУСК СУТОК"
         )
     lines = [hints]
+    if any(record.applied for record in item.measurements):
+        # Метка стоит на картинке тогда, когда замер встал в ряд: у локации без
+        # вошедших замеров её нет, и расшифровка молчала бы о несуществующей линии (P7).
+        lines.append(MEASUREMENT_KEY)
     if any(
         row.precip_type in (PrecipType.RAIN, PrecipType.SNOW, PrecipType.MIXED)
         for row in item.daily
@@ -967,8 +1027,17 @@ def _forecast_x(item: LocationReport, scene: _Scene) -> float | None:
     ровно там, где кончился архив, а не с начала суток.
     """
     moment = item.forecast_from
-    if moment is None:
-        return None
+    return None if moment is None else _moment_x(item, scene, moment)
+
+
+def _moment_x(item: LocationReport, scene: _Scene, moment: datetime) -> float | None:
+    """Координата момента на оси дат; ``None`` — этих суток на оси нет (P7).
+
+    Момент переводится в пояс локации (:attr:`LocationMeta.timezone`): сутки оси —
+    календарные местные, как и сутки разбивки (FR-32), и UTC поставил бы метку на
+    чужой столбец. Внутри столбца момент занимает долю суток, поэтому стык архива с
+    прогнозом и метка замера стоят там, где случились, а не на границе суток.
+    """
     zone = local_zone(item.meta.timezone)
     local = moment.astimezone(zone)
     if local.date() not in scene.days:

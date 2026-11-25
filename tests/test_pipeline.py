@@ -820,11 +820,17 @@ def test_auto_start_searches_onset() -> None:
     assert run.entry.h_ice_m > 0.0
 
 
-def test_measurement_wins_over_configured_state() -> None:
-    """Полевое наблюдение до окна важнее ``initial_state``: старт и лёд из него (1.8.A)."""
+def test_measurement_returns_ice_to_measured_thickness() -> None:
+    """Наблюдение до окна возвращает лёд к измеренному, а до него идёт расчёт (1.6, 1.8.A).
+
+    Ряд заводится раньше наблюдения (``initial_state``) — по тем же данным, что и без
+    замеров: наблюдение важнее состояния, но только с своего часа. Поэтому замер в
+    отчёте назван не началом ряда, а возвратом к измеренной толщине, и часы до него
+    посчитаны: по ним и видно, что модель успела насчитать (P7).
+    """
     data = _data()
     data["locations"][0]["measurements"] = [
-        {"date": "2024-12-20", "snow_depth_m": 0.03, "ice_thickness_m": 0.11},
+        {"date": "2024-12-20", "hour": 9, "snow_depth_m": 0.03, "ice_thickness_m": 0.11},
         {"date": "2025-01-20", "snow_depth_m": 0.05, "ice_thickness_m": 0.25},  # позже окна
     ]
     config = _config(data)
@@ -836,18 +842,79 @@ def test_measurement_wins_over_configured_state() -> None:
         provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     ).runs[0]
-    assert provider.calls[0][2] == datetime(2024, 12, 19, 21, tzinfo=UTC)  # 20.12 00:00 MSK
-    assert run.state_start == datetime(2024, 12, 19, 21, tzinfo=UTC)
-    assert "замер 2024-12-20 00:00 MSK" in run.initial_note
-    assert "лёд 11.0 см" in run.initial_note
-    assert "снег 3.0 см" in run.initial_note
+    # Архив просится с начального состояния, а не с часа замера: ряд идёт своим ходом (1.8.A).
+    assert provider.calls[0][2] == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
+    assert "начальное состояние из конфига: лёд 8.0 см" in run.initial_note
+    assert "замер 2024-12-20 09:00 MSK (лёд 11.0 см, снег 3.0 см)" in run.initial_note
+    assert "расчёт до него идёт своим ходом" in run.initial_note
     assert run.start_estimated is False
-    # Хроника замеров в отчёте: замер-старт завёл ряд, а замер января остался вне окна.
-    assert run.report.measurements[0].starts is True
-    assert run.report.measurements[0].applied_at == datetime(2024, 12, 19, 21, tzinfo=UTC)
+    # Хроника замеров: замер вернул лёд к измеренному, а замер января остался вне окна.
+    assert run.report.measurements[0].starts is False
+    assert run.report.measurements[0].ice_reset is True
+    assert run.report.measurements[0].applied_at == datetime(2024, 12, 20, 6, tzinfo=UTC)
+    assert "лёд заведён заново от измеренной толщины" in run.report.measurements_text
     assert run.report.measurements[1].applied is False
     assert "2025-01-20 00:00 MSK — снег 5.0 см, лёд 25.0 см" in run.report.measurements_text
     assert "в расчёт не вошёл" in run.report.measurements_text
+
+
+def test_calculated_hours_stay_before_measurement_hour() -> None:
+    """До часа замера стоят часы расчёта, а сам час возвращает лёд к измеренному (1.6).
+
+    Ради этого ряд и заводится раньше наблюдения: до него дорожки показывают то, что
+    успела насчитать модель, а с его часа — счёт от измеренного, и на картинке это
+    излом (P7: без часов до замера левая часть дорожек была бы пустой).
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "ice_thickness_m": 0.08}
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "hour": 9, "snow_depth_m": 0.03, "ice_thickness_m": 0.11}
+    ]
+    config = _config(data)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(report_history_days=25),  # окно отчёта заходит за замер (ICE-77)
+        provider_factory=_factory({"senezh": _StubProvider()}),
+        clock=_clock(NOW),
+    ).runs[0]
+    # Сутки до замера — в отчёте: расчёт виден и в разбивке, и в дорожках погоды (ICE-90).
+    assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.report.daily[0].day == date(2024, 12, 16)
+    # Час замера (09:00 MSK = 06:00 UTC) берёт лёд из наблюдения, час до него — расчёт.
+    # Точка часа — состояние на конец часа, поэтому у самого часа к замеру добавлен
+    # один шаг роста; расхождение в миллиметр — это он, а не подмена наблюдения.
+    hour = datetime(2024, 12, 20, 6, tzinfo=UTC)
+    index = next(i for i, point in enumerate(run.series.points) if point.time_utc == hour)
+    assert run.states.points[index].h_ice_m == pytest.approx(0.11, abs=1e-3)
+    assert run.states.points[index - 1].h_ice_m > 0.11
+
+
+def test_measurement_starts_row_when_configured_state_is_later() -> None:
+    """Позже наблюдения заводить расчёт нечем: ряд начинается с замера (1.8.A).
+
+    Раньше наблюдения часов нет — ``initial_state`` сам позже него, — поэтому замер
+    остаётся стартом ряда: заводить расчёт «задним числом» не из чего, и выдумывать
+    историю нельзя (P7).
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-25", "ice_thickness_m": 0.12}
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.03, "ice_thickness_m": 0.11}
+    ]
+    config = _config(data)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(),
+        provider_factory=_factory({"senezh": _StubProvider()}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert run.state_start == datetime(2024, 12, 19, 21, tzinfo=UTC)  # 20.12 00:00 MSK
+    assert run.report.measurements[0].starts is True
+    assert run.report.measurements[0].ice_reset is False
+    assert "от него заведён расчёт (начало ряда)" in run.report.measurements_text
 
 
 def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:

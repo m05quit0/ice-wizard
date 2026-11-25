@@ -481,6 +481,15 @@ class _Seed:
     (:func:`_measurement_plan`), а отчёт называет каждый из них строкой (1.10).
     """
 
+    history: bool = False
+    """Расчёт заведён раньше наблюдения: до его часа лёд и снег идут своим ходом (1.8.A).
+
+    Так ряд показывает то, что модель успела насчитать до выхода на лёд, а сам замер
+    встаёт в ряд своим зерном: до него — расчёт, с его часа — счёт от измеренного
+    (1.6), и на картинке это видно изломом дорожек. ``False`` — ничего до замера не
+    считается, и ряд заводит либо сам замер, либо ``initial_state``.
+    """
+
 
 @dataclass(frozen=True)
 class _Prepared:
@@ -713,6 +722,15 @@ def _prepare(
             onset_note = f"ледостав {state_start.date().isoformat()}"
         else:
             onset_note = "ледостав не найден: расчёт с начала доступного архива"
+    # Замер важнее расчёта (1.8.A): ряд, заведённый раньше наблюдения, не начинается
+    # позже его часа. Иначе наблюдение сползло бы в чужой час, а на картинке не
+    # осталось бы ни расчёта до него, ни излома — того, ради чего ряд и заводится.
+    measured = _measured_hour(seed, location)
+    if measured is not None and state_start > measured >= first_utc:
+        state_start = measured
+        state = IceState()
+        tail = "расчёт начат с замера: ледостав найден позже наблюдения"
+        onset_note = f"{onset_note}; {tail}" if onset_note else tail
     warmup = archive.window(state_start, archive_end)
     forecast, forecast_note, forecast_missing = _forecast(
         provider, provider_config, location, settings
@@ -849,45 +867,64 @@ def _seed_state(config: Config, location: LocationConfig, settings: RunSettings)
     обрезанный старт отмечается как ограниченное покрытие (R-6).
 
     Наблюдение (§1.6) задаёт **снег** всегда: слой снега встаёт на час наблюдения
-    (``_Seed.snow``). Лёд наблюдение задаёт тогда, когда толщина в нём измерена —
-    из неё берутся ``h0`` и момент старта. Час замера — это час, записанный в
-    конфиге по поясу водоёма (``locations[].timezone``, 1.6): сутки в отчёте
-    календарные и местные, и полночь UTC сдвигала бы замер на чужой час. Без
-    толщины льда старт не сдвигается: лёд приходит оттуда, где он вообще известен
-    (``initial_state`` или авто-старт), и наблюдение не подменяется выдуманной
-    толщиной (P7).
+    (``_Seed.snow``). Лёд наблюдение задаёт тогда, когда толщина в нём измерена, —
+    но не обязательно стартом ряда: если расчёт заводится и без наблюдения раньше
+    его часа (``initial_state`` или найденный ледостав), ряд начинается там, и замер
+    возвращает лёд к измеренному своим часом внутри ряда (``_Seed.history``) — до
+    него идёт **расчёт**, с него счёт идёт от измеренного, и на графике это видно
+    изломом дорожек. Стартом замер остаётся тогда, когда заводить расчёт раньше не
+    с чего, — ни ``initial_state``, ни ледостава, — либо когда ``initial_state``
+    сам позже наблюдения. Час замера — это час, записанный в конфиге по поясу
+    водоёма (``locations[].timezone``, 1.6): сутки в отчёте календарные и местные,
+    и полночь UTC сдвигала бы замер на чужой час. Без толщины льда старт не
+    сдвигается: лёд приходит оттуда, где он вообще известен (``initial_state`` или
+    авто-старт), и наблюдение не подменяется выдуманной толщиной (P7).
     """
     measurement = location.latest_measurement(settings.window_start)
     if measurement is None:
         return _fallback_seed(config, location, settings)
     moment = measurement.moment(location.timezone)
     snow, snow_note = _observed_snow(config, location, measurement)
-    thickness_m = measurement.ice_thickness_m
-    if thickness_m is not None:
+    words = _measurement_note(measurement, location.timezone, snow)
+    history = _fallback_or_none(config, location, settings)
+    if history is not None and history.start < hour_key(moment):
+        # Расчёт заводится раньше наблюдения: до его часа лёд и снег идут своим
+        # ходом, а сам замер встаёт в ряд своим зерном (1.6, 1.8.A).
         seed = replace(
-            _seed_at(
-                moment,
-                IceState(h_ice_m=thickness_m),
-                _measurement_note(moment, location.timezone, thickness_m, snow),
-                settings,
-            ),
-            measurement=measurement,
+            history,
+            history=True,
+            note=f"{history.note}; {words} — расчёт до него идёт своим ходом",
+        )
+    elif measurement.ice_thickness_m is not None:
+        seed = _seed_at(
+            moment,
+            IceState(h_ice_m=measurement.ice_thickness_m),
+            words,
+            settings,
         )
     else:
         # Толщины льда в наблюдении нет: старт и лёд остаются там, где лёд известен
         # (initial_state или авто-старт), а снег наблюдения встаёт внутри ряда (1.8.A).
-        fallback = _fallback_seed(config, location, settings)
-        seed = replace(
-            fallback,
-            note=(
-                f"замер {moment_text(moment, location.timezone)}: "
-                f"снег {cm_text(measurement.snow_depth_m)}, толщина льда не измерена; "
-                f"{fallback.note}"
-            ),
-            measurement=measurement,
-        )
-    seed = replace(seed, snow=snow)
+        fallback = history if history is not None else _fallback_seed(config, location, settings)
+        seed = replace(fallback, note=f"{words}; {fallback.note}")
+    seed = replace(seed, measurement=measurement, snow=snow)
     return seed if not snow_note else replace(seed, note=f"{seed.note}; {snow_note}")
+
+
+def _fallback_or_none(
+    config: Config, location: LocationConfig, settings: RunSettings
+) -> _Seed | None:
+    """Старт расчёта без наблюдения, если он вообще возможен (1.8.A); ``None`` — не с чего.
+
+    Ветвь нужна наблюдению: замер вправе завести ряд сам, поэтому «заводить расчёт
+    не с чего» здесь не ошибка настроек, а выбор — без прошлого ряд начинается с
+    наблюдения. Там, где старт нужен, а взять его неоткуда, ошибка остаётся ошибкой:
+    её поднимает :func:`_fallback_seed` (P7 — молча считать не с чего нельзя).
+    """
+    try:
+        return _fallback_seed(config, location, settings)
+    except PipelineError:
+        return None
 
 
 def _fallback_seed(config: Config, location: LocationConfig, settings: RunSettings) -> _Seed:
@@ -960,6 +997,20 @@ def _seed_at(
     )
 
 
+def _measured_hour(seed: _Seed, location: LocationConfig) -> datetime | None:
+    """Час, который ряд обязан покрыть: час наблюдения, поправляющего расчёт (1.8.A).
+
+    Нужен ряду, заведённому раньше наблюдения (``_Seed.history``): найденный ледостав
+    может оказаться позже выхода на лёд, и тогда расчёт уехал бы за замер. Замер важнее
+    расчёта (1.8.A), поэтому наблюдение, оставшееся за началом ряда, сдвинуло бы его в
+    чужой час (P7) — а на картинке не осталось бы ни расчёта до него, ни излома. ``None``
+    — замер ряд не поправляет: либо его нет, либо он сам его заводит.
+    """
+    if not seed.history or seed.measurement is None or seed.measurement.ice_thickness_m is None:
+        return None
+    return hour_key(seed.measurement.moment(location.timezone))
+
+
 def _observed_snow(
     config: Config, location: LocationConfig, measurement: Measurement
 ) -> tuple[_SnowObservation | None, str]:
@@ -985,10 +1036,21 @@ def _observed_snow(
 
 
 def _measurement_note(
-    moment: datetime, zone: str | None, thickness_m: float, snow: _SnowObservation | None
+    measurement: Measurement, zone: str | None, snow: _SnowObservation | None
 ) -> str:
-    """Строка происхождения старта «от замера» (1.8.A): час, лёд и, если есть, снег."""
-    parts = [f"лёд {cm_text(thickness_m)}"]
+    """Слова о наблюдении для строки старта (1.8.A): что измерено и с какого часа.
+
+    Толщина снега берётся из самой записи, а не из слоя модели: слой не заводится
+    при ``snow.enabled: false``, а измеренная величина в отчёте остаётся (P7). Лёд
+    в строке есть тогда, когда он измерен: «не измерена» — не ноль (P7).
+    """
+    moment = measurement.moment(zone)
+    if measurement.ice_thickness_m is None:
+        return (
+            f"замер {moment_text(moment, zone)}: снег {cm_text(measurement.snow_depth_m)}, "
+            "толщина льда не измерена"
+        )
+    parts = [f"лёд {cm_text(measurement.ice_thickness_m)}"]
     if snow is not None:
         parts.append(f"снег {cm_text(snow.h_snow_m)}")
     return f"замер {moment_text(moment, zone)} ({', '.join(parts)})"
@@ -1016,9 +1078,12 @@ def _measurement_plan(
     Замер, задавший старт (``seed.measurement``), стоит в состоянии расчёта, но
     получает здесь и своё зерно: с его часа состояние берётся из наблюдения ещё раз,
     поэтому снег замера встаёт и тогда, когда ряд начинается позже него (сдвиг
-    называет :func:`_snow_note`). Прочие замеры встают своими часами, а замер, до
-    которого ряд не дотянулся, в ряд не встаёт — судьбу каждого называет строка
-    отчёта (P7, :meth:`~icewizard.report.model.MeasurementRecord.effect_text`).
+    называет :func:`_snow_note`). Ряд, заведённый раньше наблюдения (``seed.history``),
+    замер стартом не заводит: он возвращает лёд к измеренному своим часом, и хроника
+    говорит об этом словом «лёд заведён заново», а не «от него заведён расчёт».
+    Прочие замеры встают своими часами, а замер, до которого ряд не дотянулся, в ряд
+    не встаёт — судьбу каждого называет строка отчёта (P7,
+    :meth:`~icewizard.report.model.MeasurementRecord.effect_text`).
 
     Из двух замеров, просящихся в один час, ряд берёт поздний: он знает о том же
     часе больше (P7). Замеры строго до начала расчёта пропускаются: их состояние
@@ -1055,7 +1120,10 @@ def _measurement_plan(
     for measurement in order:
         index = next((key for key, item in hour_of.items() if item is measurement), None)
         starts = (
-            index is not None and measurement is main and measurement.ice_thickness_m is not None
+            index is not None
+            and measurement is main
+            and measurement.ice_thickness_m is not None
+            and not seed.history
         )
         records.append(
             MeasurementRecord(
