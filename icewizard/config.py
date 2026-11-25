@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NoReturn, cast, get_type_hints
@@ -45,6 +45,7 @@ from .ranking import (
     RankingParams,
     RankingThresholds,
     TargetDay,
+    local_zone,
 )
 from .report import FILE_FORMATS
 from .snow import (
@@ -213,6 +214,7 @@ def _int_field(
     *,
     required: bool = False,
     minimum: int | None = None,
+    maximum: int | None = None,
 ) -> int:
     """Прочитать целое число: дробные значения и строки — ошибка."""
     value = _number_field(
@@ -222,6 +224,7 @@ def _int_field(
         float(default),
         required=required,
         minimum=None if minimum is None else float(minimum),
+        maximum=None if maximum is None else float(maximum),
     )
     if value != int(value):
         _fail(f"{where}.{key}", f"ожидалось целое число, получено {value:g}")
@@ -1082,7 +1085,9 @@ class _ProviderPool:
 INITIAL_STATE_KINDS: frozenset[str] = frozenset({"auto", "ice_thickness", "water_temp"})
 
 _INITIAL_STATE_KEYS: frozenset[str] = frozenset({"date", "ice_thickness_m", "water_temp_c"})
-_MEASUREMENT_KEYS: frozenset[str] = frozenset({"date", "snow_depth_m", "ice_thickness_m"})
+_MEASUREMENT_KEYS: frozenset[str] = frozenset(
+    {"date", "hour", "snow_depth_m", "ice_thickness_m"}
+)
 
 LOCATION_KEYS: frozenset[str] = frozenset(
     {
@@ -1119,18 +1124,38 @@ class InitialState:
 
 @dataclass(frozen=True)
 class Measurement:
-    """Полевое наблюдение ``{date, snow_depth_m, ice_thickness_m?}`` (1.6, FR-02, FR-14).
+    """Полевое наблюдение ``{date, hour?, snow_depth_m, ice_thickness_m?}`` (1.6, FR-02, FR-14).
 
     Наблюдение — это то, что владелец увидел на льду своими глазами, поэтому
     толщина снега в нём **обязательна** (снег на льду измерить можно всегда), а
     толщина льда — **необязательна**: ``None`` означает «не измерена», а не ноль
-    (P7). Снег задаёт слой снега на дату наблюдения (1.8.A), а измеренный лёд —
-    толщину ``h0`` и дату старта расчёта.
+    (P7). Снег задаёт слой снега на момент наблюдения (1.8.A), а измеренный лёд —
+    толщину ``h0`` и час старта расчёта.
+
+    ``hour`` — час замера по часам локации (``locations[].timezone``, FR-32), 0…23;
+    без него замер читается как «в начале суток» — ровно так, как его читали до
+    появления поля, поэтому старые записи ``date`` остаются верными (1.10). Час
+    важен потому, что ряд расчёта часовой, а полевой замер — минута внутри часа:
+    по часу замер встаёт в ряд, и полоса считается заново с него, а не с суток
+    целиком (1.6).
     """
 
     date: date
     snow_depth_m: float
     ice_thickness_m: float | None = None
+    hour: int = 0
+
+    def moment(self, tz_name: str | None = None) -> datetime:
+        """Момент замера в UTC: час задан по часам локации, а ряды живут в UTC (FR-32).
+
+        Пояса может не быть в окружении (Windows без ``tzdata``) — тогда замер
+        читается как UTC, тем же правилом, что и сутки отчёта: время не
+        выдумывается вслепую, а берётся так, как его посчитали (P7, NFR-5).
+        """
+        zone = local_zone(tz_name)
+        return datetime(
+            self.date.year, self.date.month, self.date.day, self.hour, tzinfo=zone
+        ).astimezone(timezone.utc)
 
 
 def _parse_initial_state(raw: object, where: str) -> InitialState:
@@ -1169,37 +1194,52 @@ def _parse_initial_state(raw: object, where: str) -> InitialState:
 
 
 def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measurement, ...]:
-    """Разобрать полевые наблюдения: ``{date, snow_depth_m, ice_thickness_m?}`` (1.6).
+    """Разобрать полевые наблюдения: ``{date, hour?, snow_depth_m, ice_thickness_m?}`` (1.6).
 
     Толщина снега обязательна (в том числе нулевая — «снега на льду нет»), толщина
     льда необязательна: измерить её удаётся не всегда, и отсутствие измерения не
     превращается в ноль (P7). Толщины ограничены сверху разумным пределом: замер в
-    сантиметрах вместо метров иначе прошёл бы как «снег 50 м».
+    сантиметрах вместо метров иначе прошёл бы как «снег 50 м». Час замера — 0…23
+    по часам локации; без него замер встаёт в начало своих суток (1.10).
+
+    Двух замеров на один час у локации быть не может (1.6): ряд расчёта часовой,
+    и заводить его дважды в одном часу нечем — какой из замеров верен, конфиг не
+    говорит. Это ошибка конфигурации, а не повод молча взять последний (P7).
     """
     if section.get("measurements") is None:
         return ()
     spot = f"{where}.measurements"
     items: list[Measurement] = []
+    seen: dict[tuple[date, int], int] = {}
     for index, raw in enumerate(_sequence(section["measurements"], spot)):
         item_where = f"{spot}[{index}]"
         item = _mapping(raw, item_where)
         _check_keys(item, _MEASUREMENT_KEYS, item_where)
         ice_measured = item.get("ice_thickness_m") is not None
-        items.append(
-            Measurement(
-                date=_date_field(item, "date", item_where, required=True),
-                snow_depth_m=_number_field(
-                    item, "snow_depth_m", item_where, required=True, minimum=0.0, maximum=1.0
-                ),
-                ice_thickness_m=(
-                    None
-                    if not ice_measured
-                    else _number_field(
-                        item, "ice_thickness_m", item_where, exclusive_min=0.0, maximum=3.0
-                    )
-                ),
-            )
+        parsed = Measurement(
+            date=_date_field(item, "date", item_where, required=True),
+            snow_depth_m=_number_field(
+                item, "snow_depth_m", item_where, required=True, minimum=0.0, maximum=1.0
+            ),
+            ice_thickness_m=(
+                None
+                if not ice_measured
+                else _number_field(
+                    item, "ice_thickness_m", item_where, exclusive_min=0.0, maximum=3.0
+                )
+            ),
+            hour=_int_field(item, "hour", item_where, minimum=0, maximum=23),
         )
+        key = (parsed.date, parsed.hour)
+        if key in seen:
+            _fail(
+                item_where,
+                f"замер на {parsed.date.isoformat()} {parsed.hour:02d}:00 уже задан "
+                f"(measurements[{seen[key]}]): час у замера один, и два замера в один "
+                "час ряд не заводят (1.6)",
+            )
+        seen[key] = index
+        items.append(parsed)
     return tuple(items)
 
 
@@ -1220,15 +1260,21 @@ class LocationConfig:
     hazards: tuple[str, ...] = ()
     notes: str | None = None
 
-    def latest_measurement(self, before: date) -> Measurement | None:
-        """Последнее полевое наблюдение строго до даты ``before`` (1.6: «от замера»).
+    def latest_measurement(self, before: datetime) -> Measurement | None:
+        """Последнее полевое наблюдение строго до момента ``before`` (1.6: «от замера»).
+
+        Сравниваются моменты, а не даты: замер, стоящий на начало суток ``before``,
+        не перебивает замер вчерашнего вечера, а замер с часом внутри суток —
+        перебивает (1.10). Моменты считаются по часам локации
+        (``locations[].timezone``, FR-32) — тем же поясом, по которому замер
+        встаёт в ряд расчёта, иначе отбор кандидата и его место в ряду разошлись бы.
 
         Сюда попадает и наблюдение без толщины льда: снег в нём измерен, и слой
         снега задаётся по нему, а лёд берётся из ``initial_state`` или авто-старта
         (1.8.A).
         """
-        earlier = [item for item in self.measurements if item.date < before]
-        return max(earlier, key=lambda item: item.date, default=None)
+        earlier = [item for item in self.measurements if item.moment(self.timezone) < before]
+        return max(earlier, key=lambda item: item.moment(self.timezone), default=None)
 
 
 def _parse_location(

@@ -1,12 +1,13 @@
 """Машинный формат ``json`` (FR-30): отчёт целиком, для веб-этапа и анализа.
 
 Структура повторяет ``md``: шапка прогона (модель, параметры, пороги, целевой
-день), список локаций с паспортом, причинами, величинами и сутками, а также
-дисклеймер FR-38 и источники данных FR-37. Рядом с локациями стоит ``dropped`` —
-локации, по которым прогон не состоялся (FR-35, ICE-83): машинному читателю
-пропажа водоёма так же небезразлична, как человеку. Отличие от ``csv`` — в
-записанных связях: причина исключения приходит вместе с кодом и текстом, а
-сводка источников — списком строк, а не парой столбцов.
+день), список локаций с паспортом, причинами, величинами, хроникой замеров и
+сутками, а также дисклеймер FR-38 и источники данных FR-37. Рядом с локациями
+стоит ``dropped`` — локации, по которым прогон не состоялся (FR-35, ICE-83):
+машинному читателю пропажа водоёма так же небезразлична, как человеку. Отличие
+от ``csv`` — в записанных связях: причина исключения приходит вместе с кодом и
+текстом, замер — флагами и словами о том, что он сделал с расчётом, а сводка
+источников — списком строк, а не парой столбцов.
 
 Атрибуция стоит на верхнем уровне (``sources``) и повторяет сводку человеческих
 форматов: одна строка на источник, точки данных прогона — при ней (ICE-91). В
@@ -28,6 +29,7 @@ from .model import (
     DailyBreakdown,
     DroppedLocation,
     LocationReport,
+    MeasurementRecord,
     ModelCorridor,
     Report,
     iso_moment,
@@ -85,6 +87,13 @@ def _location(item: LocationReport) -> dict[str, Any]:
     ``sources`` отчёта (ICE-91), а точка данных остаётся в ``provider.point``.
     ``forecast_note`` — причина, по которой в окне нет часов прогноза (FR-16):
     это факт локации, и он выгружается, пока прогноза нет.
+    ``measurements`` — хроника полевых замеров по времени (1.6, 1.10): она
+    выгружается целиком, а не только последним замером, потому что по ней видно,
+    чем ряд подтверждён и чего в нём не хватает (P7). ``report_start_utc`` и
+    ``report_end_utc`` — окно отчёта (ICE-77): по нему строится ось суток, и у
+    всех локаций прогона сутки одни (ICE-94), поэтому машинный читатель может
+    выровнять ряды по датам, не собирая их объединение сам. ``None`` — окно не
+    названо (отчёт собран без конвейера), и ось идёт по суткам разбивки.
     """
     entry, meta = item.entry, item.meta
     known = entry.target_time is not None
@@ -116,8 +125,33 @@ def _location(item: LocationReport) -> dict[str, Any]:
         "initial_state": meta.initial_state,
         "forecast_note": "" if item.forecast_from is not None else meta.forecast_attribution,
         "corridor": _corridor(item.corridor),
+        "measurements": [_measurement(record) for record in item.measurements],
+        "report_start_utc": None if item.report_start is None else iso_moment(item.report_start),
+        "report_end_utc": None if item.report_end is None else iso_moment(item.report_end),
         "data": _data(item),
         "daily": [_day(day) for day in item.daily],
+    }
+
+
+def _measurement(record: MeasurementRecord) -> dict[str, Any]:
+    """Полевой замер: момент, что измерено и что из этого взял расчёт (1.6, 1.10).
+
+    Величины выгружаются как измерены: ``ice_thickness_m = null`` — «толщина льда
+    не измерена», а не ноль (P7). ``applied_at_utc = null`` — замер остался вне
+    часов расчёта, и почему именно — сказано в ``effect`` теми же словами, что в
+    ``md`` (FR-30): машинному читателю причина нужна так же, как человеку, а
+    выводить её из флагов значило бы переписать словарь отчёта в другом модуле.
+    """
+    return {
+        "moment_utc": iso_moment(record.moment),
+        "snow_depth_m": record.snow_depth_m,
+        "ice_thickness_m": record.ice_thickness_m,
+        "applied_at_utc": None if record.applied_at is None else iso_moment(record.applied_at),
+        "applied": record.applied,
+        "starts": record.starts,
+        "ice_reset": record.ice_reset,
+        "snow_reset": record.snow_reset,
+        "effect": record.effect_text,
     }
 
 

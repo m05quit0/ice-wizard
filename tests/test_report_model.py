@@ -51,6 +51,7 @@ from icewizard.report import (
     DroppedLocation,
     LocationMeta,
     LocationReport,
+    MeasurementRecord,
     ModelCorridor,
     Report,
     ReportError,
@@ -148,6 +149,13 @@ class _Case:
     provider_id: str = "rp5"
     point: str = POINT
     initial_state: str = INITIAL
+    #: Хроника полевых замеров локации так, как её собирает конвейер (1.6, 1.10):
+    #: отчёт называет все замеры, а не только задавший старт (P7).
+    measurements: tuple[MeasurementRecord, ...] = ()
+    #: Окно отчёта: по нему строится ось суток картинки и столбцов выгрузки
+    #: (ICE-77, ICE-94). ``None`` — окно не названо, и ось идёт непрерывным рядом
+    #: суток разбивки.
+    window: tuple[datetime, datetime] | None = None
 
     def series(self) -> HourlySeries:
         """Ряд локации: часы от :data:`START` с постоянной температурой и снегом."""
@@ -236,7 +244,8 @@ def _report(
 
     ``corridor=True`` добавляет к подробностям ряды пресетов — так же, как это
     делает конвейер (ICE-50); по умолчанию коридора нет, и большинство проверок
-    остаётся про сам отчёт.
+    остаётся про сам отчёт. Хроника замеров и окно отчёта берутся из самой
+    локации проверки: конвейер передаёт их теми же аргументами (1.6, ICE-94).
     """
     inputs = [case.rank_input() for case in cases]
     ranking = rank_locations(inputs, params=params)
@@ -252,6 +261,9 @@ def _report(
             entry=entry,
             forecast_from=item.forecast_from,
             corridor_states=_presets(case) if corridor else None,
+            measurements=case.measurements,
+            report_start=None if case.window is None else case.window[0],
+            report_end=None if case.window is None else case.window[1],
         )
     return build_report(
         generated_at=generated_at,
@@ -1422,3 +1434,152 @@ def test_console_keeps_rating_format_without_corridor() -> None:
     report = _report([_Case()], corridor=True)
     assert report.locations[0].corridor is not None
     assert "Коридор" not in render_console(report)
+
+
+# --- Полевые замеры и ось суток (1.6, 1.10, ICE-94) ---------------------------
+
+
+def _record(
+    *,
+    moment: datetime = START,
+    snow_depth_m: float = 0.03,
+    ice_thickness_m: float | None = 0.11,
+    applied_at: datetime | None = None,
+    starts: bool = False,
+    ice_reset: bool = False,
+    snow_reset: bool = False,
+) -> MeasurementRecord:
+    """Полевой замер для проверок: конвейер собирает такие же по конфигу (1.6, 1.10)."""
+    return MeasurementRecord(
+        moment=moment,
+        snow_depth_m=snow_depth_m,
+        ice_thickness_m=ice_thickness_m,
+        applied_at=applied_at,
+        starts=starts,
+        ice_reset=ice_reset,
+        snow_reset=snow_reset,
+    )
+
+
+def test_measurement_texts_name_values_and_effect() -> None:
+    """Замер в отчёте: величины как измерены, след в расчёте — словами (1.6, P7).
+
+    «Лёд не измерен» — не ноль, а именно «не измерен» (P7): измерение толщины
+    требует лунки, и владелец её не всегда пробивает. След замера тоже не может
+    молчать (P7): замер либо завёл ряд, либо вернул лёд к измеренной толщине,
+    либо остался вне часов расчёта.
+    """
+    unmeasured = _record(snow_depth_m=0.04, ice_thickness_m=None)
+    assert unmeasured.values_text == "снег 4.0 см, лёд не измерен"
+    assert unmeasured.applied is False
+    assert "в расчёт не вошёл" in unmeasured.effect_text
+    assert unmeasured.text(MOSCOW).endswith(unmeasured.effect_text)
+
+    starter = _record(applied_at=START, starts=True)
+    assert starter.applied is True
+    assert starter.values_text == "снег 3.0 см, лёд 11.0 см"
+    assert starter.effect_text == "от него заведён расчёт (начало ряда)"
+
+    late = _record(applied_at=START + timedelta(hours=3), ice_reset=True, snow_reset=True)
+    assert "лёд заведён заново от измеренной толщины" in late.effect_text
+    assert "снег заведён по замеру" in late.effect_text
+    assert "в ряду встал с 2025-01-01T03:00:00+00:00" in late.effect_text
+
+    idle = _record(snow_depth_m=0.0, ice_thickness_m=None, applied_at=START)
+    assert "заводить оказалось нечего" in idle.effect_text
+
+
+def test_measurements_appear_in_every_format() -> None:
+    """Хроника замеров выгружается всеми каналами: пунктом, строкой, столбцом, полями (1.6).
+
+    Замеров у локации бывает несколько, и отчёт называет все (P7): по хронике
+    видно, чем ряд подтверждён и чего в нём не хватает. Каждый канал показывает
+    её своим способом, но одними и теми же словами модели (FR-30, P2).
+    """
+    starter = _record(applied_at=START, starts=True)
+    skipped = _record(moment=START + timedelta(days=2), snow_depth_m=0.05, ice_thickness_m=None)
+    report = _report([_Case(measurements=(starter, skipped))])
+    item = report.locations[0]
+    assert item.measurements == (starter, skipped)
+    assert item.measurements_text == "; ".join(
+        record.text(item.meta.timezone) for record in (starter, skipped)
+    )
+
+    console = render_console(report).splitlines()
+    assert "Замеры:" in console
+    assert f"  - Озеро Сенеж: {item.measurements_text}" in console
+
+    markdown = render_markdown(report)
+    for record in (starter, skipped):
+        assert f"- **Замер:** {record.text(item.meta.timezone)}" in markdown
+
+    csv_rows = list(csv.reader(io.StringIO(render_csv(report))))
+    cells = dict(zip(columns(report), csv_rows[1], strict=True))
+    assert cells["measurements"] == item.measurements_text
+
+    payload = json.loads(render_json(report))["locations"][0]
+    assert [row["moment_utc"] for row in payload["measurements"]] == [
+        "2025-01-01T00:00:00+00:00",
+        "2025-01-03T00:00:00+00:00",
+    ]
+    assert payload["measurements"][0]["starts"] is True
+    assert payload["measurements"][0]["applied"] is True
+    assert payload["measurements"][0]["applied_at_utc"] == "2025-01-01T00:00:00+00:00"
+    assert payload["measurements"][1]["ice_thickness_m"] is None
+    assert payload["measurements"][1]["applied"] is False
+    assert "в расчёт не вошёл" in payload["measurements"][1]["effect"]
+
+    # Замеров нет — нет и раздела, и столбца: пустая строка сказала бы «не было» (P7).
+    clean = _single()
+    assert clean.locations[0].measurements == ()
+    assert clean.measurement_lines == ()
+    assert "Замеры:" not in render_console(clean)
+    assert json.loads(render_json(clean))["locations"][0]["measurements"] == []
+
+
+def test_axis_days_cover_the_report_window() -> None:
+    """Ось суток — всё окно отчёта, а не только сутки ряда: у локаций окна она одна (ICE-94).
+
+    Ряд локации короче окна (сутки выпали или ряд начался позже окна, как у старта
+    по замеру): до ICE-94 ось картинки обрывалась на последних сутках разбивки, и
+    графики водоёмов одного прогона шли разной шкалой — сравнивать их по
+    горизонтали было нельзя. Сутки без данных остаются на оси пустыми столбцами
+    (P7). Окно не названо — ось идёт непрерывным рядом суток разбивки.
+    """
+    window = (START, START + timedelta(days=6))
+    full = _report([_Case(window=window)]).locations[0]
+    short = _report([_Case(hours=48, window=window)]).locations[0]
+    assert [row.day for row in short.daily] == [
+        date(2025, 1, 1),
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+    ]
+    assert full.axis_days() == short.axis_days()
+    assert full.axis_days() == tuple(date(2025, 1, day) for day in range(1, 8))
+    assert all_days(_report([_Case(hours=48, window=window)])) == full.axis_days()
+    assert _single().locations[0].axis_days() == tuple(date(2025, 1, day) for day in range(1, 7))
+    # Окно отчёта названо и в ``json``: машинный читатель выравнивает сутки по нему.
+    payload = json.loads(render_json(_report([_Case(window=window)])))["locations"][0]
+    assert payload["report_start_utc"] == "2025-01-01T00:00:00+00:00"
+    assert payload["report_end_utc"] == "2025-01-07T00:00:00+00:00"
+    assert json.loads(render_json(_single()))["locations"][0]["report_start_utc"] is None
+
+
+def test_report_window_must_cover_the_days_of_the_breakdown() -> None:
+    """Сутки разбивки вне окна отчёта — ошибка сборки, а не молчаливая обрезка (ICE-94).
+
+    Ось картинки идёт по окну: сутки за окном сделали бы её длиннее остальных, а
+    молча их отбросить значит потерять найденное (P7) — поэтому сборка падает.
+    """
+    case = _Case()
+    detail = case.rank_input()
+    entry = rank_locations([detail]).entries[0]
+    with pytest.raises(ReportError, match="вне окна отчёта"):
+        build_location_report(
+            case.meta(),
+            series=detail.series,
+            states=detail.states,
+            entry=entry,
+            report_start=START + timedelta(days=2),
+            report_end=START + timedelta(days=5),
+        )

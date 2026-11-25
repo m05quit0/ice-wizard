@@ -123,12 +123,15 @@ def _location(
     corridor: bool = True,
     forecast: bool = True,
     precip: bool = True,
+    window: tuple[datetime, datetime] | None = None,
 ) -> LocationReport:
     """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32).
 
     ``drop`` выбрасывает часы из ряда вовсе (их в ряду нет), ``no_temp`` оставляет
     часы на месте, но без температуры: так приходит хвост живого прогноза, и сутки,
-    состоящие целиком из таких часов, в отчёт не входят (ICE-90).
+    состоящие целиком из таких часов, в отчёт не входят (ICE-90). ``window`` —
+    окно отчёта, по которому строится ось суток (ICE-94); без него ось идёт
+    сутками разбивки, как у отчёта, собранного без конвейера.
     """
     points = [
         _point(index, precip=precip, no_temp=no_temp is not None and index in no_temp)
@@ -185,6 +188,8 @@ def _location(
         thresholds=thresholds,
         forecast_from=forecast_from,
         corridor_states=presets,
+        report_start=None if window is None else window[0],
+        report_end=None if window is None else window[1],
     )
 
 
@@ -589,6 +594,24 @@ def test_tracks_end_together() -> None:
     whole = build_chart(_location())
     assert whole is not None
     assert len(whole.days) == len(chart.days) + 1
+
+
+def test_charts_of_one_window_share_the_axis() -> None:
+    """Ось графика — окно отчёта: у локаций одного прогона столбцы совпадают (ICE-94).
+
+    Ряд короткой локации кончается раньше окна (архив глубже не отдал). До ICE-94
+    её ось обрывалась на последних сутках с данными: картинки водоёмов одного окна
+    шли разной шкалой, и сравнивать их по горизонтали было нельзя. Сутки без
+    данных остаются пустыми столбцами (P7), но место на оси за ними сохраняется.
+    """
+    window = (START, START + timedelta(days=7))
+    whole = build_chart(_location(window=window))
+    part = build_chart(_location(hours=ARCHIVE_HOURS, window=window))
+    assert whole is not None and part is not None
+    assert part.days == whole.days
+    assert len(part.days) == 8  # сутки окна: 01.01…08.01 МСК
+    assert part.width == whole.width
+    assert part.x_right == pytest.approx(whole.x_right)
 
 
 def test_forecast_part_is_shaded_and_seam_is_marked() -> None:

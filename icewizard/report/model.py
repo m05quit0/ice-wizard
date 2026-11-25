@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -53,6 +53,7 @@ __all__ = [
     "DroppedLocation",
     "LocationMeta",
     "LocationReport",
+    "MeasurementRecord",
     "ModelCorridor",
     "Report",
     "ReportError",
@@ -64,6 +65,7 @@ __all__ = [
     "day_columns",
     "iso_moment",
     "moment_pair",
+    "moment_text",
     "number_text",
     "thresholds_line",
 ]
@@ -257,6 +259,90 @@ class ModelCorridor:
 
 
 @dataclass(frozen=True)
+class MeasurementRecord:
+    """Полевой замер в отчёте: момент, что измерено и что из этого взял расчёт (1.6, 1.10).
+
+    Замер — то, что владелец увидел на льду своими глазами, поэтому отчёт называет
+    все замеры локации, а не только тот, что завёл ряд: по списку видно, чем ряд
+    подтверждён и чего в нём не хватает (P7). Момент — тот самый, что задан
+    конфигом вместе с часом: замер стоит в ряду по своему часу, а не по суткам
+    целиком (1.8.A). ``applied_at`` — час ряда, с которого расчёт заведён по
+    этому замеру: замер важнее расчёта, и после него лёд снова идёт своим ходом.
+
+    Величины выгружаются как измерены: ``None`` в :attr:`ice_thickness_m` — «не
+    измерена», а не ноль (P7).
+    """
+
+    moment: datetime
+    """Момент замера в UTC: час, записанный по часам локации (FR-32, 1.6)."""
+
+    snow_depth_m: float
+    """Измеренная толщина снега, м — обязательная часть замера (1.6)."""
+
+    ice_thickness_m: float | None
+    """Измеренная толщина льда, м; ``None`` — не измерена, а не ноль (P7)."""
+
+    applied_at: datetime | None = None
+    """Час ряда, с которого действует замер, UTC; ``None`` — в ряд не встал (P7)."""
+
+    starts: bool = False
+    """Замер завёл ряд: его толщина льда и есть начальное состояние (1.8.A)."""
+
+    ice_reset: bool = False
+    """Замер вернул лёд к измеренной толщине: с его часа расчёт идёт от неё (1.6)."""
+
+    snow_reset: bool = False
+    """Замер завёл слой снега: с его часа снег считается наблюдённым (1.8.E)."""
+
+    @property
+    def applied(self) -> bool:
+        """Вошёл ли замер в ряд расчёта: у не вошедшего нет часа, с которого он действует."""
+        return self.applied_at is not None
+
+    @property
+    def values_text(self) -> str:
+        """Что в замере измерено: ``снег 3.0 см, лёд 8.0 см`` (снег обязателен, 1.6)."""
+        if self.ice_thickness_m is None:
+            return f"снег {cm_text(self.snow_depth_m)}, лёд не измерен"
+        return f"снег {cm_text(self.snow_depth_m)}, лёд {cm_text(self.ice_thickness_m)}"
+
+    @property
+    def effect_text(self) -> str:
+        """Что замер сделал с расчётом (1.6, 1.8.A); пусто — применения нет.
+
+        Молчания здесь быть не может (P7): замер либо завёл ряд, либо заново
+        задал лёд и снег, либо в расчёт не вошёл — и о каждой из этих ветвей
+        отчёт говорит своими словами.
+        """
+        if not self.applied:
+            return "в расчёт не вошёл: этот час вне часов расчёта (P7)"
+        parts: list[str] = []
+        if self.starts:
+            parts.append("от него заведён расчёт (начало ряда)")
+        elif self.ice_reset:
+            parts.append("лёд заведён заново от измеренной толщины")
+        if self.snow_reset:
+            parts.append("снег заведён по замеру")
+        if self.applied_at is not None and self.applied_at != self.moment:
+            parts.append(f"в ряду встал с {iso_moment(self.applied_at)}")
+        if not parts:
+            parts.append("заводить оказалось нечего: лёд не измерен, снег выключен")
+        return ", ".join(parts)
+
+    def text(self, tz_name: str | None = None) -> str:
+        """Строка замера для отчёта: ``2026-11-24 21:00 MSK — снег 3.0 см, лёд 8.0 см; …``.
+
+        Момент показан в местном времени точки (FR-32): час замера записан по
+        часам локации (``locations[].timezone``), и UTC показал бы не то число,
+        что стоит в конфиге. Пояса нет в базе — остаётся UTC, как и в остальных
+        строках отчёта (NFR-5).
+        """
+        line = f"{moment_text(self.moment, tz_name)} — {self.values_text}"
+        effect = self.effect_text
+        return line if not effect else f"{line}; {effect}"
+
+
+@dataclass(frozen=True)
 class DroppedLocation:
     """Локация, по которой прогон не состоялся: строки в отчёте нет, а причина есть (FR-32, FR-35).
 
@@ -325,6 +411,58 @@ class LocationReport:
     В ``md``/``csv``/``json`` его нет: FR-40 задаёт коридор в целевом моменте, а
     суточные границы нужны только картинке, чтобы полоса росла во времени.
     """
+
+    measurements: tuple[MeasurementRecord, ...] = ()
+    """Полевые замеры локации по времени — как хроника (1.6, 1.10).
+
+    Называет их конвейер: он один знает, какие из замеров встали в ряд, а какие
+    остались вне часов расчёта. В ``md``/``json`` они выгружаются все, чтобы по
+    отчёту было видно, чем ряд подтверждён, а не только то, что сказал последний
+    замер (P7).
+    """
+
+    report_start: datetime | None = None
+    """Момент начала окна отчёта, UTC — вместе с горизонтом архива (ICE-77, ICE-94).
+
+    Ось суток картинки идёт по всему окну отчёта, а не по суткам, где нашлись
+    данные: у локации без часов в начале окна сутки остаются пустыми клетками, и
+    картинка не сдвигается вместе с данными. ``None`` — окно не названо, и ось
+    строится по одним суткам разбивки (вызов отчёта без конвейера).
+    """
+
+    report_end: datetime | None = None
+    """Момент конца окна отчёта, UTC — полночь суток после последнего (исключительно)."""
+
+    def axis_days(self) -> tuple[date, ...]:
+        """Сутки пояса локации, по которым строится ось картинки (ICE-90, ICE-94).
+
+        Ось — всё окно отчёта: сутки считаются календарными в поясе локации
+        (:attr:`LocationMeta.timezone`), как и сутки разбивки (FR-32). День без
+        данных остаётся на оси пустым столбцом: по нему ничего не посчитано, и
+        величин у него нет (P7), но и сдвигать ось нельзя — иначе картинки
+        локаций одного окна перестали бы совпадать по горизонтали (ICE-94).
+        Сутки разбивки в ось входят всегда: окно отчёта — то, что просил
+        конвейер, а разбивка — то, что нашлось, и терять найденное нельзя.
+        Окно не названо (отчёт собран не конвейером) — ось идёт непрерывным
+        календарным рядом от первых суток разбивки до последних: сутки,
+        выпавшие из ряда, остаются на оси пустыми, иначе время сжималось бы,
+        а разрыв исчезал (P7).
+        """
+        days = {row.day for row in self.daily}
+        if self.report_start is None or self.report_end is None:
+            if not days:
+                return ()
+            return _days_between(min(days), max(days))
+        zone = local_zone(self.meta.timezone)
+        start = self.report_start.astimezone(zone).date()
+        end = self.report_end.astimezone(zone).date()
+        days.update(_days_between(start, end))
+        return tuple(sorted(days))
+
+    @property
+    def measurements_text(self) -> str:
+        """Замеры одной строкой: ``2026-11-24 21:00 MSK — … ; …`` (1.10); пусто — замеров нет."""
+        return "; ".join(item.text(self.meta.timezone) for item in self.measurements)
 
     @property
     def location_id(self) -> str:
@@ -435,6 +573,21 @@ class Report:
     def dropped_lines(self) -> tuple[str, ...]:
         """Строки «имя (id) — причина» по локациям без данных — в порядке конфигурации (FR-35)."""
         return tuple(item.text for item in self.dropped)
+
+    @property
+    def measurement_lines(self) -> tuple[str, ...]:
+        """Строки «имя: замеры» — все замеры локаций в порядке отчёта (1.6, 1.10).
+
+        Хроника замеров нужна каждому каналу: по ней видно, чем ряд подтверждён
+        и чего в нём не хватает (P7), а не только то, что сказал последний замер.
+        Локацию называет сама строка — замеров без водоёма не бывает, а иначе
+        читателю списка пришлось бы сверять строку с таблицей по порядку.
+        """
+        return tuple(
+            f"{item.name}: {item.measurements_text}"
+            for item in self.locations
+            if item.measurements
+        )
 
     @property
     def step_hours(self) -> float:
@@ -559,6 +712,20 @@ def moment_pair(moment: datetime, tz_name: str | None = None) -> str:
     return f"{base} ({local[0]:%Y-%m-%d %H:%M} {local[1]})"
 
 
+def moment_text(moment: datetime, tz_name: str | None = None) -> str:
+    """Момент в местном времени точки (FR-32): ``2026-11-24 21:00 MSK``.
+
+    Местное время здесь главное, а UTC — нет: час полевого замера записан по
+    часам локации (``locations[].timezone``, 1.6), и UTC показал бы не то число,
+    что стоит в конфиге. Пояса нет в базе — остаётся UTC, как и у
+    :func:`moment_pair`: время не выдумывается (NFR-5, P7).
+    """
+    local = as_local(moment, tz_name)
+    if local is None:
+        return f"{moment:%Y-%m-%d %H:%M} UTC"
+    return f"{local[0]:%Y-%m-%d %H:%M} {local[1]}"
+
+
 def iso_moment(moment: datetime) -> str:
     """Момент машинного формата: ISO-8601 в UTC (``csv``/``json``, FR-30)."""
     return moment.astimezone(timezone.utc).isoformat()
@@ -640,6 +807,13 @@ def _check_dropped(locations: Sequence[LocationReport], dropped: Sequence[Droppe
     both = [item.location_id for item in dropped if item.location_id in rows]
     if both:
         raise ReportError("локации есть и в отчёте, и среди выпавших: " + ", ".join(both))
+
+
+def _days_between(start: date, end: date) -> tuple[date, ...]:
+    """Сутки от ``start`` до ``end`` включительно: ось картинки идёт календарём (1.10)."""
+    if end < start:
+        return ()
+    return tuple(start + timedelta(days=offset) for offset in range((end - start).days + 1))
 
 
 def _hours_by_day(series: HourlySeries, timezone: str) -> dict[date, list[int]]:
@@ -778,6 +952,9 @@ def build_location_report(
     thresholds: RankingThresholds | None = None,
     forecast_from: datetime | None = None,
     corridor_states: Mapping[str, StateSeries] | None = None,
+    measurements: Sequence[MeasurementRecord] = (),
+    report_start: datetime | None = None,
+    report_end: datetime | None = None,
 ) -> LocationReport:
     """Собрать строку отчёта по локации (FR-27, FR-32, FR-37).
 
@@ -786,6 +963,10 @@ def build_location_report(
     ``thresholds`` — пороги самой локации (1.6, ICE-34): по умолчанию глобальные.
     ``corridor_states`` — ряды пресетов по тому же отрезку (ICE-50): коридор
     берётся из них, а не считается здесь, потому что модели считает конвейер.
+    ``measurements`` — полевые замеры локации (1.6, 1.10): их ставил в ряд
+    конвейер, и он же знает, какие из них в ряд вошли. ``report_start``/
+    ``report_end`` — окно отчёта (ICE-77): по нему строится ось суток картинки,
+    и у всех локаций одного окна она получается одной длины (ICE-94).
     """
     if len(series.points) != states.steps:
         raise ReportError(
@@ -794,6 +975,7 @@ def build_location_report(
         )
     daily = _daily_breakdown(series, states, meta.timezone)
     _check_daily_scale(meta, entry, daily)
+    _check_report_window(meta, daily, report_start, report_end)
     return LocationReport(
         entry=entry,
         meta=meta,
@@ -809,7 +991,39 @@ def build_location_report(
         forecast_from=forecast_from,
         corridor=_corridor(meta, states, entry, corridor_states),
         corridor_daily=_daily_corridor(series, meta.timezone, corridor_states),
+        measurements=tuple(measurements),
+        report_start=report_start,
+        report_end=report_end,
     )
+
+
+def _check_report_window(
+    meta: LocationMeta,
+    daily: Sequence[DailyBreakdown],
+    report_start: datetime | None,
+    report_end: datetime | None,
+) -> None:
+    """Сверить сутки разбивки с окном отчёта (ICE-94): ось картинки их покрывает.
+
+    Ось суток картинки идёт по окну отчёта, и одинаковой длины она получается
+    только тогда, когда сутки разбивки в окно укладываются. Разойдись они —
+    у локации объявились бы сутки за окном, и её картинка стала бы шире остальных,
+    а сравнить водоёмы по горизонтали не вышло бы вовсе. Это ошибка сборки, а не
+    повод молча обрезать найденные сутки (P7).
+    """
+    if report_start is None or report_end is None:
+        return
+    zone = local_zone(meta.timezone)
+    first = report_start.astimezone(zone).date()
+    last = report_end.astimezone(zone).date()
+    outside = [row.day for row in daily if not first <= row.day <= last]
+    if outside:
+        days = ", ".join(day.isoformat() for day in outside)
+        raise ReportError(
+            f"{meta.location_id}: сутки {days} вне окна отчёта "
+            f"{first.isoformat()}…{(last - timedelta(days=1)).isoformat()}: ось картинки "
+            "обязана покрывать разбивку (ICE-94)"
+        )
 
 
 def _check_daily_scale(

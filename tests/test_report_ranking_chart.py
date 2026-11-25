@@ -172,14 +172,19 @@ def _meta(item: RankingInput) -> LocationMeta:
 
 
 def _report(
-    cases: Sequence[_Case], *, generated_at: datetime = GENERATED
+    cases: Sequence[_Case],
+    *,
+    generated_at: datetime = GENERATED,
+    window: tuple[datetime, datetime] | None = None,
 ) -> Report:
     """Отчёт целиком: ранжирование, карточки локаций и сборка (шаги 6 и 7, FR-26).
 
     Порог покрытия снижен намеренно: у локации с пропущенными сутками покрытие
     ниже умолчания, а проверке нужна её строка и её место, а не причина
     исключения. Само ранжирование — то же, что в конвейере (ICE-42): подменять
-    порядок выдуманным значило бы проверять не ту картинку.
+    порядок выдуманным значило бы проверять не ту картинку. ``window`` — окно
+    отчёта, по которому строится ось суток (ICE-94): столбцы картинки берутся из
+    него, а не из суток с данными.
     """
     inputs = [_location(case) for case in cases]
     ranking = rank_locations(inputs, params=RankingParams(min_coverage=0.5))
@@ -192,6 +197,8 @@ def _report(
             entry=entry,
             thresholds=by_id[entry.location_id].thresholds,
             forecast_from=by_id[entry.location_id].forecast_from,
+            report_start=None if window is None else window[0],
+            report_end=None if window is None else window[1],
         )
         for entry in ranking.entries
     }
@@ -531,6 +538,23 @@ def test_days_after_the_run_are_carried_to_the_edge() -> None:
     assert row.is_carried(last) and row.is_carried(last - 1)
     assert row.ice_m[last] == row.ice_m[chart.days.index(DAY_5)]
     assert chart.place_line(row)[-1][0] == pytest.approx(chart.day_center(last))
+
+
+def test_axis_covers_the_report_window() -> None:
+    """Столбцы картинки мест — всё окно отчёта: короткий ряд их не сжимает (ICE-94).
+
+    Окно длиннее самого длинного ряда в отчёте. До ICE-94 столбцы кончались на
+    последних сутках с данными, и у водоёмов одного прогона была разная шкала
+    времени: места в клетках одних суток стояли под разными датами. Сутки за
+    концом ряда берут величину предыдущих (Q19), но место на оси за ними есть.
+    """
+    window = (START, START + timedelta(days=8))
+    chart = _chart(_report(_cases(), window=window))
+    assert chart.days[0] == date(2025, 1, 1)
+    assert chart.days[-1] == date(2025, 1, 9)
+    last = len(chart.days) - 1
+    row = _row(chart, "krivoe")
+    assert row.is_carried(last) and row.place[last] is not None
 
 
 def test_header_names_days_and_marks_the_run() -> None:

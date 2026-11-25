@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from math import acos, ceil, cos, floor, log10, pi, radians, sin
 from typing import TypeVar
 
@@ -337,11 +337,16 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
     суткам (``item.corridor_daily``): вёрстка ничего не пересчитывает, только
     раскладывает по шкалам (P2). Суток нет — картинки нет: пустая ось с
     подписями врала бы, что все величины нулевые (P7).
+
+    Ось суток — всё окно отчёта (:meth:`~icewizard.report.model.LocationReport.axis_days`,
+    ICE-94), а не одни сутки разбивки: у локации, чей ряд начался позже окна,
+    слева остаются пустые столбцы, зато графики всех водоёмов прогона идут одной
+    шкалой, и водоёмы сравниваются по вертикали клеток, а не по числу суток.
     """
     if not item.daily:
         return None
     rows = {row.day: row for row in item.daily}
-    days = _axis_days(item.daily)
+    days = item.axis_days()
     width_of_day = _day_width(len(days))
     scene = _Scene(days, width_of_day, float(MARGIN_LEFT), rows)
     width = int(round(scene.x_right + MARGIN_RIGHT))
@@ -971,17 +976,6 @@ def _forecast_x(item: LocationReport, scene: _Scene) -> float | None:
     midnight = datetime.combine(local.date(), time.min, tzinfo=zone)
     share = (local - midnight).total_seconds() / 86400.0
     return scene.x(scene.days.index(local.date())) + share * scene.day_width
-
-
-def _axis_days(rows: Sequence[DailyBreakdown]) -> tuple[date, ...]:
-    """Сутки оси: непрерывный календарный ряд от первых до последних суток отчёта.
-
-    Пропущенные сутки остаются на оси. Если рисовать только те сутки, что есть в
-    отчёте, время на картинке сжималось бы, а разрыв исчезал: линия шла бы через
-    дыру, как будто её и не было (P7). Здесь же у пропуска просто нет величин.
-    """
-    first, last = rows[0].day, rows[-1].day
-    return tuple(first + timedelta(days=offset) for offset in range((last - first).days + 1))
 
 
 def _corridor_values(

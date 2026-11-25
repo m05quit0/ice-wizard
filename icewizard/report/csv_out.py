@@ -9,7 +9,9 @@
 конце файла, как в остальных форматах (ICE-91): таблицу читают построчно, и
 строка обязана быть самодостаточной — сводка в конце сломала бы разбор, ради
 которого файл и делается. Точка данных при этом не повторяется: она и так стоит
-своим столбцом (FR-03).
+своим столбцом (FR-03). По той же причине хроника замеров идёт своим столбцом
+(1.6, 1.10): замеров у локации может быть несколько, и собранные в одну ячейку
+«момент — что измерено; что из этого взял расчёт», они читаются построчно.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ BASE_COLUMNS: tuple[str, ...] = (
     "provider_type",
     "point",
     "initial_state",
+    "measurements",
     "target_time_utc",
     "forecast_from_utc",
     "h_ice_m",
@@ -57,14 +60,16 @@ BASE_COLUMNS: tuple[str, ...] = (
 
 
 def all_days(report: Report) -> tuple[date, ...]:
-    """Сутки, попавшие хоть в одну строку отчёта, по возрастанию (устойчиво, NFR-8).
+    """Сутки столбцов ``h_ice_*``: оси локаций, по возрастанию (устойчиво, NFR-8).
 
-    Берутся сутки разбивки отчёта — всё окно (архив и прогноз), а не только
-    целевое окно: столбцы ``h_ice_*`` обязаны покрывать те же сутки, что таблица
-    ``md`` и график (ICE-73). Не путать с :func:`icewizard.report.model.day_columns`:
-    тот выбирает, какие сутки показать человеку в консольной таблице.
+    Берётся ось каждой локации (:meth:`~icewizard.report.model.LocationReport.axis_days`) —
+    всё окно отчёта вместе с сутками, в которых данных не нашлось: столбцы
+    ``h_ice_*`` обязаны покрывать те же сутки, что таблица ``md`` и график, ось
+    которого тоже строится по окну (ICE-73, ICE-94), иначе выгрузка и картинка
+    разошлись бы. Не путать с :func:`icewizard.report.model.day_columns`: тот
+    выбирает, какие сутки показать человеку в консольной таблице.
     """
-    days = {row.day for item in report.locations for row in item.daily}
+    days = {day for item in report.locations for day in item.axis_days()}
     return tuple(sorted(days))
 
 
@@ -101,6 +106,7 @@ def row_for(item: LocationReport, days: Iterable[date]) -> tuple[str, ...]:
         meta.provider_type,
         meta.point,
         meta.initial_state,
+        item.measurements_text,
         iso_moment(entry.target_time) if entry.target_time is not None else "",
         iso_moment(item.forecast_from) if item.forecast_from is not None else "",
         number_text(entry.h_ice_m) if known else "",

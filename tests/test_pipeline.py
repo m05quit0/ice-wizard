@@ -37,7 +37,15 @@ from icewizard.providers.base import (
     WeatherProvider,
     hour_key,
 )
-from icewizard.report import CORRIDOR_NOTE, DASH, Report, build_ranking_chart, render
+from icewizard.report import (
+    CORRIDOR_NOTE,
+    DASH,
+    Report,
+    build_chart,
+    build_ranking_chart,
+    render,
+)
+from icewizard.report.csv_out import all_days
 
 UTC = timezone.utc
 #: Момент прогона в проверках: позже даты замера примера конфига (2024-12-01).
@@ -379,6 +387,44 @@ def test_report_horizon_shows_archive_before_the_window() -> None:
     assert chart is not None
     assert chart.days[0] == date(2025, 1, 7)
     assert chart.days[chart.anchor_index] == date(2025, 1, 10)
+
+
+def test_chart_axis_covers_the_report_window() -> None:
+    """Ось суток — окно отчёта: замер внутри окна не сдвигает столбцы (ICE-94).
+
+    Ряд локации заводится часом замера (1.8.A), поэтому первые сутки окна
+    остаются без часов вовсе, и в разбивке их нет (ICE-90). До ICE-94 ось картинки
+    шла от первых суток разбивки: у этой локации она была короче окна, и её график
+    сдвинулся бы относительно графиков остальных водоёмов прогона. Сутки без
+    данных остаются пустыми столбцами (P7), а сутки оси у всех локаций одни.
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2025-01-11", "ice_thickness_m": 0.08}
+    config = _config(data)
+    now = datetime(2025, 1, 12, 9, 30, tzinfo=UTC)
+    provider = _StubProvider(now=now)
+    outcome = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(now=now, start_date=date(2025, 1, 10)),
+        provider_factory=_factory({"senezh": provider}),
+        clock=_clock(now),
+    )
+    run = outcome.runs[0]
+    row = run.report
+    assert row.first_utc == datetime(2025, 1, 11, tzinfo=UTC)  # 11.01 03:00 МСК
+    assert row.daily[0].day == date(2025, 1, 11)  # суток 10.01 в разбивке нет
+    assert row.report_start == _settings(now=now, start_date=date(2025, 1, 10)).report_start
+    assert row.report_end == _settings(now=now, start_date=date(2025, 1, 10)).window_end
+    # Ось картинок и столбцы выгрузки покрывают всё окно: 10.01…13.01 пояса локации.
+    assert row.axis_days() == tuple(date(2025, 1, day) for day in range(10, 14))
+    chart = build_chart(row)
+    assert chart is not None
+    assert chart.days == row.axis_days()
+    assert all_days(_report(outcome)) == row.axis_days()
+    ranking = build_ranking_chart(_report(outcome))
+    assert ranking is not None
+    assert ranking.days[0] == date(2025, 1, 10)
 
 
 def test_history_run_keeps_the_period_the_human_chose() -> None:
@@ -790,12 +836,18 @@ def test_measurement_wins_over_configured_state() -> None:
         provider_factory=_factory({"senezh": provider}),
         clock=_clock(NOW),
     ).runs[0]
-    assert provider.calls[0][2] == datetime(2024, 12, 20, tzinfo=UTC)
-    assert run.state_start == datetime(2024, 12, 20, tzinfo=UTC)
-    assert "замер 2024-12-20" in run.initial_note
+    assert provider.calls[0][2] == datetime(2024, 12, 19, 21, tzinfo=UTC)  # 20.12 00:00 MSK
+    assert run.state_start == datetime(2024, 12, 19, 21, tzinfo=UTC)
+    assert "замер 2024-12-20 00:00 MSK" in run.initial_note
     assert "лёд 11.0 см" in run.initial_note
     assert "снег 3.0 см" in run.initial_note
     assert run.start_estimated is False
+    # Хроника замеров в отчёте: замер-старт завёл ряд, а замер января остался вне окна.
+    assert run.report.measurements[0].starts is True
+    assert run.report.measurements[0].applied_at == datetime(2024, 12, 19, 21, tzinfo=UTC)
+    assert run.report.measurements[1].applied is False
+    assert "2025-01-20 00:00 MSK — снег 5.0 см, лёд 25.0 см" in run.report.measurements_text
+    assert "в расчёт не вошёл" in run.report.measurements_text
 
 
 def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
@@ -821,9 +873,9 @@ def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
     ).runs[0]
     assert provider.calls[0][2] == datetime(2024, 10, 15, tzinfo=UTC)
     assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
-    assert "замер 2024-12-20: снег 3.0 см, толщина льда не измерена" in run.initial_note
+    assert "замер 2024-12-20 00:00 MSK: снег 3.0 см, толщина льда не измерена" in run.initial_note
     assert "авто: поиск ледостава" in run.initial_note
-    assert "снег наблюдения" not in run.initial_note  # слой встал на свои сутки — молча
+    assert "снег наблюдения" not in run.initial_note  # слой встал на свой час — молча
     # Масса 0.03 м × 300 кг/м³ (наблюдённая плотность, 1.8.E п.3).
     assert run.states.m_snow_kg_m2 == pytest.approx(9.0)
     assert run.states.h_snow_m < 0.03
@@ -847,7 +899,7 @@ def test_observation_without_thickness_keeps_configured_start() -> None:
     ).runs[0]
     assert provider.calls[0][2] == datetime(2024, 12, 1, tzinfo=UTC)
     assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
-    assert "замер 2024-12-20: снег 5.0 см, толщина льда не измерена" in run.initial_note
+    assert "замер 2024-12-20 00:00 MSK: снег 5.0 см, толщина льда не измерена" in run.initial_note
     assert "начальное состояние из конфига: лёд 8.0 см" in run.initial_note
     assert run.states.m_snow_kg_m2 == pytest.approx(15.0)
     assert run.start_estimated is False  # лёд из конфига, как и без наблюдения
@@ -868,7 +920,7 @@ def test_observation_before_modelled_onset_does_not_hold() -> None:
         clock=_clock(NOW),
     ).runs[0]
     assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
-    assert "снег наблюдения 2024-11-01 не удержался" in run.initial_note
+    assert "снег наблюдения 2024-11-01 00:00 MSK не удержался" in run.initial_note
     assert run.states.m_snow_kg_m2 == pytest.approx(0.0)
 
 

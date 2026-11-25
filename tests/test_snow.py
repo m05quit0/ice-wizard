@@ -23,7 +23,7 @@ from icewizard.snow import (
     SnowCover,
     SnowParams,
 )
-from icewizard.state import SnowSeed, integrate
+from icewizard.state import StateSeed, integrate
 from icewizard.units import SECONDS_PER_HOUR
 
 HOUR = SECONDS_PER_HOUR
@@ -135,19 +135,19 @@ def test_age_for_density_inverts_compaction() -> None:
         cover.age_for_density(DEFAULT_DENSITY_MAX_KG_M3)
 
 
-def _observed_seed(index: int, depth_m: float = 0.05) -> SnowSeed:
+def _observed_seed(index: int, depth_m: float = 0.05) -> StateSeed:
     """Наблюдённый слой для интегратора: тот же перевод, что делает конвейер (1.6)."""
-    return SnowSeed(index=index, column=SnowCover().column_from_depth(depth_m))
+    return StateSeed(index=index, column=SnowCover().column_from_depth(depth_m))
 
 
-def test_snow_seed_replaces_layer_at_its_hour() -> None:
+def test_state_seed_replaces_layer_at_its_hour() -> None:
     """Слой наблюдения встаёт со своего часа и дальше живёт по осадкам (1.6)."""
     series = integrate(
         _hours(48, -10.0, snowfall=0.0),
         model="energy",
         init_state=ICE_10CM,
         snow=SnowParams(),
-        snow_seed=_observed_seed(24),
+        seeds=(_observed_seed(24),),
     )
     assert all(point.m_snow_kg_m2 == pytest.approx(0.0) for point in series.points[:24])
     assert series.points[23].h_snow_m == pytest.approx(0.0)
@@ -156,7 +156,7 @@ def test_snow_seed_replaces_layer_at_its_hour() -> None:
     assert series.h_snow_m < 0.05  # слой уплотнился, масса та же (FR-22)
 
 
-def test_snow_seed_changes_growth_from_its_hour() -> None:
+def test_state_seed_changes_growth_from_its_hour() -> None:
     """До наблюдения лёд растёт как без снега, после — медленнее (1.8.E п.4)."""
     hours = _hours(48, -10.0)
     bare = integrate(hours, model="energy", init_state=ICE_10CM)
@@ -165,31 +165,45 @@ def test_snow_seed_changes_growth_from_its_hour() -> None:
         model="energy",
         init_state=ICE_10CM,
         snow=SnowParams(),
-        snow_seed=_observed_seed(24),
+        seeds=(_observed_seed(24),),
     )
     assert seeded.points[23].h_ice_m == pytest.approx(bare.points[23].h_ice_m)
     assert seeded.h_ice_m < bare.h_ice_m
 
 
-def test_snow_seed_without_ice_does_not_hold() -> None:
+def test_state_seed_without_ice_does_not_hold() -> None:
     """Снега без льда не бывает: без льда наблюдённый слой сходит (1.8.E п.5)."""
     series = integrate(
         _hours(6, -10.0),
         model="energy",
         init_state=IceState(),
         snow=SnowParams(),
-        snow_seed=_observed_seed(0),
+        seeds=(_observed_seed(0),),
     )
     assert series.points[0].h_snow_m == pytest.approx(0.0)
     assert series.m_snow_kg_m2 == pytest.approx(0.0)
 
 
-def test_snow_seed_is_ignored_without_snow_module() -> None:
-    """Без ``snow`` слой не ведётся, и наблюдение его не заводит (совместимость)."""
+def test_state_seed_without_snow_module_is_an_error() -> None:
+    """Без ``snow`` слой не ведётся: зерно с наблюдённым снегом — ошибка, а не молчание (P7)."""
     hours = _hours(6, -10.0)
-    seeded = integrate(hours, model="energy", init_state=ICE_10CM, snow_seed=_observed_seed(0))
-    assert seeded.m_snow_kg_m2 == pytest.approx(0.0)
-    assert seeded.points == integrate(hours, model="energy", init_state=ICE_10CM).points
+    bare = integrate(hours, model="energy", init_state=ICE_10CM)
+    assert bare.m_snow_kg_m2 == pytest.approx(0.0)
+    with pytest.raises(ValueError, match="снег не ведётся"):
+        integrate(hours, model="energy", init_state=ICE_10CM, seeds=(_observed_seed(0),))
+
+
+def test_state_seed_keeps_ice_of_the_measurement() -> None:
+    """Замер с измеренной толщиной возвращает лёд к ней со своего часа (1.6)."""
+    series = integrate(
+        _hours(6, -10.0),
+        model="energy",
+        init_state=IceState(h_ice_m=0.05),
+        seeds=(StateSeed(index=2, h_ice_m=0.2),),
+    )
+    assert series.points[1].h_ice_m < 0.2
+    assert series.points[2].h_ice_m == pytest.approx(0.2, rel=0.01)
+    assert series.end_state.h_ice_m > 0.2  # дальше лёд идёт своим ходом
 
 
 def test_snow_slows_growth_almost_to_a_stop() -> None:

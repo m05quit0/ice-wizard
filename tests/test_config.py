@@ -388,28 +388,52 @@ def test_initial_state_unknown_key() -> None:
 
 
 def test_measurements_and_latest_lookup() -> None:
-    """Из полевых наблюдений берётся последнее строго до даты старта (1.6)."""
-    from datetime import date
+    """Из полевых наблюдений берётся последнее строго до момента старта (1.6, 1.10)."""
+    from datetime import datetime, timezone
 
     data = _example()
     data["locations"][0]["measurements"] = [
-        {"date": "2024-12-20", "snow_depth_m": 0.03, "ice_thickness_m": 0.11},
+        {"date": "2024-12-20", "hour": 22, "snow_depth_m": 0.03, "ice_thickness_m": 0.11},
         {"date": "2024-12-05", "snow_depth_m": 0.0, "ice_thickness_m": 0.09},
         {"date": "2025-01-05", "snow_depth_m": 0.07},  # толщина льда не измерена
     ]
     location = _parse(data).locations[0]
-    latest = location.latest_measurement(date(2025, 1, 1))
-    assert latest is not None
-    assert latest.date.isoformat() == "2024-12-20"
-    assert latest.snow_depth_m == pytest.approx(0.03)
-    assert latest.ice_thickness_m == pytest.approx(0.11)
-    assert location.latest_measurement(date(2024, 12, 1)) is None
+    # Час замера записан по часам локации (Europe/Moscow, UTC+3), поэтому поздний
+    # замер 20.12 22:00 MSK — это 20.12 19:00 UTC, и утренний старт тех же суток
+    # его не видит, а минутой позже — видит (1.10: сравнение по моментам).
+    morning = location.latest_measurement(datetime(2024, 12, 20, 19, 0, tzinfo=timezone.utc))
+    assert morning is not None and morning.date.isoformat() == "2024-12-05"
+    night = location.latest_measurement(datetime(2024, 12, 20, 19, 1, tzinfo=timezone.utc))
+    assert night is not None and night.date.isoformat() == "2024-12-20"
+    # Замеры за стартом в кандидаты не идут, а до всех замеров кандидата нет.
+    later = location.latest_measurement(datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert later is not None and later.date.isoformat() == "2024-12-20"
+    assert later.ice_thickness_m == pytest.approx(0.11)
+    assert location.latest_measurement(datetime(2024, 12, 1, tzinfo=timezone.utc)) is None
     # Ноль снега — тоже наблюдение («снега на льду нет»), а отсутствие толщины
-    # льда — «не измерена», а не ноль (1.6, P7).
+    # льда — «не измерена», а не ноль (1.6, P7). Без часа замер встаёт в начало
+    # своих суток (1.10), и в UTC это вечер предыдущих.
     second = location.measurements[1]
     assert second.snow_depth_m == pytest.approx(0.0)
+    assert second.hour == 0
+    assert second.moment(location.timezone) == datetime(2024, 12, 4, 21, 0, tzinfo=timezone.utc)
     assert location.measurements[2].ice_thickness_m is None
     assert location.measurements[2].snow_depth_m == pytest.approx(0.07)
+
+
+def test_measurement_hour_is_validated_and_unique() -> None:
+    """Час замера — 0…23 по часам локации, и двух замеров на один час быть не может (1.6)."""
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "hour": 24, "snow_depth_m": 0.05}
+    ]
+    _rejects(data, "hour")
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "hour": 9, "snow_depth_m": 0.05},
+        {"date": "2024-12-20", "hour": 9, "snow_depth_m": 0.06},
+    ]
+    _rejects(data, "уже задан")
 
 
 def test_measurement_requires_snow_depth() -> None:
