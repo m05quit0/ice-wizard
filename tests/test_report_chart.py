@@ -33,6 +33,7 @@ from icewizard.report import (
     build_location_report,
     font,
 )
+from icewizard.report import chart as chart_module
 from icewizard.report.chart import (
     CLOUD_FILL,
     CORRIDOR_BAND,
@@ -44,7 +45,6 @@ from icewizard.report.chart import (
     ICE_FILL,
     INK,
     MEASUREMENT,
-    MEASUREMENT_LABEL,
     PRECIP,
     PRECIP_FILL,
     PRECIP_ICON_BAND,
@@ -65,6 +65,12 @@ from icewizard.report.chart import (
     chart_png,
 )
 from icewizard.report.model import cm_value
+from icewizard.report.palette import (
+    CONTRAST_TO_WHITE_MIN,
+    DELTA_E_MIN,
+    contrast_to_white,
+    delta_e,
+)
 from icewizard.report.png import PNG_SIGNATURE, encode_png, read_png
 from icewizard.report.raster import WHITE, Band, Canvas, Line, Polygon, Rect, Text
 from icewizard.snow import SnowParams
@@ -410,8 +416,9 @@ def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
 def test_all_labels_fit_the_stroke_font() -> None:
     """Все подписи картинки покрыты шрифтом: рамки на месте буквы нет (NFR-9).
 
-    Проверяется картинка с замером: у метки своё слово, а в подвале — её расшифровка
-    (ICE-95), и обе подписи обязаны быть в шрифте, а не рамками на месте букв.
+    Проверяется картинка с замером: расшифровка метки (ICE-95) стоит в подвале только у
+    локации с вошедшим замером, и её слова обязаны быть в шрифте, а не рамками на месте
+    букв.
     """
     hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
     chart = build_chart(_location(measurements=(_measurement(hour),)), model="energy")
@@ -644,12 +651,14 @@ def _measurement(hour: datetime, *, applied: bool = True) -> MeasurementRecord:
     )
 
 
-def test_measurement_mark_stands_on_its_hour_and_is_explained() -> None:
-    """Час замера отмечен вертикалью через дорожки, подписан и объяснён (1.6, ICE-95).
+def test_measurement_mark_stands_on_its_hour_without_a_word() -> None:
+    """Час замера отмечен вертикалью через дорожки — и только ею (1.6, ICE-95).
 
     Метка стоит на часе ряда, с которого действует замер: там расчёт переходит с
     расчётной толщины на измеренную, и на дорожке льда это излом. Место метки — сутки
-    и доля суток в поясе водоёма, как у стыка архива и прогноза (FR-32).
+    и доля суток в поясе водоёма, как у стыка архива и прогноза (FR-32). Подписи у
+    метки нет (владелец, 2026-11-25): слова «ЗАМЕР» на картинке не искать, а что за
+    линия идёт через все дорожки, сказано в подвале.
     """
     hour = START + timedelta(hours=ARCHIVE_HOURS + 9)  # 09:00 UTC = 12:00 МСК
     chart = build_chart(_location(measurements=(_measurement(hour),)))
@@ -665,27 +674,56 @@ def test_measurement_mark_stands_on_its_hour_and_is_explained() -> None:
     assert marks[0].x0 == pytest.approx(chart.x_of(2) + chart.day_width / 2)
     assert marks[0].y0 == pytest.approx(chart.tracks[0].plot_top)
     assert marks[0].y1 == pytest.approx(chart.tracks[-1].bottom)
-    assert MEASUREMENT_LABEL in chart.labels
-    assert "МЕТКА ЗАМЕРА" in " ".join(chart.footer)
+    assert "ЗАМЕР" not in chart.labels  # подписи-слова у метки нет
+    assert "ЗЕЛЁНАЯ ВЕРТИКАЛЬ — ЧАС ПОЛЕВОГО ЗАМЕРА" in " ".join(chart.footer)
 
 
-def test_close_measurements_keep_marks_but_drop_the_twin_label() -> None:
-    """У замеров рядом — обе вертикали, а слово одно: тесная подпись пропущена (ICE-95).
+def test_measurement_mark_carries_no_word() -> None:
+    """Метка замера — одна вертикаль: ни подписи, ни слова в чернилах метки (ICE-95).
 
-    Подписи, слипшиеся в одно чужое слово, читались бы как новая величина (P1), а
-    смысл метки держат вертикаль, подвал и строка отчёта, поэтому лишний повтор
-    пропускается — но только подпись: сами метки рисуются обе (P7).
+    Владелец попросил не подписывать отсечку замера (2026-11-25): слово у вертикали
+    стояло поверх подписей дат и порогов и говорило лишь «здесь замер» — то, что видно
+    и по самой линии. Смысл метки держит подвал, а её место читают по оси дат, поэтому
+    картинка с замером не несёт ни одной подписи его цвета, а расшифровка появляется
+    тогда же, когда и метка. Вертикалей столько, сколько замеров вошло в ряд: два
+    замера в один час — две метки (P7).
     """
-    first = START + timedelta(hours=ARCHIVE_HOURS + 9)
-    chart = build_chart(_location(measurements=(_measurement(first), _measurement(first))))
-    assert chart is not None
+    hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
+    plain = build_chart(_location())
+    marked = build_chart(_location(measurements=(_measurement(hour), _measurement(hour))))
+    assert plain is not None and marked is not None
+    assert "ЗЕЛЁНАЯ ВЕРТИКАЛЬ" not in " ".join(plain.footer)
+    assert "ЗЕЛЁНАЯ ВЕРТИКАЛЬ" in " ".join(marked.footer)
     marks = [
         prim
-        for prim in chart.primitives
+        for prim in marked.primitives
         if isinstance(prim, Line) and prim.color == MEASUREMENT and prim.dash
     ]
     assert len(marks) == 2
-    assert [text for text in chart.labels if text == MEASUREMENT_LABEL] == [MEASUREMENT_LABEL]
+    assert not [
+        prim for prim in marked.primitives if isinstance(prim, Text) and prim.color == MEASUREMENT
+    ]
+    assert "ЗАМЕР" not in marked.labels  # слова у метки нет и на картинке с двумя замерами
+
+
+def test_measurement_ink_is_distinguishable_from_every_chart_color() -> None:
+    """Чернила метки не спорят ни с одним цветом графика и видны на белом листе (ICE-87).
+
+    Метка пересекает все дорожки, поэтому её цвет обязан отличаться и от цвета величины,
+    и от цвета порога, и от подложек: чернила, слипшиеся с чужим цветом, читались бы как
+    часть дорожки (P1). Мерит это палитра отчёта — расхождение в CIELAB не меньше
+    :data:`~icewizard.report.palette.DELTA_E_MIN` и контраст к белому листу не меньше
+    :data:`~icewizard.report.palette.CONTRAST_TO_WHITE_MIN`, — а не глаз. Цвета берутся у
+    самой вёрстки: у нового цвета на дорожке эта проверка и остаётся.
+    """
+    inks = {
+        name: value
+        for name, value in vars(chart_module).items()
+        if name.isupper() and isinstance(value, tuple) and len(value) == 3 and name != "MEASUREMENT"
+    }
+    worst, partner = min((delta_e(MEASUREMENT, value), name) for name, value in inks.items())
+    assert worst >= DELTA_E_MIN, f"метка сливается с {partner}: ΔE {worst:.1f}"
+    assert contrast_to_white(MEASUREMENT) >= CONTRAST_TO_WHITE_MIN
 
 
 def test_measurement_out_of_row_leaves_no_mark() -> None:
@@ -701,8 +739,8 @@ def test_measurement_out_of_row_leaves_no_mark() -> None:
     assert not [
         prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == MEASUREMENT
     ]
-    assert MEASUREMENT_LABEL not in chart.labels
-    assert "МЕТКА ЗАМЕРА" not in " ".join(chart.footer)
+    assert "ЗАМЕР" not in " ".join(chart.labels)
+    assert "ЗЕЛЁНАЯ ВЕРТИКАЛЬ" not in " ".join(chart.footer)
 
 
 def test_forecast_part_is_shaded_and_seam_is_marked() -> None:
