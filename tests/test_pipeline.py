@@ -891,6 +891,49 @@ def test_calculated_hours_stay_before_measurement_hour() -> None:
     assert run.states.points[index - 1].h_ice_m > 0.11
 
 
+def test_measurement_without_ice_zeroes_ice_and_seeds_slush() -> None:
+    """Замер «льда нет» обнуляет лёд и заводит снежуру: под снегом вода, а не лёд (1.6, 1.8.E п.9).
+
+    Ряд здесь заведён конфигом раньше замера, поэтому замер — не старт, а возврат
+    льда к измеренному: с его часа лёд обнулён по наблюдению, а снег замера встал не
+    на лёд, а в воду — снежурой (п.9). Она не сходит и не копится: часть её к тому же
+    часу уходит в лёд, поэтому одной проверки «льда нет» мало — отчёт говорит, куда
+    делся снег (P7), а толщина льда видна в ряду.
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "ice_thickness_m": 0.08}
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "hour": 9, "snow_depth_m": 0.04, "ice_thickness_m": 0.0}
+    ]
+    config = _config(data)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(report_history_days=25),  # окно отчёта заходит за замер (ICE-77)
+        provider_factory=_factory({"senezh": _StubProvider()}),
+        clock=_clock(NOW),
+    ).runs[0]
+    hour = datetime(2024, 12, 20, 6, tzinfo=UTC)  # 09:00 MSK
+    index = next(i for i, point in enumerate(run.series.points) if point.time_utc == hour)
+    assert run.report.measurements[0].ice_reset is True
+    assert run.report.measurements[0].starts is False
+    assert run.report.measurements[0].values_text == "льда нет, снежура 4.0 см"
+    assert "лёд обнулён по замеру" in run.report.measurements_text
+    assert "льда нет, снег лёг в воду (1.8.E п.9)" in run.report.measurements_text
+    assert "замер 2024-12-20 09:00 MSK (льда нет, снежура 4.0 см)" in run.initial_note
+    assert "расчёт до него идёт своим ходом" in run.initial_note
+    # Час до замера — расчёт (08:00 MSK), сам час начинает счёт с обнулённого льда.
+    assert run.states.points[index - 1].h_ice_m > 0.08
+    assert run.states.points[index].h_ice_m < 0.02
+    # Снег замера не сошёл: 4 см × 300 кг/м³ (плотность наблюдения) — 12 кг/м², и часть
+    # их уже в лёд: снежура домёрзла (п.9), поэтому слой снега стал меньше своей массы.
+    applied = run.states.points[index]
+    assert applied.slush is True
+    assert applied.m_water_kg_m2 > 0.0
+    assert 0.0 < applied.m_snow_kg_m2 < 0.04 * 300.0
+    assert run.states.slush_hours > 0
+
+
 def test_measurement_starts_row_when_configured_state_is_later() -> None:
     """Позже наблюдения заводить расчёт нечем: ряд начинается с замера (1.8.A).
 
@@ -972,12 +1015,27 @@ def test_observation_without_thickness_keeps_configured_start() -> None:
     assert run.start_estimated is False  # лёд из конфига, как и без наблюдения
 
 
-def test_observation_before_modelled_onset_does_not_hold() -> None:
-    """Наблюдение раньше ледостава по модели: слой не удерживается, и это сказано (1.8.E п.5)."""
+@pytest.mark.parametrize(
+    ("slush", "verdict"),
+    [
+        (True, "снег наблюдения 2024-11-01 00:00 MSK применён с 2024-11-04 03:00 MSK"),
+        (False, "снег наблюдения 2024-11-01 00:00 MSK не удержался"),
+    ],
+    ids=["снежура", "без-снежуры"],
+)
+def test_observation_before_modelled_onset_says_its_verdict(slush: bool, verdict: str) -> None:
+    """Замер раньше ледостава: ряд начинается с ледостава, судьба снега названа (1.8.E п.5, п.9).
+
+    Раньше ледостава ряд заводить нечем (1.8.A), поэтому наблюдённый снег встаёт первым
+    часом расчёта — а лёд там уже есть, и слой над водой не сходит: со снежурой он
+    примерзает (п.9), и строка говорит о сдвиге часа замера. Без снежуры (`snow.slush:
+    false`) слой над водой не держится вовсе (п.5) — тоже сказано, а не умолчано.
+    """
     data = _data()
     data["locations"][0]["initial_state"] = "auto"
     data["onset"]["strategy"] = "air_temp_negative"
     data["locations"][0]["measurements"] = [{"date": "2024-11-01", "snow_depth_m": 0.04}]
+    data["snow"]["slush"] = slush
     config = _config(data)
     run = run_pipeline(
         config,
@@ -987,7 +1045,7 @@ def test_observation_before_modelled_onset_does_not_hold() -> None:
         clock=_clock(NOW),
     ).runs[0]
     assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
-    assert "снег наблюдения 2024-11-01 00:00 MSK не удержался" in run.initial_note
+    assert verdict in run.initial_note
     assert run.states.m_snow_kg_m2 == pytest.approx(0.0)
 
 

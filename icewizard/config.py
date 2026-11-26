@@ -55,10 +55,11 @@ from .snow import (
     DEFAULT_MAX_DEPTH_M,
     DEFAULT_OBSERVED_DENSITY_KG_M3,
     DEFAULT_RAIN_SNOW_THRESHOLD_C,
+    DEFAULT_SLUSH_DENSITY_KG_M3,
     SNOW_CUTOFFS,
     SnowParams,
 )
-from .units import SECONDS_PER_HOUR
+from .units import RHO_W_KG_M3, SECONDS_PER_HOUR
 
 #: Версия схемы конфигурации (ключ ``version``).
 CONFIG_VERSION = 1
@@ -467,6 +468,8 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "density_max_kg_m3",
         "compaction_tau_h",
         "observed_density_kg_m3",
+        "slush",
+        "slush_density_kg_m3",
         "rain_snow_threshold_c",
         "max_depth_m",
         "cutoff",
@@ -476,7 +479,7 @@ _SNOW_KEYS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class SnowConfig:
-    """Раздел ``snow``: плотности, уплотнение, порог «дождь/снег», отсечка (1.8.E).
+    """Раздел ``snow``: плотности, уплотнение, снежура, отсечка (1.8.E).
 
     Значения по умолчанию берутся из :mod:`icewizard.snow` — у физики снега и у
     схемы конфигурации один источник чисел (как у ``melt`` и ``onset``).
@@ -488,6 +491,12 @@ class SnowConfig:
     compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
     observed_density_kg_m3: float = DEFAULT_OBSERVED_DENSITY_KG_M3
     """Плотность слоя из полевого замера снега, кг/м³ (1.6, ``[!]`` — Q20)."""
+
+    slush: bool = True
+    """Вести снежуру — снег, пропитанный водой, и его замерзание в лёд (1.8.E п.9)."""
+
+    slush_density_kg_m3: float = DEFAULT_SLUSH_DENSITY_KG_M3
+    """Плотность пропитанного водой слоя, кг/м³ (1.8.E п.9, ``[!]`` — Q20)."""
 
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
@@ -505,6 +514,8 @@ class SnowConfig:
             density_max_kg_m3=self.density_max_kg_m3,
             compaction_tau_h=self.compaction_tau_h,
             observed_density_kg_m3=self.observed_density_kg_m3,
+            slush=self.slush,
+            slush_density_kg_m3=self.slush_density_kg_m3,
             rain_snow_threshold_c=self.rain_snow_threshold_c,
             max_depth_m=self.max_depth_m,
             cutoff=self.cutoff,
@@ -544,6 +555,21 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
             f" плотностью {density_new:g} кг/м³ закон уплотнения уже даёт, а предел"
             f" {density_max:g} кг/м³ им не достигается (1.8.E п.2)",
         )
+    slush_density = _number_field(
+        section,
+        "slush_density_kg_m3",
+        where,
+        DEFAULT_SLUSH_DENSITY_KG_M3,
+        exclusive_min=0.0,
+    )
+    if not density_max <= slush_density < RHO_W_KG_M3:
+        _fail(
+            f"{where}.slush_density_kg_m3",
+            f"плотность снежуры ({slush_density:g} кг/м³) должна быть в диапазоне"
+            f" [{density_max:g}, {RHO_W_KG_M3:g}) кг/м³: сухой слой уплотняется до"
+            f" {density_max:g} кг/м³ и воду берёт, только пока легче её, а с плотностью"
+            f" воды вода в порах уже не «в снегу», а вместо него (1.8.E п.9)",
+        )
     return SnowConfig(
         enabled=_bool_field(section, "enabled", where, True),
         density_new_kg_m3=density_new,
@@ -552,6 +578,8 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
             section, "compaction_tau_h", where, DEFAULT_COMPACTION_TAU_H, exclusive_min=0.0
         ),
         observed_density_kg_m3=observed_density,
+        slush=_bool_field(section, "slush", where, True),
+        slush_density_kg_m3=slush_density,
         rain_snow_threshold_c=_number_field(
             section,
             "rain_snow_threshold_c",
@@ -1109,7 +1137,13 @@ LOCATION_KEYS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class InitialState:
-    """Стартовое состояние локации: ``auto``, замер толщины или температура воды (1.6)."""
+    """Стартовое состояние локации: ``auto``, замер толщины или температура воды (1.6).
+
+    Ноль льда стартовым состоянием быть не может: это не «старт», а пустая вода,
+    и её ведёт ``auto``, ищущий ледостав в архиве. Полевой замер — другое дело:
+    там ноль означает, что владелец своими глазами увидел открытую воду под снегом
+    (:class:`Measurement`).
+    """
 
     kind: str = "auto"
     date: date | None = None
@@ -1129,7 +1163,9 @@ class Measurement:
     Наблюдение — это то, что владелец увидел на льду своими глазами, поэтому
     толщина снега в нём **обязательна** (снег на льду измерить можно всегда), а
     толщина льда — **необязательна**: ``None`` означает «не измерена», а не ноль
-    (P7). Снег задаёт слой снега на момент наблюдения (1.8.A), а измеренный лёд —
+    (P7). Замер может сказать и «льда нет» — ``ice_thickness_m: 0``: тогда снег
+    лежит не на льду, а в воде (снежура, 1.8.E п.9), и лёд с этого часа считается
+    нулевым. Снег задаёт слой снега на момент наблюдения (1.8.A), а измеренный лёд —
     толщину ``h0`` и час старта расчёта.
 
     ``hour`` — час замера по часам локации (``locations[].timezone``, FR-32), 0…23;
@@ -1143,6 +1179,8 @@ class Measurement:
     date: date
     snow_depth_m: float
     ice_thickness_m: float | None = None
+    """Толщина льда, м; ``None`` — не измерена, ``0`` — «льда нет» (снежура на воде, 1.8.E п.9)."""
+
     hour: int = 0
 
     def moment(self, tz_name: str | None = None) -> datetime:
@@ -1198,9 +1236,11 @@ def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measure
 
     Толщина снега обязательна (в том числе нулевая — «снега на льду нет»), толщина
     льда необязательна: измерить её удаётся не всегда, и отсутствие измерения не
-    превращается в ноль (P7). Толщины ограничены сверху разумным пределом: замер в
-    сантиметрах вместо метров иначе прошёл бы как «снег 50 м». Час замера — 0…23
-    по часам локации; без него замер встаёт в начало своих суток (1.10).
+    превращается в ноль (P7). Ноль в ``ice_thickness_m`` — это измерение, а не
+    пропуск: «льда нет», и снег такого замера лежит в воде (снежура, 1.8.E п.9).
+    Толщины ограничены сверху разумным пределом: замер в сантиметрах вместо метров
+    иначе прошёл бы как «снег 50 м». Час замера — 0…23 по часам локации; без него
+    замер встаёт в начало своих суток (1.10).
 
     Двух замеров на один час у локации быть не может (1.6): ряд расчёта часовой,
     и заводить его дважды в одном часу нечем — какой из замеров верен, конфиг не
@@ -1224,9 +1264,7 @@ def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measure
             ice_thickness_m=(
                 None
                 if not ice_measured
-                else _number_field(
-                    item, "ice_thickness_m", item_where, exclusive_min=0.0, maximum=3.0
-                )
+                else _number_field(item, "ice_thickness_m", item_where, minimum=0.0, maximum=3.0)
             ),
             hour=_int_field(item, "hour", item_where, minimum=0, maximum=23),
         )

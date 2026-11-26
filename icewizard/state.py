@@ -12,9 +12,11 @@
 
 Снег подключается аргументом ``snow`` (1.8.E). Порядок внутри часа задан
 алгоритмом: до шага модели слой накапливает снег и стареет (плотность растёт,
-толщина и теплоизоляция пересчитываются), после — таяние съедает сначала снег и
+толщина и теплоизоляция пересчитываются), после — намерзание сначала морозит
+снежуру (снег, пропитанный водой, 1.8.E п.9), а таяние сначала съедает снег и
 только остатком утоньшает лёд. Лёд, стаявший до нуля, уносит слой с собой: снега
-без льда не бывает, поэтому над открытой водой он не копится.
+без льда не бывает, поэтому над открытой водой он не копится — там он может
+только пропитаться водой и примерзнуть первым морозом.
 """
 
 from __future__ import annotations
@@ -49,6 +51,12 @@ class StatePoint:
 
     snow_mismatch: bool = False
     """Модель разошлась с измеренной высотой покрова более чем вдвое (1.8.E п.6)."""
+
+    m_water_kg_m2: float = 0.0
+    """Вода в порах слоя — снежура (1.8.E п.9), кг/м²; ``> 0`` — слой пропитан."""
+
+    slush: bool = False
+    """Слой на конец часа был снежурой (1.8.E п.9)."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,16 @@ class StateSeries:
         return sum(1 for point in self.points if point.snow_mismatch)
 
     @property
+    def slush_hours(self) -> int:
+        """Сколько часов слой был пропитан водой — снежурой (1.8.E п.9)."""
+        return sum(1 for point in self.points if point.slush)
+
+    @property
+    def m_water_kg_m2(self) -> float:
+        """Вода в порах слоя в конце ряда, кг/м² (снежура, 1.8.E п.9)."""
+        return self.points[-1].m_water_kg_m2 if self.points else 0.0
+
+    @property
     def end_state(self) -> IceState:
         """Состояние на конец ряда (для продолжения интегрирования)."""
         if not self.points:
@@ -134,6 +152,7 @@ class StateSeries:
             h_ice_m=last.h_ice_m,
             r_snow_m2k_w=last.r_snow_m2k_w,
             m_snow_kg_m2=last.m_snow_kg_m2,
+            m_water_kg_m2=last.m_water_kg_m2,
         )
 
     @property
@@ -165,8 +184,10 @@ class StateSeed:
     на одном месте), начиная с которого действует наблюдение. Составляющие замера
     необязательны каждая по себе: ``h_ice_m`` пусто — толщина льда не измерена,
     и лёд идёт своим ходом (P7: отсутствие измерения не превращается в ноль), а
-    ``column`` пусто — слой снега замером не задаётся. При отсутствии льда слой
-    всё равно сходит — «снега без льда не бывает» (1.8.E п.5).
+    ``column`` пусто — слой снега замером не задаётся. Если лёд замером обнулён
+    (``h_ice_m=0`` — «льда нет, на воде снежура»), слой не сходит: он пропитан
+    водой и примерзает первым морозом (1.8.E п.9); без снежуры (``snow.slush``
+    выключена) слой по-прежнему сходит — «снега без льда не бывает» (1.8.E п.5).
     """
 
     index: int
@@ -184,12 +205,16 @@ def _state_with_snow(
     """Состояние с текущим слоем снега: его массу и сопротивление ведёт модуль снега (1.8.E)."""
     if cover is None:
         return IceState(
-            h_ice_m=h_ice_m, r_snow_m2k_w=state.r_snow_m2k_w, m_snow_kg_m2=state.m_snow_kg_m2
+            h_ice_m=h_ice_m,
+            r_snow_m2k_w=state.r_snow_m2k_w,
+            m_snow_kg_m2=state.m_snow_kg_m2,
+            m_water_kg_m2=state.m_water_kg_m2,
         )
     return IceState(
         h_ice_m=h_ice_m,
         r_snow_m2k_w=cover.r_snow_m2k_w(column),
         m_snow_kg_m2=column.m_snow_kg_m2,
+        m_water_kg_m2=column.m_water_kg_m2,
     )
 
 
@@ -231,6 +256,8 @@ def _point(
         growing=growing,
         snow_uncertain=uncertain,
         snow_mismatch=mismatch,
+        m_water_kg_m2=column.m_water_kg_m2,
+        slush=column.is_wet,
     )
 
 
@@ -257,23 +284,29 @@ def integrate(
     пользуются сопротивлением ``init_state.r_snow_m2k_w``, как задал вызывающий.
     Со ``snow`` масса и плотность слоя считаются по осадкам и возрасту (1.8.E), а
     ``init_state.m_snow_kg_m2`` задаёт снег на начало ряда — слой считается свежим,
-    потому что возраст слоя в конфиге не хранится. Зерно замера (``seeds``, 1.6)
+    потому что возраст слоя в конфиге не хранится, а ``init_state.m_water_kg_m2`` —
+    уже пропитанный водой слой (снежура, 1.8.E п.9). Зерно замера (``seeds``, 1.6)
     этим не ограничено: оно названо своим часом, задаёт и лёд, и массу с возрастом
     слоя, и заменяет накопленное до него состояние — замер важнее расчёта, а от
     его часа и лёд, и снег снова идут своим ходом.
 
-    Поток ``q_w_m2`` в точке — поток модели через поверхность, а ``dh_ice_m`` —
-    фактическое изменение льда: по 1.8.E таяние сначала съедает снег, и лёд
-    получает только остаток энергии. Пропуски не меняют состояние (в том числе не
-    добавляют снега) и лишь уменьшают :attr:`StateSeries.coverage`; лёд не уходит
-    ниже нуля, а стаявший до нуля уносит снег с собой.
+    Порядок внутри часа: слой накопил снег и пропитался (если утопил лёд), затем
+    шаг модели, затем расход энергии — намерзание морозит снежуру (п.9), таяние
+    съедает снег (п.5). Поток ``q_w_m2`` в точке — поток модели через поверхность,
+    а ``dh_ice_m`` — фактическое изменение льда: кроме остатка энергии после таяния
+    снега туда входит и домёрзшая снежура. Пропуски не меняют состояние (в том
+    числе не добавляют снега) и лишь уменьшают :attr:`StateSeries.coverage`; лёд не
+    уходит ниже нуля, а стаявший до нуля уносит снег с собой.
     """
     active: IceModel = _resolve_model(model)
     if melt is not None:
         active = wrap_with_melt(active, melt)
     cover = SnowCover(snow) if snow is not None and snow.enabled else None
     state = init_state or IceState()
-    column = SnowColumn(m_snow_kg_m2=max(0.0, state.m_snow_kg_m2))
+    column = SnowColumn(
+        m_snow_kg_m2=max(0.0, state.m_snow_kg_m2),
+        m_water_kg_m2=max(0.0, state.m_water_kg_m2),
+    )
     by_index = {seed.index: seed for seed in seeds}
     points: list[StatePoint] = []
     for index, hour in enumerate(forcing):
@@ -291,11 +324,10 @@ def integrate(
         state_before, column_before = state, column
         uncertain = False
         if cover is not None and hour.temp_c is not None:
-            if state.h_ice_m > 0.0:
-                accumulated = cover.accumulate(column, hour, step_seconds)
-                column, uncertain = accumulated.column, accumulated.uncertain
-            else:
-                column = SnowColumn()  # снега без льда не бывает (1.8.E п.5)
+            # Слой ведётся и без льда: снег, утопивший лёд (или лежащий на открытой
+            # воде), становится снежурой, а не сходит (1.8.E п.9).
+            accumulated = cover.accumulate(column, hour, step_seconds, h_ice_m=state.h_ice_m)
+            column, uncertain = accumulated.column, accumulated.uncertain
             state = _state_with_snow(state, h_ice_m=state.h_ice_m, column=column, cover=cover)
         result = active.step(state, hour, step_seconds)
         if result.gap:
@@ -309,6 +341,10 @@ def integrate(
             continue
         dh_ice = result.dh_ice_m
         if cover is not None:
+            # Энергия часа тратится по порядку: снежура мёрзнет первой (п.9), снег тает
+            # первым (п.5), а лёд получает то, что осталось.
+            frozen = cover.freeze(column, dh_ice)
+            column, dh_ice = frozen.column, frozen.dh_ice_m
             melted = cover.melt(column, dh_ice)
             column, dh_ice = melted.column, melted.dh_ice_m
         if state.h_ice_m + dh_ice <= 0.0:

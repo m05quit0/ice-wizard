@@ -506,6 +506,37 @@ def test_daily_breakdown_covers_report_window() -> None:
     assert first.h_ice_m < second.h_ice_m
 
 
+def test_daily_snow_level_takes_its_sign_from_the_layer_state() -> None:
+    """Уровень снега суток берёт знак у состояния слоя: снежура — ниже нуля (ICE-98, P2).
+
+    Знак говорит, где лежит слой, а не как он толст: величина у снега и снежуры одна —
+    толщина по плотности слоя (1.8.E п.9), — и знак ставит состояние суток из расчёта,
+    а не вёрстка (P2). Разбивка и выгрузки печатают толщину как есть: знак — приём
+    картинки, а не величина отчёта.
+    """
+    report = _single(_Case(snow_kg_m2=0.5))
+    item = report.locations[0]
+    slush = [row for row in item.daily if row.slush]
+    assert slush  # в подставленном прогоне снег утопил лёд — такие сутки есть
+    for row in item.daily:
+        assert row.snow_level_m == pytest.approx(-row.h_snow_m if row.slush else row.h_snow_m)
+    # Снежура стоит ниже нуля, а толщина у неё положительна: в отчёт идёт толщина.
+    assert all(row.h_snow_m > 0.0 for row in slush)
+    assert all(row.snow_level_m < 0.0 for row in slush)
+    # Разбивка ``md`` печатает толщину суток, а не уровень: в столбце «Снег, см» знака нет.
+    line = next(
+        line
+        for line in day_table(item.daily).splitlines()
+        if line.startswith(f"| {slush[0].day.isoformat()} ")
+    )
+    cells = [cell.strip() for cell in line.strip("|").split("|")]
+    assert cells[3] == cm_value(slush[0].h_snow_m)
+    # Выгрузка несёт ту же толщину, а не уровень: знак — приём картинки, а не поле отчёта.
+    payload = json.loads(render_json(report))["locations"][0]["daily"]
+    day = next(row for row in payload if row["day"] == slush[0].day.isoformat())
+    assert day["h_snow_m"] == pytest.approx(slush[0].h_snow_m)
+
+
 def test_daily_temperature_keeps_gaps_visible() -> None:
     """Часы без температуры не становятся нулём: сутки считаются по факту, а не по 0 °C (P7)."""
     temps: list[float | None] = (
@@ -1487,6 +1518,28 @@ def test_measurement_texts_name_values_and_effect() -> None:
 
     idle = _record(snow_depth_m=0.0, ice_thickness_m=None, applied_at=START)
     assert "заводить оказалось нечего" in idle.effect_text
+
+
+def test_measurement_without_ice_names_the_slush() -> None:
+    """Замер «льда нет» (``ice_thickness_m: 0``): под снегом вода — снежура (1.6, 1.8.E п.9).
+
+    Ноль льда — измерение, а не пропуск: владелец вышел на водоём и увидел воду под
+    снегом. Такой замер возвращает лёд к нулю, поэтому след в расчёте говорит
+    «лёд обнулён», а не «заведён» (P7), а величины — «льда нет, снежура N см»:
+    словом о воде читателю видно, что лёд был не измерен нулём, а именно отсутствовал.
+    """
+    open_water = _record(snow_depth_m=0.02, ice_thickness_m=0.0, applied_at=START, ice_reset=True)
+    assert open_water.values_text == "льда нет, снежура 2.0 см"
+    assert "лёд обнулён по замеру: льда нет, снег лёг в воду (1.8.E п.9)" in open_water.effect_text
+
+    bare_water = _record(snow_depth_m=0.0, ice_thickness_m=0.0, applied_at=START, ice_reset=True)
+    assert bare_water.values_text == "льда нет, снега нет"
+
+    # Замер «льда нет» вправе завести ряд: заводить его от нуля незачем, но это
+    # единственное наблюдение, и началом ряда он быть не перестаёт (1.8.A).
+    starter = _record(snow_depth_m=0.02, ice_thickness_m=0.0, applied_at=START, starts=True)
+    assert starter.applied is True
+    assert starter.effect_text == "от него заведён расчёт (начало ряда)"
 
 
 def test_measurements_appear_in_every_format() -> None:

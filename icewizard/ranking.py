@@ -371,6 +371,16 @@ class RankingEntry:
 
     m_snow_kg_m2: float = 0.0
     h_snow_m: float = 0.0
+    slush: bool = False
+    """Слой в целевой момент был снежурой — пропитан водой (1.8.E п.9).
+
+    Снежура — снег, утопивший лёд: поры заняты водой, и толщина слоя считается по
+    её плотности (``snow.slush_density_kg_m3``), поэтому одним числом ``h_snow_m``
+    состояние слоя не описывается. Флаг стоит рядом с толщиной потому, что говорит
+    о том же моменте и о том же слое: график рисует такие сутки ниже нуля на
+    дорожке снега, и подпись у её края обязана называть то же, что и линия (P1).
+    """
+
     coverage: float = 0.0
     atdd_c_day: float = 0.0
     """Градусо-сутки оттепели в целевом окне, °C·сут (тай-брейкер FR-26)."""
@@ -726,6 +736,7 @@ def _evaluate(item: RankingInput, params: RankingParams, target: TargetDay) -> R
         h_ice_start_m=points[window_from - 1].h_ice_m if window_from > 0 else None,
         m_snow_kg_m2=point.m_snow_kg_m2,
         h_snow_m=point.h_snow_m,
+        slush=point.slush,
         coverage=coverage,
         atdd_c_day=metrics.atdd_c_day,
         frost_hours=metrics.frost_hours,

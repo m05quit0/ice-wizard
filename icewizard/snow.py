@@ -13,9 +13,15 @@
    (``models.energy.k_snow_w_mk``), вместе с остальными коэффициентами цепи.
 2. **После шага модели** — если поток направлен вниз (таяние), снег тает **первым**
    (1.8.E п.5): в талую воду уходит снег, а лёд утоньшает только остаток энергии.
+   Если поток направлен вверх (мороз), первым мёрзнет **снежура** (п.9): вода в её
+   порах и унесённый ею снег становятся льдом, поэтому снег на тонком льду не
+   отнимает рост, а отдаёт его (``SnowCover.freeze``).
 
 Снег живёт только на льду: над открытой водой он не копится, а лёд, стаявший до
-нуля, уносит слой с собой. Данные о снеге — осадки с типом (``Forcing.precip_type``)
+нуля, уносит слой с собой. Исключение — снежура (п.9): снег, попавший в воду (над
+открытой водой или на слишком тонкий лёд, который он топит), не сходит, а
+пропитывается водой и с первым морозом примерзает к нижнему льду. Данные о снеге —
+осадки с типом (``Forcing.precip_type``)
 плюс температура (FR-20): если типа нет или он не разделён («смешанные», «неизвестно»),
 масса берётся по порогу ``snow.rain_snow_threshold_c`` и помечается флагом
 ``snow_uncertain`` (P7: пропуск температуры массу не домысливает). Измеренная высота
@@ -34,11 +40,11 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .models.base import Forcing, PrecipType
 from .models.energy import K_SNOW_W_MK_DEFAULT
-from .units import RHO_ICE_KG_M3, SECONDS_PER_HOUR
+from .units import RHO_ICE_KG_M3, RHO_W_KG_M3, SECONDS_PER_HOUR
 
 __all__ = [
     "DEFAULT_COMPACTION_TAU_H",
@@ -47,6 +53,8 @@ __all__ = [
     "DEFAULT_MAX_DEPTH_M",
     "DEFAULT_OBSERVED_DENSITY_KG_M3",
     "DEFAULT_RAIN_SNOW_THRESHOLD_C",
+    "DEFAULT_SLUSH_DENSITY_KG_M3",
+    "FLOODING_LOAD_KG_M2_PER_M",
     "SNOW_CUTOFFS",
     "SNOW_DENSITY_REFERENCE_KG_M3",
     "SNOW_MISMATCH_FACTOR",
@@ -94,6 +102,29 @@ DEFAULT_OBSERVED_DENSITY_KG_M3: float = SNOW_DENSITY_REFERENCE_KG_M3
    хранится только толщина). Калибруется вместе с ``k_snow`` (Q9, Q20).
 """
 
+DEFAULT_SLUSH_DENSITY_KG_M3: float = 450.0
+"""Плотность снежуры — слоя снега, пропитанного водой, кг/м³ (1.8.E п.9).
+
+Вода занимает поры слоя, и его плотность растёт примерно в полтора раза против
+сухого снега на льду (300…400 кг/м³, п.2). Отсюда масса воды, которую держит
+слой: ``m_water = m_snow·(ρ_slush/ρ_snow − 1)``.
+
+.. note::
+   ``[!]`` Значение — оценка: замер снежуры даёт разброс от «подтаявший снег»
+   до «вода со снегом». Калибруется вместе с ``observed_density`` и ``k_snow``
+   (Q9, Q20).
+"""
+
+FLOODING_LOAD_KG_M2_PER_M: float = RHO_W_KG_M3 - RHO_ICE_KG_M3
+"""Сколько снега (кг/м²) топит метр льда: ``ρ_w − ρ_ice`` ≈ 83 кг/м² на метр (1.8.E п.9).
+
+Критерий затопления — из плавучести: лёд с плотностью ``ρ_ice`` держит над водой
+``(ρ_w − ρ_ice)·h_ice`` килограммов на квадратный метр, и если снег тяжелее, лёд
+садится, вода выступает на его поверхность, и снег превращается в снежуру.
+Снежное сопротивление этому не мешает: слой снега сам опирается на лёд, а не
+плавает.
+"""
+
 SNOW_MISMATCH_FACTOR: float = 2.0
 """Во сколько раз модель может разойтись с наблюдением, прежде чем поднять флаг (1.8.E п.6)."""
 
@@ -117,6 +148,17 @@ class SnowParams:
     """
 
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
+    slush: bool = True
+    """Вести снежуру: пропитывать водой снег, утопивший лёд, и морозить её в лёд (1.8.E п.9).
+
+    Выключенный (``snow.slush: false``) — прежнее поведение: снег на тонком льду
+    только изолирует, а над открытой водой не держится вовсе. Нужен для сверки
+    двух картин и для отладки, как ``melt.model: none``.
+    """
+
+    slush_density_kg_m3: float = DEFAULT_SLUSH_DENSITY_KG_M3
+    """Плотность пропитанного водой слоя, кг/м³ (1.8.E п.9, ``[!]``)."""
+
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
     cutoff: str = "exclude"
     k_snow_w_mk: float = K_SNOW_W_MK_DEFAULT
@@ -130,20 +172,35 @@ class SnowParams:
 
 @dataclass(frozen=True)
 class SnowColumn:
-    """Состояние снежного слоя: масса (кг/м²) и возраст слоя (с)."""
+    """Состояние снежного слоя: масса (кг/м²), возраст (с) и вода в порах (кг/м²)."""
 
     m_snow_kg_m2: float = 0.0
     age_s: float = 0.0
+    m_water_kg_m2: float = 0.0
+    """Сколько воды держат поры слоя, кг/м² (снежура, 1.8.E п.9).
+
+    Вода не добавляет толщины (она занимает поры, а не лежит сверху) и не входит
+    в ``m_snow_kg_m2``: это отдельная «жидкая» часть слоя, которая мёрзнет первой.
+    """
 
     @property
     def is_empty(self) -> bool:
-        """Слоя нет: снега без льда не бывает, пустой слой не даёт ни массы, ни сопротивления."""
+        """Слоя нет: пустой слой не даёт ни массы, ни сопротивления.
+
+        Вода без снега невозможна: она приходит только из пропитывания
+        (:meth:`SnowCover.soaked`), поэтому признак смотрит на массу снега.
+        """
         return self.m_snow_kg_m2 <= 0.0
+
+    @property
+    def is_wet(self) -> bool:
+        """Слой пропитан водой — снежура (1.8.E п.9)."""
+        return self.m_water_kg_m2 > 0.0
 
 
 @dataclass(frozen=True)
 class SnowStep:
-    """Итог одной операции над слоем за час (накопление или таяние)."""
+    """Итог одной операции над слоем за час (накопление, таяние или замерзание)."""
 
     column: SnowColumn
     """Слой после операции."""
@@ -153,6 +210,9 @@ class SnowStep:
 
     melted_kg_m2: float = 0.0
     """Сколько снега ушло в талую воду за час, кг/м²."""
+
+    frozen_kg_m2: float = 0.0
+    """Сколько снежуры ушло в лёд за час, кг/м²: вода пор и унесённый ею снег (1.8.E п.9)."""
 
     uncertain: bool = False
     """Масса снега получена эвристикой «осадки + температура» вместо типа осадков (FR-20)."""
@@ -206,7 +266,7 @@ class SnowCover:
             )
         return -self._tau_seconds() * math.log(1.0 - share)
 
-    def column_from_depth(self, h_snow_m: float) -> SnowColumn:
+    def column_from_depth(self, h_snow_m: float, *, on_water: bool = False) -> SnowColumn:
         """Слой по наблюдённой толщине: масса и возраст из плотности наблюдения (1.6).
 
         Полевой замер даёт толщину снега, а состояние модели — массу и возраст
@@ -214,6 +274,10 @@ class SnowCover:
         закона уплотнения (1.8.E п.2), поэтому толщина слоя равна наблюдённой, а его
         теплоизоляция — той, что даёт эта плотность. Ноль наблюдения — пустой слой
         («снега на льду нет»), а не отсутствие данных (P7).
+
+        ``on_water`` — замер сделан там, где льда нет (``ice_thickness_m: 0``):
+        слой лежит не на льду, а в воде, поэтому он сразу пропитан водой
+        (снежура, 1.8.E п.9) — обмеления (критерия :meth:`floods`) не требуется.
         """
         depth = max(0.0, float(h_snow_m))
         if depth <= 0.0:
@@ -223,22 +287,43 @@ class SnowCover:
             raise ValueError(
                 f"observed_density_kg_m3 должно быть положительным, получено {density}"
             )
-        return SnowColumn(
+        column = SnowColumn(
             m_snow_kg_m2=depth * density,
             age_s=self.age_for_density(density),
         )
+        return self.soaked(column) if on_water else column
+
+    def _layer_density_kg_m3(self, column: SnowColumn) -> float:
+        """Плотность слоя для ``h`` и ``k``: у снежуры — ``slush_density_kg_m3`` (1.8.E п.9).
+
+        Вода в порах тяжелит слой и проводит тепло лучше снега, поэтому пропитанный
+        слой и хуже изолирует, и не «вырастает» в толщине: вода заняла пустоты.
+        """
+        if column.is_wet:
+            return self.params.slush_density_kg_m3
+        return self.density_kg_m3(column.age_s)
 
     def h_snow_m(self, column: SnowColumn) -> float:
-        """Толщина слоя ``h = m/ρ``, м (производная величина, FR-19)."""
+        """Толщина слоя ``h = m/ρ``, м (производная величина, FR-19).
+
+        У пропитанного водой слоя толщина та же (вода заняла поры), считается она
+        по плотности снежуры — при том же возрасте это даёт ``h`` меньше сухого.
+        """
         if column.is_empty:
             return 0.0
-        return column.m_snow_kg_m2 / self.density_kg_m3(column.age_s)
+        return column.m_snow_kg_m2 / self._layer_density_kg_m3(column)
 
     def k_snow_w_mk(self, column: SnowColumn) -> float:
-        """``k_snow = k_snow_w_mk · (ρ / 300)`` — линейное приближение (1.8.E п.3, ``[!]``)."""
+        """``k = k_snow_w_mk · (ρ / 300)`` — линейное приближение (1.8.E п.3, ``[!]``).
+
+        У снежуры в формулу идёт плотность пропитанного слоя (1.8.E п.9): вода в
+        порах проводит тепло втрое лучше самой плотной снежной «сухой» упаковки
+        (``k`` = 0.45 при 400 против ≈ 0.57 при 450), и это смещает рост льда в
+        сторону большего теплоотвода — то есть замерзания.
+        """
         if self.params.k_snow_w_mk <= 0.0:
             raise ValueError("k_snow_w_mk должно быть положительным")
-        density = self.density_kg_m3(column.age_s)
+        density = self._layer_density_kg_m3(column)
         return self.params.k_snow_w_mk * density / SNOW_DENSITY_REFERENCE_KG_M3
 
     def r_snow_m2k_w(self, column: SnowColumn) -> float:
@@ -280,22 +365,80 @@ class SnowCover:
             return float(precip), True
         return 0.0, False
 
-    def accumulate(self, column: SnowColumn, forcing: Forcing, dt_s: float) -> SnowStep:
+    # --- снежура: затопление, пропитывание, замерзание (1.8.E п.9) ------------
+
+    def saturation_water_kg_m2(self, column: SnowColumn) -> float:
+        """Сколько воды держат поры слоя при плотности снежуры, кг/м² (1.8.E п.9).
+
+        ``m_water = m_snow·(ρ_slush/ρ_snow − 1)``: вода занимает пустоты слоя, и его
+        плотность растёт от плотности сухого снега до ``snow.slush_density_kg_m3``.
+        Слой, уплотнившийся выше плотности снежуры, воды не берёт (при
+        ``density_max_kg_m3`` < ``slush_density_kg_m3`` такого не бывает).
+        """
+        if column.is_empty:
+            return 0.0
+        density = self._layer_density_kg_m3(column)
+        slush = self.params.slush_density_kg_m3
+        if density <= 0.0 or slush <= density:
+            return 0.0
+        return column.m_snow_kg_m2 * (slush / density - 1.0)
+
+    def soaked(self, column: SnowColumn) -> SnowColumn:
+        """Пропитать слой водой — снежура (1.8.E п.9).
+
+        Пропитывание одностороннее: вода приходит от затопления, а уходит только
+        таянием или замерзанием. Уплотнение воду не «отжимает»: пористость с ростом
+        плотности падает, но уже налитая вода остаётся, поэтому здесь вода только
+        растёт — иначе слой терял бы массу без повода (P7).
+        """
+        water_kg_m2 = self.saturation_water_kg_m2(column)
+        if water_kg_m2 <= column.m_water_kg_m2:
+            return column
+        return replace(column, m_water_kg_m2=water_kg_m2)
+
+    def floods(self, column: SnowColumn, h_ice_m: float) -> bool:
+        """Топит ли снег лёд: так и образуется снежура (1.8.E п.9).
+
+        Критерий — из плавучести: лёд держит над водой ``(ρ_w − ρ_ice)·h_ice`` кг/м²
+        (:data:`FLOODING_LOAD_KG_M2_PER_M`), и если снег на нём тяжелее, лёд садится,
+        вода выступает на его поверхность, а снег пропитывается. На открытой воде
+        (``h_ice_m`` = 0) тонет любой снег.
+
+        Теплоизоляция затоплению не мешает: снег опирается на лёд и давит на него
+        всей массой, а не плавает сам. При ``snow.slush: false`` критерий выключен —
+        снег только изолирует лёд, как в прежней модели.
+        """
+        if not self.params.slush or column.is_empty:
+            return False
+        return column.m_snow_kg_m2 > FLOODING_LOAD_KG_M2_PER_M * max(0.0, float(h_ice_m))
+
+    def accumulate(
+        self, column: SnowColumn, forcing: Forcing, dt_s: float, *, h_ice_m: float | None = None
+    ) -> SnowStep:
         """Накопление и старение слоя за час: масса растёт, толщина — по плотности.
 
         Свежий снег приходит с нулевым возрастом, поэтому возраст слоя — среднее,
         взвешенное по массе (однослойная модель 1.8.E): непрерывный снегопад не
         сбрасывает уплотнение, а лишь замедляет его.
+
+        ``h_ice_m`` — толщина льда под слоем: по ней проверяется затопление
+        (:meth:`floods`) и выполняется пропитывание (:meth:`soaked`, 1.8.E п.9).
+        Снега без льда не бывает (п.5) — но если снежура ведётся, слой не сходит,
+        а становится снежурой на открытой воде. Без ``h_ice_m`` (``None``) лёд
+        вызывающему не известен: слой ведётся сухим.
         """
         fresh, uncertain = self.fresh_snow_kg_m2(forcing)
+        if h_ice_m is not None and float(h_ice_m) <= 0.0 and not self.params.slush:
+            return SnowStep(column=SnowColumn(), uncertain=uncertain)
         total = column.m_snow_kg_m2 + fresh
         if total <= 0.0:
             return SnowStep(column=SnowColumn(), uncertain=uncertain)
         age_s = column.age_s + dt_s
         mixed_age_s = column.m_snow_kg_m2 * age_s / total
-        return SnowStep(
-            column=SnowColumn(m_snow_kg_m2=total, age_s=mixed_age_s), uncertain=uncertain
-        )
+        grown = replace(column, m_snow_kg_m2=total, age_s=mixed_age_s)
+        if h_ice_m is not None and self.floods(grown, h_ice_m):
+            grown = self.soaked(grown)
+        return SnowStep(column=grown, uncertain=uncertain)
 
     # --- таяние: сначала снег, потом лёд (1.8.E п.5, 1.8.D) -------------------
 
@@ -305,6 +448,9 @@ class SnowCover:
         Энергия часа выражена в водном эквиваленте (``−Δh_ice · ρ_ice``, кг/м²) и
         сначала съедает снег; если снега не хватило — остаток утоньшает лёд, если
         хватило — лёд в этот час не меняется вовсе («снег тает первым», 1.8.E п.5).
+
+        У снежуры вместе со снегом уходит и вода пор, той же долей: талая вода с
+        поверхности льда стекает, а не остаётся стоять прудом (п.9).
         """
         if column.is_empty or dh_ice_m >= 0.0:
             return SnowStep(column=column, dh_ice_m=dh_ice_m)
@@ -314,11 +460,51 @@ class SnowCover:
         if rest_kg_m2 <= 0.0:
             rest = SnowColumn()
         else:
-            rest = SnowColumn(m_snow_kg_m2=rest_kg_m2, age_s=column.age_s)
+            share = rest_kg_m2 / column.m_snow_kg_m2
+            rest = SnowColumn(
+                m_snow_kg_m2=rest_kg_m2,
+                age_s=column.age_s,
+                m_water_kg_m2=column.m_water_kg_m2 * share,
+            )
         return SnowStep(
             column=rest,
             dh_ice_m=dh_ice_m + melted_kg_m2 / RHO_ICE_KG_M3,
             melted_kg_m2=melted_kg_m2,
+        )
+
+    def freeze(self, column: SnowColumn, dh_ice_m: float) -> SnowStep:
+        """Отдать часть намерзания снежуре: её вода мёрзнет первой (1.8.E п.9).
+
+        Энергия часа выражена в водном эквиваленте (``Δh_ice · ρ_ice``, кг/м²) — тем
+        же счётом, что и таяние (п.5), но с обратным знаком. Мёрзнет вода пор вместе
+        с унесённым ею снегом: оставшаяся от слоя доля уходит в лёд целиком, а не
+        остаётся снегом. Поэтому снег на тонком льду не отнимает рост, а отдаёт его —
+        «парадокс снежного льда»: ``h_ice`` растёт и от энергии часа, и от массы
+        домёрзшего снега (``frozen_kg_m2``). Если энергии больше, чем воды в порах,
+        остаток идёт на лёд снизу, как обычно (``dh_ice_m``).
+
+        Сухой слой (без воды пор) и ``snow.slush: false`` не трогаем: снег идёт в
+        лёд только через снежуру, а сам по себе не намерзает.
+        """
+        if not self.params.slush or column.m_water_kg_m2 <= 0.0 or dh_ice_m <= 0.0:
+            return SnowStep(column=column, dh_ice_m=dh_ice_m)
+        budget_kg_m2 = float(dh_ice_m) * RHO_ICE_KG_M3
+        frozen_kg_m2 = min(budget_kg_m2, column.m_water_kg_m2)
+        share = frozen_kg_m2 / column.m_water_kg_m2
+        snow_kg_m2 = column.m_snow_kg_m2 * share
+        rest_kg_m2 = column.m_snow_kg_m2 - snow_kg_m2
+        if rest_kg_m2 <= 0.0:
+            rest = SnowColumn()
+        else:
+            rest = SnowColumn(
+                m_snow_kg_m2=rest_kg_m2,
+                age_s=column.age_s,
+                m_water_kg_m2=column.m_water_kg_m2 - frozen_kg_m2,
+            )
+        return SnowStep(
+            column=rest,
+            dh_ice_m=dh_ice_m + snow_kg_m2 / RHO_ICE_KG_M3,
+            frozen_kg_m2=frozen_kg_m2 + snow_kg_m2,
         )
 
     # --- контроль по наблюдениям и отсечка (1.8.E п.6–7, FR-23) ---------------

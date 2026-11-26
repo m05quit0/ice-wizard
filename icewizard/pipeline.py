@@ -759,7 +759,14 @@ def _prepare(
     series = merged.window(*span)
     # Строка о снеге наблюдения считается по ряду до обрезки: её индекс — позиция
     # часа в полном ряду состояний (P7: о пропаже наблюдения отчёт говорит сам).
-    snow_note = _snow_note(seed.snow, plan.start_index, states, merged, location.timezone)
+    snow_note = _snow_note(
+        seed.snow,
+        plan.start_index,
+        states,
+        merged,
+        location.timezone,
+        slush=config.snow_params(location).slush,
+    )
     states = _clip_states(states, merged, *span)
     corridor = _preset_states(config, location, settings, merged, forcing, state, span, plan.seeds)
     forecast_from = min(series.seams) if series.seams else None
@@ -1018,18 +1025,22 @@ def _observed_snow(
 
     Наблюдение даёт толщину снега, а модель ведёт слой массой и возрастом, поэтому
     перевод делает :meth:`~icewizard.snow.SnowCover.column_from_depth` по плотности
-    ``snow.observed_density_kg_m3``. При ``snow.enabled: false`` слоя нет вовсе:
-    это не ошибка наблюдения, но и не повод считать снег, которого модель не ведёт.
+    ``snow.observed_density_kg_m3``. Замер с ``ice_thickness_m: 0`` («льда нет»)
+    заводит не снег на льду, а **снежуру** — снег в воде (1.8.E п.9): слой сразу
+    пропитан, ведь обмеления под ним нет. При ``snow.enabled: false`` слоя нет
+    вовсе: это не ошибка наблюдения, но и не повод считать снег, которого модель
+    не ведёт.
     """
     params = config.snow_params(location)
     if not params.enabled:
         return None, "снег наблюдения не заведён: снег выключен (snow.enabled: false)"
     cover = SnowCover(params)
+    on_water = measurement.ice_thickness_m is not None and measurement.ice_thickness_m <= 0.0
     return (
         _SnowObservation(
             moment=measurement.moment(location.timezone),
             h_snow_m=measurement.snow_depth_m,
-            column=cover.column_from_depth(measurement.snow_depth_m),
+            column=cover.column_from_depth(measurement.snow_depth_m, on_water=on_water),
         ),
         "",
     )
@@ -1042,7 +1053,8 @@ def _measurement_note(
 
     Толщина снега берётся из самой записи, а не из слоя модели: слой не заводится
     при ``snow.enabled: false``, а измеренная величина в отчёте остаётся (P7). Лёд
-    в строке есть тогда, когда он измерен: «не измерена» — не ноль (P7).
+    в строке есть тогда, когда он измерен: «не измерена» — не ноль (P7), а «льда
+    нет» (``ice_thickness_m: 0``) читается как снежура на воде (1.8.E п.9).
     """
     moment = measurement.moment(zone)
     if measurement.ice_thickness_m is None:
@@ -1050,6 +1062,13 @@ def _measurement_note(
             f"замер {moment_text(moment, zone)}: снег {cm_text(measurement.snow_depth_m)}, "
             "толщина льда не измерена"
         )
+    if measurement.ice_thickness_m <= 0.0:
+        layer = (
+            f"снежура {cm_text(measurement.snow_depth_m)}"
+            if measurement.snow_depth_m > 0.0
+            else "снега нет"
+        )
+        return f"замер {moment_text(moment, zone)} (льда нет, {layer})"
     parts = [f"лёд {cm_text(measurement.ice_thickness_m)}"]
     if snow is not None:
         parts.append(f"снег {cm_text(snow.h_snow_m)}")
@@ -1153,11 +1172,17 @@ def _snow_note(
     states: StateSeries,
     series: HourlySeries,
     zone: str | None,
+    *,
+    slush: bool = True,
 ) -> str:
-    """Чем кончилось наблюдение снега: применён (молча), позже или не удержался.
+    """Чем кончилось наблюдение снега: применён (молча), домёрз, позже или не удержался.
 
     Молчание здесь — только у слоя, вставшего на свой час: P7 не позволяет ни
     сдвиг наблюдения, ни его пропажу оставить читателю отчёта на догадки.
+
+    ``slush`` — ведётся ли снежура (``snow.slush``): при ней слой, которого нет на
+    конце часа, мог не пропасть, а уйти в лёд (1.8.E п.9) — об этом отчёт говорит
+    словом «домёрз», а не «не удержался».
     """
     if snow is None:
         return ""
@@ -1166,7 +1191,12 @@ def _snow_note(
         last = series.last_utc
         where = f" (ряд кончается {last.date().isoformat()})" if last is not None else ""
         return f"снег наблюдения {when} не применён: расчёт кончается раньше этого часа{where}"
-    if snow.h_snow_m > 0.0 and states.points[index].h_snow_m <= 0.0:
+    point = states.points[index]
+    if snow.h_snow_m > 0.0 and point.h_snow_m <= 0.0:
+        if slush and point.h_ice_m > 0.0 and point.dh_ice_m > 0.0:
+            return (
+                f"снег наблюдения {when} домёрз: к концу часа слой ушёл в лёд снежурой (1.8.E п.9)"
+            )
         return f"снег наблюдения {when} не удержался: на этот час модель льда не видит (1.8.E п.5)"
     applied = series.points[index].time_utc
     if applied > snow.moment:

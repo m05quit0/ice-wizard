@@ -21,6 +21,8 @@ from icewizard.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
 from icewizard.config import Config, ConfigError, load_config, parse_config, tz_database_available
 from icewizard.melt import MeltAwareModel
 from icewizard.models import PRESET_MODELS, EnergyModel, StefanModel, UnknownModelError
+from icewizard.snow import DEFAULT_SLUSH_DENSITY_KG_M3
+from icewizard.units import RHO_W_KG_M3
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
 
@@ -441,15 +443,58 @@ def test_measurement_requires_snow_depth() -> None:
     data = _example()
     data["locations"][0]["measurements"] = [{"date": "2024-12-20", "ice_thickness_m": 0.11}]
     _rejects(data, "'snow_depth_m'")
-    data = _example()
-    data["locations"][0]["measurements"] = [
-        {"date": "2024-12-20", "snow_depth_m": 0.05, "ice_thickness_m": 0.0}
-    ]
-    _rejects(data, "должно быть больше 0")
     # Снег 50 м — это потерянный знак после запятой, а не наблюдение (1.6).
     data = _example()
     data["locations"][0]["measurements"] = [{"date": "2024-12-20", "snow_depth_m": 50.0}]
     _rejects(data, "больше допустимого 1")
+
+
+def test_measurement_ice_zero_means_no_ice() -> None:
+    """``ice_thickness_m: 0`` — измерение «льда нет» (снежура), а не пропуск (1.6, 1.8.E п.9).
+
+    Ноль льда — это то, что владелец увидел своими глазами: под снегом открытая
+    вода, то есть снежура (1.8.E п.9). «Не измерена» — другое: отсутствие поля,
+    которое в состояние не превращается в ноль (P7). Отрицательный лёд — потерянный
+    на бумаге знак, а не лёд на воде: это ошибка конфига.
+    """
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.05, "ice_thickness_m": 0.0}
+    ]
+    measurement = _parse(data).locations[0].measurements[0]
+    assert measurement.ice_thickness_m == pytest.approx(0.0)
+    assert measurement.snow_depth_m == pytest.approx(0.05)
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.05, "ice_thickness_m": -0.01}
+    ]
+    _rejects(data, "меньше допустимого 0")
+
+
+def test_slush_settings_are_validated() -> None:
+    """Снежура ведётся по умолчанию, её плотность — между уплотнением и водой (1.8.E п.9)."""
+    config = _parse(_example())
+    assert config.snow.slush is True
+    assert config.snow.slush_density_kg_m3 == pytest.approx(DEFAULT_SLUSH_DENSITY_KG_M3)
+    data = _example()
+    data["snow"]["slush"] = False
+    off = _parse(data)
+    assert off.snow.slush is False
+    assert off.snow_params(off.locations[0]).slush is False
+    data = _example()
+    data["snow"]["slush_density_kg_m3"] = 500.0
+    assert _parse(data).snow_params(config.locations[0]).slush_density_kg_m3 == pytest.approx(500.0)
+    # Сухой слой уплотняется до density_max и воду берёт, только пока легче её: ниже
+    # этой плотности снежура была бы суше сухого снега, а с плотностью воды она — вода.
+    data = _example()
+    data["snow"]["slush_density_kg_m3"] = 380.0
+    _rejects(data, "slush_density_kg_m3")
+    data = _example()
+    data["snow"]["slush_density_kg_m3"] = RHO_W_KG_M3
+    _rejects(data, "slush_density_kg_m3")
+    data = _example()
+    data["snow"]["slush"] = "да"
+    _rejects(data, "ожидался true или false")
 
 
 def test_observed_snow_density_is_validated() -> None:
@@ -642,6 +687,8 @@ def test_snow_params_from_config() -> None:
     assert config.snow.params().max_depth_m == pytest.approx(0.04)
     assert params.max_depth_m == pytest.approx(0.05)  # у локации своя отсечка (ICE-34)
     assert params.cutoff == "flag"
+    assert params.slush is True
+    assert params.slush_density_kg_m3 == pytest.approx(DEFAULT_SLUSH_DENSITY_KG_M3)
 
 
 def test_snow_params_take_cutoff_from_location() -> None:

@@ -349,8 +349,14 @@ def test_coverage_below_minimum_is_excluded() -> None:
 
 
 def test_snow_cutoff_exclude_and_flag() -> None:
-    """Снег глубже отсечки: ``exclude`` — вне рейтинга, ``flag`` — только пометка (FR-23, FR-25)."""
-    item = _run(location_id="snowy", name="Снежное", hours=48, snowfall_kg_m2=0.5)
+    """Снег глубже отсечки: ``exclude`` — вне рейтинга, ``flag`` — пометка (FR-23, FR-25).
+
+    Отсечка смотрит в целевое окно — часы прогноза (FR-23), а ряд в проверке длиннее
+    прогноза, поэтому окно это настоящая часть ряда. Снегопада 0.5 кг/м² в час хватает,
+    чтобы слой перерос отсечку: лёд под ним толще, чем нужно, чтобы слой утопить, и снег
+    копится.
+    """
+    item = _run(location_id="snowy", name="Снежное", hours=264, snowfall_kg_m2=0.5)
     assert item.states.max_h_snow_m > item.thresholds.snow_max_m
 
     excluded = rank_locations([item]).excluded
@@ -364,6 +370,23 @@ def test_snow_cutoff_exclude_and_flag() -> None:
     assert entry.status is RankingStatus.WARN
     assert SNOW_BLOCKED in [note.code for note in entry.warnings]
     assert flagged.warning_lines == (f"Снежное: {entry.warnings[0].text}",)
+
+
+def test_snow_on_thin_ice_goes_into_snow_ice() -> None:
+    """Снег на тонком льду идёт в лёд снежурой, а не в отсечку (1.8.E п.9).
+
+    Тот же снегопад, но ледяная вода под ним тонка: лёд держит над водой лишь
+    ``(ρ_w − ρ_ice)·h`` ≈ 8 кг/м² на 10 см, слой его топит, пропитывается водой и
+    каждый морозный час частично мёрзнет в «снежный лёд» — поэтому к целевому часу
+    он тоньше отсечки, хотя за серию всё же перерастал её (``max_h_snow_m``). Отсечка
+    же читает целевое окно, а не весь ряд (FR-23), — и рейтинг этих двух фактов не
+    путает.
+    """
+    item = _run(location_id="snowy", name="Снежное", hours=48, snowfall_kg_m2=0.5)
+    assert item.states.slush_hours > 0  # слой пропитывался водой
+    assert item.states.max_h_snow_m > item.thresholds.snow_max_m
+    assert item.states.points[-1].h_snow_m < item.thresholds.snow_max_m
+    assert rank_locations([item]).excluded == ()
 
 
 def test_thawing_in_last_24h_is_warning_or_exclusion() -> None:
