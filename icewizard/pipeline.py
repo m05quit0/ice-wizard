@@ -44,7 +44,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from .config import Config, LocationConfig, Measurement, ProviderConfig
 from .models import PRESET_MODELS
 from .models.base import Forcing, IceState
-from .onset import find_onset
+from .onset import WaterColumn, find_onset, water_temperature_series
 from .providers.base import (
     HourlySeries,
     NoDataError,
@@ -746,6 +746,7 @@ def _prepare(
             logger.warning("локация %s: %s", location.id, forecast_note)
     plan = _measurement_plan(config, location, seed, merged)
     forcing = merged.to_forcing()
+    water = _water_column(config, location, archive, state_start, settings)
     states = integrate(
         forcing,
         model=config.model(),
@@ -753,6 +754,7 @@ def _prepare(
         step_seconds=settings.step_seconds,
         melt=config.melt_params() if settings.with_melt else None,
         snow=config.snow_params(location),
+        water=water,
         seeds=plan.seeds,
     )
     span = _clip_span(merged, settings, location_id=location.id)
@@ -768,7 +770,9 @@ def _prepare(
         slush=config.snow_params(location).slush,
     )
     states = _clip_states(states, merged, *span)
-    corridor = _preset_states(config, location, settings, merged, forcing, state, span, plan.seeds)
+    corridor = _preset_states(
+        config, location, settings, merged, forcing, state, span, plan.seeds, water
+    )
     forecast_from = min(series.seams) if series.seams else None
     #: Короткая подпись источников для сводки отчёта (ICE-91): точка данных у каждого
     #: водоёма своя (FR-03), поэтому в общую подпись она не идёт — иначе имя и лицензию
@@ -1246,6 +1250,48 @@ def _clip_states(
     )
 
 
+def _water_column(
+    config: Config,
+    location: LocationConfig,
+    archive: HourlySeries,
+    state_start: datetime,
+    settings: RunSettings,
+) -> WaterColumn | None:
+    """Водный столб на час старта расчёта (1.8.B): глубина, остывание и температура (ICE-103).
+
+    Температура на начало ряда берётся из того же ряда остывания, каким ищется
+    ледостав (``onset.strategy: water_cooling``), — считается он по всему архиву, а
+    берётся значение на час старта: вода в расчёте не начинается заново с четырёх
+    градусов, она продолжается с того места, где её застал старт. Раздела ``onset``
+    нет (``find_onset`` не звали) — нет и столба: считать остывание нечем (P7), и
+    ``integrate`` получит ``water=None``, то есть прежнее поведение снега в воде.
+    """
+    if config.onset is None:
+        return None
+    params = config.onset.params()
+    temps = water_temperature_series(
+        archive.to_forcing(),
+        depth_m=location.depth_m,
+        params=params,
+        step_seconds=settings.step_seconds,
+    )
+    index = next(
+        (
+            position
+            for position, point in enumerate(archive.points)
+            if point.time_utc >= state_start
+        ),
+        len(temps),
+    )
+    #: Столб начинает с температуры на **начало** часа старта — последний посчитанный час
+    #: ряда до него (``None`` у первого часа архива: там начало и есть ``water_temp_start_c``).
+    return WaterColumn(
+        depth_m=location.depth_m,
+        params=params,
+        temp_start_c=temps[index - 1] if index > 0 and temps else None,
+    )
+
+
 def _preset_states(
     config: Config,
     location: LocationConfig,
@@ -1255,6 +1301,7 @@ def _preset_states(
     state: IceState,
     span: tuple[datetime, datetime],
     seeds: Sequence[StateSeed] = (),
+    water: WaterColumn | None = None,
 ) -> dict[str, StateSeries]:
     """Посчитать эмпирические пресеты по тем же данным — «коридор» отчёта (ICE-50).
 
@@ -1265,7 +1312,7 @@ def _preset_states(
     и снег не по замеру, и коридор разошёлся бы с ядром по входу, а не по модели.
     Пресет, совпавший с моделью прогона (``--model stefan``), считается наравне с
     остальными: тогда его число в коридоре и в строке рейтинга совпадут, и это
-    видно, а не скрыто (P7).
+    видно, а не скрыто (P7). ``water`` — тот же водный столб (1.8.B), что у ядра.
     """
     corridor: dict[str, StateSeries] = {}
     for name in PRESET_MODELS:
@@ -1276,6 +1323,7 @@ def _preset_states(
             step_seconds=settings.step_seconds,
             melt=config.melt_params() if settings.with_melt else None,
             snow=config.snow_params(location),
+            water=water,
             seeds=seeds,
         )
         corridor[name] = _clip_states(preset, merged, *span)

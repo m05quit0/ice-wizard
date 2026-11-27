@@ -56,6 +56,9 @@ from .snow import (
     DEFAULT_OBSERVED_DENSITY_KG_M3,
     DEFAULT_RAIN_SNOW_THRESHOLD_C,
     DEFAULT_SLUSH_DENSITY_KG_M3,
+    DEFAULT_SMOTHER_ICE_M,
+    DEFAULT_STORM_FRESH_KG_M2,
+    DEFAULT_STORM_WINDOW_H,
     SNOW_CUTOFFS,
     SnowParams,
 )
@@ -473,6 +476,9 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "rain_snow_threshold_c",
         "max_depth_m",
         "cutoff",
+        "storm_fresh_kg_m2",
+        "storm_window_h",
+        "smother_ice_m",
     }
 )
 
@@ -501,6 +507,14 @@ class SnowConfig:
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
     cutoff: str = "exclude"
+    storm_fresh_kg_m2: float = DEFAULT_STORM_FRESH_KG_M2
+    """Порог сильного снегопада: свежий снег за окно, который топит тонкий лёд (1.8.E п.9)."""
+
+    storm_window_h: float = DEFAULT_STORM_WINDOW_H
+    """Окно, за которое складывается свежий снег снегопада, ч (1.8.E п.9)."""
+
+    smother_ice_m: float = DEFAULT_SMOTHER_ICE_M
+    """Толщина, ниже которой лёд не переживает затопления снегом, м (1.8.E п.9, ``[!]``)."""
 
     def params(self, *, k_snow_w_mk: float = K_SNOW_W_MK_DEFAULT) -> SnowParams:
         """Параметры снега для :mod:`icewizard.snow` (1.8.E).
@@ -519,6 +533,9 @@ class SnowConfig:
             rain_snow_threshold_c=self.rain_snow_threshold_c,
             max_depth_m=self.max_depth_m,
             cutoff=self.cutoff,
+            storm_fresh_kg_m2=self.storm_fresh_kg_m2,
+            storm_window_h=self.storm_window_h,
+            smother_ice_m=self.smother_ice_m,
             k_snow_w_mk=k_snow_w_mk,
         )
 
@@ -592,6 +609,15 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
             section, "max_depth_m", where, DEFAULT_MAX_DEPTH_M, exclusive_min=0.0
         ),
         cutoff=_str_field(section, "cutoff", where, "exclude", allowed=SNOW_CUTOFFS),
+        storm_fresh_kg_m2=_number_field(
+            section, "storm_fresh_kg_m2", where, DEFAULT_STORM_FRESH_KG_M2, exclusive_min=0.0
+        ),
+        storm_window_h=_number_field(
+            section, "storm_window_h", where, DEFAULT_STORM_WINDOW_H, exclusive_min=0.0
+        ),
+        smother_ice_m=_number_field(
+            section, "smother_ice_m", where, DEFAULT_SMOTHER_ICE_M, exclusive_min=0.0
+        ),
     )
 
 

@@ -7,6 +7,13 @@
 (2 м) выхолаживается за сутки, глубокая (20 м) — за недели, поэтому одна и та же
 погода даёт разные даты ледостава.
 
+Тот же столб работает и **в расчёте** (:class:`WaterColumn`, ``integrate(..., water=...)``):
+пока вода теплее нуля, снег, попавший в неё, тает за счёт её теплоты (``h_bulk·T_w/L``),
+а не ложится снежурой; теплота, отданная снегу и утонувшему под ним льду, охлаждает
+столб тем же счётом, что и воздух. Поэтому у снегопада над мелкой и глубокой водой
+разный исход: мелкая вода успела остыть — снег лежит в ней снежурой, глубокая ещё
+хранит теплоту — снег сходит в воду.
+
 Стратегии поиска (``onset.strategy``, 1.8.B):
 
 * ``water_cooling`` (**по умолчанию**) — интегрирование ``T_w`` от
@@ -35,7 +42,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from .models.base import Forcing, IceState
-from .units import C_P_W_J_KG_K, RHO_W_KG_M3, SECONDS_PER_DAY, SECONDS_PER_HOUR, k_s_to_c_day
+from .units import (
+    C_P_W_J_KG_K,
+    L_FUSION_J_KG,
+    RHO_W_KG_M3,
+    SECONDS_PER_DAY,
+    SECONDS_PER_HOUR,
+    k_s_to_c_day,
+)
 
 __all__ = [
     "DEFAULT_AIR_TEMP_THRESHOLD_C",
@@ -47,8 +61,11 @@ __all__ = [
     "ONSET_STRATEGIES",
     "OnsetParams",
     "OnsetResult",
+    "WaterColumn",
     "find_onset",
     "water_column_heat_capacity_j_m2k",
+    "water_melt_flux_kg_m2_s",
+    "water_temp_step_c",
     "water_temperature_series",
 ]
 
@@ -151,6 +168,47 @@ def water_column_heat_capacity_j_m2k(depth_m: float) -> float:
     return RHO_W_KG_M3 * C_P_W_J_KG_K * float(depth_m)
 
 
+def water_melt_flux_kg_m2_s(water_temp_c: float, *, params: OnsetParams | None = None) -> float:
+    """Сколько снега вода съедает в секунду, кг/(м²·с) — плавление за счёт её теплоты (1.8.B).
+
+    .. code-block:: text
+
+        h_melt = h_bulk · max(0, T_w) / L
+
+    Тот же объёмный коэффициент ``h_bulk``, которым вода остывает через поверхность
+    (1.8.B), переносит её теплоту и в снег, попавший в воду: ``T_w`` — движущая сила,
+    ``L`` — теплота плавления. У нуля и ниже поток нулевой: вода теплоты не отдаёт, и
+    снег в ней не тает (ложится снежурой, 1.8.E п.9).
+    """
+    active = params or OnsetParams()
+    return active.bulk_coefficient_w_m2k * max(0.0, float(water_temp_c)) / L_FUSION_J_KG
+
+
+def water_temp_step_c(
+    water_temp_c: float,
+    air_temp_c: float,
+    *,
+    depth_m: float,
+    params: OnsetParams | None = None,
+    dt_s: float = SECONDS_PER_HOUR,
+    sink_j_m2: float = 0.0,
+) -> float:
+    """Температура воды на конец шага, °C (1.8.B), с учётом отданной теплоты.
+
+    ``sink_j_m2`` — теплота часа, которую вода отдала не воздуху, а снегу и льду:
+    она ушла на плавление снега, попавшего в воду, и на тонкий лёд, утонувший под
+    снегопадом. Считается тем же столбом ``C_w``, поэтому теплота, отданная снегу,
+    охлаждает воду ровно так же, как мороз с поверхности.
+
+    Ниже нуля ``T_w`` не опускается: у нуля вода отдаёт теплоту кристаллизации, и
+    дальше остывание описывает рост льда (1.8.C).
+    """
+    active = params or OnsetParams()
+    capacity = water_column_heat_capacity_j_m2k(depth_m)
+    warming_w_m2 = active.bulk_coefficient_w_m2k * (float(air_temp_c) - float(water_temp_c))
+    return max(0.0, float(water_temp_c) + (warming_w_m2 * dt_s - float(sink_j_m2)) / capacity)
+
+
 def water_temperature_series(
     forcing: Iterable[Forcing],
     *,
@@ -160,21 +218,92 @@ def water_temperature_series(
 ) -> tuple[float, ...]:
     """Температура воды ``T_w`` на конец каждого часа, °C (1.8.B).
 
-    Шаг — явная схема Эйлера: ``ΔT_w = h_bulk · (T_air − T_w) / C_w · Δt``.
-    ``T_w`` не опускается ниже 0 °C: достигнув нуля, вода начинает отдавать
-    теплоту кристаллизации, и дальше охлаждение описывает рост льда (1.8.C).
-    Час без температуры не меняет ``T_w`` — пропуск не подменяется нулём (P7).
+    Шаг — явная схема Эйлера: ``ΔT_w = h_bulk · (T_air − T_w) / C_w · Δt``
+    (:func:`water_temp_step_c`). ``T_w`` не опускается ниже 0 °C: достигнув нуля,
+    вода начинает отдавать теплоту кристаллизации, и дальше охлаждение описывает
+    рост льда (1.8.C). Час без температуры не меняет ``T_w`` — пропуск не
+    подменяется нулём (P7). Снег в этом ряду не участвует: поиску ледостава снег
+    не нужен, а в расчёте столб ведёт :class:`WaterColumn` — там теплота,
+    отданная снегу, из той же теплоты и вычитается.
     """
     active = params or OnsetParams()
-    capacity = water_column_heat_capacity_j_m2k(depth_m)
     water_temp = float(active.water_temp_start_c)
     series: list[float] = []
     for hour in forcing:
         if hour.temp_c is not None:
-            delta = active.bulk_coefficient_w_m2k * (float(hour.temp_c) - water_temp) / capacity
-            water_temp = max(0.0, water_temp + delta * step_seconds)
+            water_temp = water_temp_step_c(
+                water_temp,
+                float(hour.temp_c),
+                depth_m=depth_m,
+                params=active,
+                dt_s=step_seconds,
+            )
         series.append(water_temp)
     return tuple(series)
+
+
+@dataclass(frozen=True)
+class WaterColumn:
+    """Водный столб в расчёте льда и снега: глубина, остывание и теплота для снега (1.8.B).
+
+    В :func:`find_onset` вода только выбирает час старта; в
+    :func:`~icewizard.state.integrate` она живёт рядом с состоянием льда
+    (``water=WaterColumn(...)``) и решает три вещи: тает ли снег, попавший в воду
+    (:meth:`melt_kg_m2`), сколько теплоты он у неё отнимает (:meth:`step`) и сколько
+    её остаётся морозу (``T_w = 0`` — вода теплоты не отдаёт).
+
+    ``temp_start_c`` — температура на начало ряда: у ряда, заведённого найденным
+    ледоставом, это ноль (вода уже остыла), а у ряда от начала архива — значение
+    того же ряда остывания на час старта (``onset.water_temp_start_c``, если не
+    задано своё).
+    """
+
+    depth_m: float
+    params: OnsetParams = OnsetParams()
+    temp_start_c: float | None = None
+
+    @property
+    def heat_capacity_j_m2k(self) -> float:
+        """Теплоёмкость столба ``C_w``, Дж/(м²·К)."""
+        return water_column_heat_capacity_j_m2k(self.depth_m)
+
+    @property
+    def start_temp_c(self) -> float:
+        """Температура на начало ряда, °C: своя или ``onset.water_temp_start_c``."""
+        if self.temp_start_c is None:
+            return float(self.params.water_temp_start_c)
+        return float(self.temp_start_c)
+
+    def melt_kg_m2(self, water_temp_c: float, dt_s: float) -> float:
+        """Сколько снега вода успевает растопить за шаг, кг/м² (1.8.B).
+
+        Поток :func:`water_melt_flux_kg_m2_s` за ``dt_s`` секунд, ограниченный
+        теплотой, которая у воды есть: больше ``C_w · T_w / L`` шаг растопить не
+        может — иначе вода ушла бы ниже нуля, а нуль она держит (``T_w`` не
+        опускается ниже нуля, 1.8.B). Сколько из этого съест сам слой, решает
+        модуль снега: у него масса слоя ограничена.
+        """
+        melt_kg_m2 = water_melt_flux_kg_m2_s(water_temp_c, params=self.params) * float(dt_s)
+        heat_kg_m2 = self.heat_capacity_j_m2k * max(0.0, float(water_temp_c)) / L_FUSION_J_KG
+        return min(melt_kg_m2, heat_kg_m2)
+
+    def step(
+        self,
+        water_temp_c: float,
+        air_temp_c: float,
+        dt_s: float = SECONDS_PER_HOUR,
+        *,
+        sink_j_m2: float = 0.0,
+    ) -> float:
+        """Температура воды на конец шага, °C — :func:`water_temp_step_c` для этого столба."""
+        return water_temp_step_c(
+            water_temp_c,
+            air_temp_c,
+            depth_m=self.depth_m,
+            params=self.params,
+            dt_s=dt_s,
+            sink_j_m2=sink_j_m2,
+        )
 
 
 def _onset_at(

@@ -327,6 +327,36 @@ def test_report_keeps_ranking_order() -> None:
     assert report.excluded[0].rank_text == DASH
 
 
+def test_details_follow_the_ranking_order() -> None:
+    """Тело отчёта идёт в порядке рейтинга: сперва места подряд, затем исключённые (1.10, FR-26).
+
+    По карточкам читатель сверяет отчёт с рейтингом, поэтому порядок у них общий: «1.»
+    стоит первым, дальше по местам, а исключённые — в конце и в порядке конфига. Один
+    порядок на все каналы задаёт :class:`Report`, и вёрстка его не пересобирает (P2) —
+    иначе на картинке места шли бы одним порядком, а в тексте другим.
+    """
+    report = _report(
+        [
+            _Case(location_id="snowy", name="Озеро Снежное", snow_kg_m2=0.5),
+            _Case(location_id="thick", name="Озеро Толстое", h_ice_m=0.20),
+            _Case(location_id="mid", name="Озеро Среднее", h_ice_m=0.12),
+        ]
+    )
+    headings = [line for line in render_markdown(report).splitlines() if line.startswith("### ")]
+    assert headings == [
+        "### 1. Озеро Толстое (`thick`)",
+        "### 2. Озеро Среднее (`mid`)",
+        "### Озеро Снежное (`snowy`) — вне рейтинга",
+    ]
+    # Тот же порядок, что у строк отчёта: тело не переставляет и не сортирует их само.
+    assert headings == [
+        f"### {item.rank_text}. {item.name} (`{item.location_id}`)"
+        if item.entry.rank is not None
+        else f"### {item.name} (`{item.location_id}`) — вне рейтинга"
+        for item in report.locations
+    ]
+
+
 def test_report_exclusion_lines_are_named() -> None:
     """Раздел «ИСКЛЮЧЕНЫ» называет локацию и причину целиком (FR-25, 1.10)."""
     report = _single(
@@ -506,23 +536,31 @@ def test_daily_breakdown_covers_report_window() -> None:
     assert first.h_ice_m < second.h_ice_m
 
 
-def test_daily_snow_level_takes_its_sign_from_the_layer_state() -> None:
-    """Уровень снега суток берёт знак у состояния слоя: снежура — ниже нуля (ICE-98, P2).
+def test_daily_snow_level_takes_its_sign_from_the_place_of_the_layer() -> None:
+    """Уровень снега суток берёт знак у места слоя, а не у мокрости: мокрый лежит выше (ICE-101).
 
-    Знак говорит, где лежит слой, а не как он толст: величина у снега и снежуры одна —
-    толщина по плотности слоя (1.8.E п.9), — и знак ставит состояние суток из расчёта,
-    а не вёрстка (P2). Разбивка и выгрузки печатают толщину как есть: знак — приём
-    картинки, а не величина отчёта.
+    Знак отвечает на один вопрос — где лёд под слоем, — и ставит его место слоя из расчёта,
+    а не вёрстка (P2). Мокрость знаком не выражается вовсе: снежура, утопившая лёд, лежит на
+    льду и стоит выше нуля, а видно её по флагу суток (``slush``), а не по числу. Ниже нуля
+    слой попадает в другом месте — из замера «льда нет» (1.6), где под слоем не лёд, а вода
+    (это проверяет конвейер). Величина у обоих мест одна — толщина по плотности слоя, —
+    поэтому в разбивку и выгрузки идёт знака не имеющая ``h_snow_m``: знак — приём картинки,
+    а не поле отчёта (P1).
     """
     report = _single(_Case(snow_kg_m2=0.5))
     item = report.locations[0]
     slush = [row for row in item.daily if row.slush]
     assert slush  # в подставленном прогоне снег утопил лёд — такие сутки есть
     for row in item.daily:
-        assert row.snow_level_m == pytest.approx(-row.h_snow_m if row.slush else row.h_snow_m)
-    # Снежура стоит ниже нуля, а толщина у неё положительна: в отчёт идёт толщина.
-    assert all(row.h_snow_m > 0.0 for row in slush)
-    assert all(row.snow_level_m < 0.0 for row in slush)
+        assert row.snow_level_m == pytest.approx(
+            -row.h_snow_m if row.slush_in_water else row.h_snow_m
+        )
+    # Снежура этого прогона легла на лёд: лёд под нею есть, и знак у уровня положительный.
+    assert not [row for row in slush if row.slush_in_water]
+    for row in slush:
+        assert row.slush_on_ice
+        assert row.snow_level_m > 0.0
+        assert row.snow_level_m == pytest.approx(row.h_snow_m)
     # Разбивка ``md`` печатает толщину суток, а не уровень: в столбце «Снег, см» знака нет.
     line = next(
         line

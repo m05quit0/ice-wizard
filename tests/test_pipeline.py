@@ -382,11 +382,13 @@ def test_report_horizon_shows_archive_before_the_window() -> None:
     assert len(run.series.points) == run.states.steps == row.hours
     # Целевой момент — конец окна, а не конец показа: ранжирование не сдвинулось.
     assert run.entry.target_time == datetime(2025, 1, 12, 23, tzinfo=UTC)
-    # На графике мест те же сутки, и столбец-якорь — сутки составления прогноза.
+    # На графике мест те же сутки: подписи слева названы первой колонкой окна,
+    # список справа — последней (ICE-100).
     chart = build_ranking_chart(_report(outcome))
     assert chart is not None
     assert chart.days[0] == date(2025, 1, 7)
-    assert chart.days[chart.anchor_index] == date(2025, 1, 10)
+    assert chart.days[chart.start_index] == date(2025, 1, 7)
+    assert chart.days[chart.end_index] == chart.days[-1]
 
 
 def test_chart_axis_covers_the_report_window() -> None:
@@ -1065,6 +1067,48 @@ def test_water_temperature_seed_counts_ice_from_zero() -> None:
     assert run.start_estimated is True
     assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
     assert run.entry.h_ice_m > 0.0
+
+
+def test_run_gives_the_calculation_a_water_column() -> None:
+    """Столб 1.8.B в прогоне: тёплая вода съедает снегопад, а без ``onset`` — нет (ICE-103).
+
+    Столб собирается из раздела ``onset`` и средней глубины водоёма: ряд остывания
+    тянется по архиву, а старт берёт его значение на ``state_start`` — водоём приходит
+    в расчёт не с 4 °C, а с той температуры, до которой остыл к началу окна. Пока эта
+    температура выше нуля, снег, попавший в воду, тает в ней, и слоя над водой нет.
+    Раздела ``onset`` нет — нет и столба: снег над водой ложится снежурой, как раньше (P7).
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "water_temp_c": 0.4}
+    config = _config(data)
+    settings = _settings()
+    warm = _StubProvider(archive_temp_c=WARM_C, forecast_temp_c=WARM_C, snowfall_kg_m2=0.4)
+    wet = run_pipeline(
+        config,
+        config.locations,
+        settings=settings,
+        provider_factory=_factory({"senezh": warm}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert wet.states.water_temp_c is not None and wet.states.water_temp_c > 0.0
+    assert wet.states.snow_melted_in_water_kg_m2 > 0.0
+    assert wet.states.m_snow_kg_m2 == pytest.approx(0.0)
+    # Тот же прогон, но без раздела ``onset``: считать остывание нечем — и снег остаётся.
+    data = _data()
+    data["locations"][0]["initial_state"] = {"date": "2024-12-01", "water_temp_c": 0.4}
+    del data["onset"]
+    config = _config(data)
+    cold = _StubProvider(archive_temp_c=WARM_C, forecast_temp_c=WARM_C, snowfall_kg_m2=0.4)
+    dry = run_pipeline(
+        config,
+        config.locations,
+        settings=settings,
+        provider_factory=_factory({"senezh": cold}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert dry.states.water_temp_c is None
+    assert dry.states.m_snow_kg_m2 > 0.0
+    assert dry.states.snow_melted_in_water_kg_m2 == pytest.approx(0.0)
 
 
 def test_auto_without_onset_is_error() -> None:

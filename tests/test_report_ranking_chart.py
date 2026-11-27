@@ -1,4 +1,4 @@
-"""Проверки картинки мест: PNG, строки, ломаная и перенос величин (ICE-79, Q19).
+"""Проверки картинки мест: PNG, строки, клетки, ломаная и перенос величин (ICE-79, Q19).
 
 Картинка мест отвечает на вопрос, которого нет в тексте отчёта: как локации
 меняются местами со временем. Проверяется она теми же двумя способами, что график
@@ -7,10 +7,14 @@
 числами: она ничего не считает (P2), а берёт сутки отчёта и порядок локаций.
 
 Поэтому проверки читают :class:`~icewizard.report.ranking_chart.RankingChart`:
-порядок строк по столбцу-якорю, вершины ломаной в центрах клеток, перенесённые
-величины серым числом, свой цвет ломаной у каждой строки (ICE-85). Данные —
-подставленные: ряд, состояния, ранжирование и отчёт собираются теми же функциями,
-что в конвейере, поэтому картинка получается из того же отчёта, что и в прогоне.
+места по суткам, числа в клетке строки своего места (ICE-99), вершины ломаной в
+центрах этих же клеток, перенесённые величины серым числом, свой цвет ломаной у
+каждой строки (ICE-85), заливку клетки по пригодности её суток (ICE-104) с более
+тёмной ступенью того же тона в субботу и воскресенье (ICE-105) и два
+списка имён — рейтинги первой и последней колонок
+(ICE-100). Данные — подставленные: ряд, состояния, ранжирование и
+отчёт собираются теми же функциями, что в конвейере, поэтому картинка получается
+из того же отчёта, что и в прогоне.
 """
 
 from __future__ import annotations
@@ -39,11 +43,31 @@ from icewizard.report import (
     cm_value,
     font,
 )
-from icewizard.report.chart import AXIS, FORECAST_BAND, GRID, INK, MUTED, SEAM
-from icewizard.report.palette import DISTINCT_LINES, line_color, line_colors
+from icewizard.report.chart import (
+    FORECAST_BAND,
+    INK,
+    MUTED,
+    SEAM,
+    SUITABLE_CELL,
+    TABLE_GRID,
+    UNSUITABLE_CELL,
+    WEEKEND_SUITABLE_CELL,
+    WEEKEND_UNSUITABLE_CELL,
+)
+from icewizard.report.palette import (
+    CONTRAST_TO_WHITE_MIN,
+    DELTA_E_MIN,
+    DISTINCT_LINES,
+    contrast_to_white,
+    delta_e,
+    line_color,
+    line_colors,
+)
 from icewizard.report.png import PNG_SIGNATURE, read_png
 from icewizard.report.ranking_chart import (
     HALF_HEIGHT,
+    LABEL_GAP,
+    MARGIN_LEFT,
     MARGIN_RIGHT,
     MAX_DAYS,
     RANKING_IMAGE_KEY,
@@ -65,7 +89,7 @@ MOSCOW = "Europe/Moscow"
 ARCHIVE_HOURS = 72
 FORECAST_HOURS = 72
 HOURS = ARCHIVE_HOURS + FORECAST_HOURS
-#: Момент расчёта: сутки 03.01 по московскому времени — столбец-якорь строк.
+#: Момент расчёта: сутки 03.01 по московскому времени — сутки расчёта в шапке.
 GENERATED = datetime(2025, 1, 3, 6, tzinfo=UTC)
 #: Сутки 05.01 в поясе локации: UTC 04.01 21:00 … 05.01 20:00 (МСК = UTC+3).
 DAY_5_HOURS = range(93, 117)
@@ -337,36 +361,83 @@ def test_ranking_image_name_and_key_are_reserved() -> None:
 # --- Вёрстка: строки, клетки, ломаная и перенос (ICE-79, Q19) ------------------
 
 
-def test_rows_go_by_place_of_the_anchor_column() -> None:
-    """Строки стоят по месту в столбце-якоре, и место есть у каждой локации (Q19, ICE-85).
+def test_rows_go_by_place_of_the_first_column() -> None:
+    """Строки стоят по местам первой колонки, и список слева — её рейтинг (ICE-100, ICE-85).
 
-    Якорь — сутки составления прогноза: в этом столбце ломаная начинается в своей
-    строке. Локация вне рейтинга целевого момента (у «Озера Глубокого» порог льда из
-    конфига выше любого её льда) стоит в таблице наравне со всеми: картинка
-    показывает всё окно прогноза, а не целевой момент, и место в этих сутках у неё
-    есть (ICE-85).
+    Первая колонка оси — начало окна: в ней ломаная начинается в своей строке, а
+    подписи слева идут сверху вниз по её местам, поэтому номер перед именем был бы
+    повторением порядка. Локация вне рейтинга целевого момента (у «Озера Глубокого»
+    порог льда из конфига выше любого её льда) стоит в таблице наравне со всеми:
+    картинка показывает всё окно прогноза, а не целевой момент, и место в этих сутках
+    у неё есть (ICE-85).
     """
     chart = _chart()
-    assert chart.days[chart.anchor_index] == DAY_3
-    assert chart.today_index == chart.anchor_index  # якорь — сутки расчёта
-    anchors = [row.place[chart.anchor_index] for row in chart.rows]
-    assert anchors == list(range(1, len(anchors) + 1))  # сплошной ряд без дыр и повторов
-    assert [row.label(chart.anchor_index) for row in chart.rows] == [
-        f"{place}. {row.name}" for place, row in enumerate(chart.rows, start=1)
+    assert chart.days[chart.start_index] == chart.days[0] == date(2025, 1, 1)
+    assert chart.days[chart.today_index or 0] == DAY_3
+    starts = [row.place[chart.start_index] for row in chart.rows]
+    known = sorted(place for place in starts if place is not None)
+    assert known == list(range(1, len(known) + 1))  # сплошной ряд без дыр и повторов
+    assert starts[: len(known)] == known  # места идут сверху вниз по возрастанию
+    # Номер перед именем не печатается: место в списке и есть место этих суток, а у
+    # строки без места в первой колонке стоит прочерк (ICE-100, P7).
+    assert [row.label(chart.start_index) for row in chart.rows] == [
+        row.name if row.place[chart.start_index] is not None else f"— {row.name}"
+        for row in chart.rows
     ]
+    # В первой колонке клетка строки — клетка той локации, которую строка называет:
+    # в остальных столбцах имя у места другое, и кто там стоит, показывает ломаная
+    # (ICE-99).
+    for index, row in enumerate(chart.rows):
+        assert row.cell_row(chart.start_index) == (
+            None if row.place[chart.start_index] is None else index
+        )
     # Строка вне рейтинга — в общем ряду мест, а не с прочерком: на картинке нет
     # понятия «исключён из рейтинга» (ICE-85).
-    assert _row(chart, "glubokoe").place[chart.anchor_index] is not None
-    # Подписи строк стоят в своих строках: место в подписи — место этой строки.
+    assert _row(chart, "glubokoe").place[chart.start_index] is not None
+    # Подписи строк стоят в своих строках, а выровнены по правому краю — к таблице:
+    # список читается как продолжение её первой колонки (ICE-100).
     for index, row in enumerate(chart.rows):
         label = next(
             text
             for text in chart.primitives
             if isinstance(text, Text)
-            and text.text == row.label(chart.anchor_index)
-            and text.align != "center"
+            and text.text == row.label(chart.start_index)
+            and text.align == "right"
         )
+        assert label.x == pytest.approx(chart.left_labels_x)
         assert label.y == pytest.approx(chart.row_center(index))
+
+
+def test_the_list_on_the_right_is_the_ranking_of_the_last_column() -> None:
+    """Список справа — рейтинг последней колонки: имена сверху вниз по местам (ICE-100).
+
+    Подписи справа стоят в строках своих мест, поэтому список читается как рейтинг
+    последних суток окна: первое имя — место 1. Значит, по картинке видно и с чего
+    окно началось (список слева), и чем кончилось (список справа). Локация без места
+    в последней колонке в список не попадает: места у неё там нет, и номер
+    придумывать нечего (P7).
+    """
+    chart = _chart()
+    assert chart.days[chart.end_index] == chart.days[-1] == LAST_DAY
+    ordered = sorted(
+        (row.place[chart.end_index], row.name)
+        for row in chart.rows
+        if row.place[chart.end_index] is not None
+    )
+    assert chart.right_labels == tuple(name for _, name in ordered)
+    assert len(chart.right_labels) == len(chart.rows)  # короткий ряд несёт место дальше (Q19)
+    for place, name in enumerate(chart.right_labels, start=1):
+        text = next(
+            prim
+            for prim in chart.primitives
+            if isinstance(prim, Text)
+            and prim.text == name
+            and prim.align == "left"
+            and prim.x == pytest.approx(chart.right_labels_x)
+        )
+        assert text.y == pytest.approx(chart.place_center(place))
+    # Места за окно меняются, иначе два списка совпали бы и проверять было бы нечего.
+    assert [row for row in chart.rows if row.place[chart.start_index] != row.place[chart.end_index]]
 
 
 def test_places_change_over_days_and_stay_unique() -> None:
@@ -379,7 +450,8 @@ def test_places_change_over_days_and_stay_unique() -> None:
     """
     chart = _chart()
     rows = list(chart.rows)
-    assert all(row.place[chart.anchor_index] is not None for row in rows)
+    # К концу окна место есть у каждой строки: величина туда переносится (Q19).
+    assert all(row.place[chart.end_index] is not None for row in rows)
     moved = [row for row in rows if len(set(row.place)) > 1]
     assert moved, "места ни разу не поменялись: ломаная ничего не показывает"
     for index in range(len(chart.days)):
@@ -426,6 +498,40 @@ def test_place_line_has_vertices_in_cell_centers() -> None:
     assert expected
 
 
+def test_each_column_is_the_ranking_of_its_own_day() -> None:
+    """Столбец — рейтинг своих суток, а числа едут по таблице вместе с ломаной (FR-26, ICE-99).
+
+    Место считается по величинам этих суток, поэтому сверху вниз лёд не растёт —
+    как и в рейтинге отчёта за эти сутки, — а клетка строки места принадлежит той
+    локации, которая это место заняла. Строка картинки — место, а не локация:
+    числа одной локации стоят в разных строках разных столбцов, но всегда там, где
+    проходит её ломаная, иначе подпись и линия говорили бы разное.
+    """
+    chart = _chart()
+    for index in range(len(chart.days)):
+        by_place = {row.place[index]: row for row in chart.rows if row.place[index] is not None}
+        ice: list[float] = []
+        for place in range(1, len(by_place) + 1):
+            value = by_place[place].ice_m[index]
+            assert value is not None  # место есть только у локации с величиной этих суток
+            ice.append(value)
+        assert ice == sorted(ice, reverse=True)  # рейтинг FR-26, но по своим суткам
+    # Локация, менявшая место, обязана переехать и клетками: строка клетки — место,
+    # а не строка таблицы раз и навсегда.
+    moved = [row for row in chart.rows if len({p for p in row.place if p is not None}) > 1]
+    assert moved, "места ни разу не поменялись: клетки столбцов совпали бы со строками локаций"
+    for row in moved:
+        days = [index for index, place in enumerate(row.place) if place is not None]
+        assert len({row.cell_row(index) for index in days}) > 1
+        for index in days:
+            row_index = row.cell_row(index)
+            assert row_index is not None
+            snow = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 0))
+            ice_text = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 1))
+            assert snow.text == row.snow_text(index)
+            assert ice_text.text == row.ice_text(index)
+
+
 def test_location_out_of_ranking_has_its_own_line() -> None:
     """Локация вне рейтинга целевого момента нарисована своей ломаной (ICE-85).
 
@@ -435,9 +541,9 @@ def test_location_out_of_ranking_has_its_own_line() -> None:
     """
     chart = _chart()
     row = _row(chart, "glubokoe")
-    assert row.place[chart.anchor_index] is not None
+    assert row.place[chart.start_index] is not None
     assert chart.place_line(row)
-    assert row.ice_text(chart.anchor_index) != ""  # величины свои, они и стоят в клетке
+    assert row.ice_text(chart.start_index) != ""  # величины свои, они и стоят в клетке
     assert row.color == line_color(chart.rows.index(row))
 
 
@@ -464,14 +570,20 @@ def test_cell_texts_stand_in_their_halves() -> None:
 
     Величины берутся из суток отчёта как есть: картинка ничего не пересчитывает, и
     число на ней обязано совпасть с числом в отчёте за те же сутки. Порядок — снег
-    над льдом, как они лежат в природе (ICE-81).
+    над льдом, как они лежат в природе (ICE-81). Клетка — место этих суток: её
+    строку даёт место локации, и там же стоит вершина её ломаной (ICE-99).
     """
     report = _report(_cases())
     chart = _chart(report)
+    row = _row(chart, "beloe")
     item = _item(report, "beloe")
-    day = next(row for row in item.daily if row.day == date(2025, 1, 4))
+    day = next(entry for entry in item.daily if entry.day == date(2025, 1, 4))
     index = chart.days.index(date(2025, 1, 4))
-    row_index = chart.rows.index(_row(chart, "beloe"))
+    place = row.place[index]
+    assert place is not None
+    row_index = row.cell_row(index)
+    assert row_index is not None and row_index == place - 1
+    assert chart.row_center(row_index) == pytest.approx(chart.place_center(place))
     snow = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 0))
     ice = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 1))
     assert ice.text == cm_value(day.h_ice_m)
@@ -498,17 +610,21 @@ def test_day_without_data_is_carried_and_muted() -> None:
 
     Перенос — уговор картинки, а не ноль вместо пропуска: число остаётся прежним, а
     цвет говорит, что это не замер этих суток; о переносе сказано и в подвале.
+    Клетка при этом едет вместе с местом этих суток (ICE-99): перенесённая величина
+    получает место, посчитанное по ней же, а не остаётся в строке прошлых суток.
     """
     chart = _chart()
     row = _row(chart, "tihvino")
-    row_index = chart.rows.index(row)
     index = chart.days.index(DAY_5)
     assert not row.is_carried(index - 1)
     assert row.is_carried(index)
     assert row.ice_m[index] == row.ice_m[index - 1]
     assert row.snow_m[index] == row.snow_m[index - 1]
-    carried = _text_at(chart, chart.day_center(index), chart.half_center(row_index, 0))
-    own = _text_at(chart, chart.day_center(index - 1), chart.half_center(row_index, 0))
+    carried_index = row.cell_row(index)
+    own_index = row.cell_row(index - 1)
+    assert carried_index is not None and own_index is not None
+    carried = _text_at(chart, chart.day_center(index), chart.half_center(carried_index, 0))
+    own = _text_at(chart, chart.day_center(index - 1), chart.half_center(own_index, 0))
     assert carried.text == own.text
     assert carried.color == MUTED and own.color == INK
     # Перенесённое число не подменяет место: сутки с величиной место имеют (FR-26).
@@ -579,10 +695,18 @@ def test_header_names_days_and_marks_the_run() -> None:
     assert len(seams) == 1
     assert seams[0].x0 == pytest.approx(chart.x_of(chart.today_index or 0))
     assert seams[0].dash == 5
+    # Дата расчёта отмечена пунктиром вдвое толще решётки: на печати он виден, а
+    # решётка под ним не превращается в частокол (FR-30).
+    assert seams[0].width == 2
+    assert all(
+        prim.width == 1
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == TABLE_GRID
+    )
 
 
 
-# --- Ось, якорь, подвал и шрифт (FR-27, FR-37, FR-38, NFR-9) -------------------
+# --- Ось, списки имён, подвал и шрифт (FR-27, FR-37, FR-38, NFR-9) -------------
 
 
 def test_long_window_is_thinned_and_the_footer_says_so() -> None:
@@ -627,82 +751,328 @@ def test_short_window_shows_every_day_without_a_note() -> None:
 def test_history_run_has_no_today_column_or_seam() -> None:
     """Прогон за прошлое: суток расчёта в окне нет — ни пунктира, ни чужой даты (P7).
 
-    Строки тогда стоят по ближайшим суткам оси (у прошлого окна — по последним), и
-    подзаголовок называет именно их дату: подписать «сегодня» вчерашние сутки было
-    бы неправдой, а пунктир на чужом столбце — обманом.
+    Списки имён названы сутками оси, а не «сегодня»: первой колонкой окна и
+    последней (ICE-100). Подписать «сегодня» вчерашние сутки было бы неправдой, а
+    пунктир на чужом столбце — обманом: суток расчёта в окне прогона за прошлое нет
+    вовсе, и картинка об этом молчит.
     """
     past = _chart(_report(_cases(), generated_at=datetime(2025, 2, 20, 6, tzinfo=UTC)))
     assert past.today_index is None
-    assert past.anchor_index == len(past.days) - 1
-    assert past.days[past.anchor_index] == LAST_DAY
+    assert past.start_index == 0 and past.end_index == len(past.days) - 1
+    assert past.days[past.start_index] == date(2025, 1, 1)
+    assert past.days[past.end_index] == LAST_DAY
     assert not [pri for pri in past.primitives if isinstance(pri, Line) and pri.color == SEAM]
-    assert "МЕСТА СТРОК — НА 07.01.2025" in " ".join(past.subtitle)
-    # Место есть у всех шести локаций: строка вне рейтинга — тоже строка окна (ICE-85).
-    assert [row.label(past.anchor_index).split(".")[0] for row in past.rows] == [
-        "1",
-        "2",
-        "3",
-        "4",
-        "5",
-        "6",
-    ]
+    assert "СЛЕВА — МЕСТА НА 01.01.2025, СПРАВА — НА 07.01.2025" in " ".join(past.subtitle)
+    # Конец окна назван списком из шести имён: строка вне рейтинга — тоже строка окна
+    # (ICE-85), и место у неё к концу окна есть (Q19).
+    assert len(past.right_labels) == len(past.rows) == 6
 
     early = _chart(_report(_cases(), generated_at=datetime(2024, 12, 20, 6, tzinfo=UTC)))
     assert early.today_index is None
-    assert early.anchor_index == 0
-    assert early.days[early.anchor_index] == date(2025, 1, 1)
-    assert "МЕСТА СТРОК — НА 01.01.2025" in " ".join(early.subtitle)
+    assert early.start_index == 0 and early.end_index == len(early.days) - 1
+    assert early.days[early.start_index] == date(2025, 1, 1)
+    assert "СЛЕВА — МЕСТА НА 01.01.2025, СПРАВА — НА 07.01.2025" in " ".join(early.subtitle)
 
 
-def test_forecast_band_and_grid_frame_the_table() -> None:
-    """Прогнозная часть подсвечена с первых прогнозных суток, сетка — по границам клеток (FR-10)."""
+#: То́на клетки: два ответа про пригодность, у каждого — своя ступень для выходных
+#: (ICE-104, ICE-105). Семейство тона отвечает про пригодность, ступень внутри семейства —
+#: про день недели.
+SUITABLE_TONES = (SUITABLE_CELL, WEEKEND_SUITABLE_CELL)
+UNSUITABLE_TONES = (UNSUITABLE_CELL, WEEKEND_UNSUITABLE_CELL)
+CELL_TONES = SUITABLE_TONES + UNSUITABLE_TONES
+
+
+def test_grid_frames_the_table() -> None:
+    """Решётка идёт по границам столбцов и клеток и видна на заливке (FR-26, FR-30, ICE-105).
+
+    Решётка таблицы — не сетка графика: её линии лежат на заливке клетки, а не на белой
+    бумаге, и прежний тон линий графика сливался с нею (ΔE 6.3 до пригодной клетки против
+    порога :data:`~icewizard.report.palette.DELTA_E_MIN` 20). Краска у всей решётки одна:
+    у таблицы нет дорожек и осей, поэтому рамка — та же линия клетки, только крайняя, а
+    верх таблицы — горизонталь над шапкой.
+    """
     chart = _chart()
-    assert chart.forecast_index == chart.days.index(date(2025, 1, 4))
-    bands = [
-        prim for prim in chart.primitives if isinstance(prim, Rect) and prim.color == FORECAST_BAND
+    vertical = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == TABLE_GRID and prim.x0 == prim.x1
     ]
-    assert len(bands) == 1
-    band = bands[0]
-    assert band.x0 == pytest.approx(chart.x_of(chart.forecast_index))
-    assert band.x1 == pytest.approx(chart.x_right)
-    assert band.y0 == pytest.approx(chart.rows_top)
-    assert band.y1 == pytest.approx(chart.rows_bottom)
-    vertical = sorted(
-        prim.x0
+    assert sorted(prim.x0 for prim in vertical) == [
+        pytest.approx(chart.x_of(index)) for index in range(len(chart.days) + 1)
+    ]
+    assert all(
+        prim.y0 == pytest.approx(chart.header_top) and prim.y1 == pytest.approx(chart.rows_bottom)
+        for prim in vertical
+    ), "вертикаль решётки идёт через шапку: от верха таблицы до её низа"
+    horizontal = [
+        prim
         for prim in chart.primitives
-        if isinstance(prim, Line) and prim.color == GRID and prim.x0 == prim.x1
-    )
-    assert vertical == [pytest.approx(chart.x_of(index)) for index in range(1, len(chart.days))]
-    horizontal = sorted(
-        prim.y0
-        for prim in chart.primitives
-        if isinstance(prim, Line) and prim.color == GRID and prim.y0 == prim.y1
-    )
-    assert horizontal == [
+        if isinstance(prim, Line) and prim.color == TABLE_GRID and prim.y0 == prim.y1
+    ]
+    assert sorted(prim.y0 for prim in horizontal) == [pytest.approx(chart.header_top)] + [
         pytest.approx(chart.rows_top + index * chart.cell_height)
         for index in range(len(chart.rows) + 1)
     ]
-    frame = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == AXIS]
-    assert len(frame) == 4  # рамка: верх, низ и две боковые линии
+    assert all(
+        prim.x0 == pytest.approx(chart.x_left) and prim.x1 == pytest.approx(chart.x_right)
+        for prim in horizontal
+    )
+    # «Сливается с фоном» — это расстояние до заливки: решётку читают границей клетки, и
+    # меряет это палитра (ICE-87), а не глаз. Чужой линией решётка тоже не читается: до
+    # ближайшего цвета ломаной — не меньше порога.
+    assert contrast_to_white(TABLE_GRID) >= CONTRAST_TO_WHITE_MIN
+    for tone in CELL_TONES:
+        assert delta_e(TABLE_GRID, tone) >= DELTA_E_MIN, f"решётка сливается с заливкой {tone}"
+    worst = min(delta_e(TABLE_GRID, color) for color in line_colors(DISTINCT_LINES))
+    assert worst >= DELTA_E_MIN, f"решётка читается цветом чужой ломаной: ΔE {worst:.1f}"
+
+
+def _fill_at(chart: RankingChart, row: RankingRow, index: int) -> Rect:
+    """Заливка клетки этих суток: по ней читается пригодность суток (ICE-104)."""
+    row_index = row.cell_row(index)
+    assert row_index is not None
+    found = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Rect)
+        and prim.x0 == pytest.approx(chart.x_of(index))
+        and prim.y0 == pytest.approx(chart.rows_top + row_index * chart.cell_height)
+    ]
+    assert len(found) == 1, (
+        f"у клетки {row.location_id} суток {chart.days[index]} заливок: {len(found)}"
+    )
+    return found[0]
+
+
+def test_cell_is_filled_by_the_suitability_of_its_day() -> None:
+    """Клетка залита по пригодности своих суток: голубая — можно, розовая — нельзя (ICE-104).
+
+    Пригодность считается по порогам той локации, чьи числа в клетке стоят, — и по тем
+    же признакам, что отсекают локацию из рейтинга (FR-25). В наборе проверки лёд
+    «Озера Глубокое» (15–24 см) не дотягивает до её порога 50 см, и все её клетки
+    розовые, хотя такой же лёд у остальных по общим порогам пригоден: заливка отвечает
+    про локацию этих чисел, а не про водоём вообще. И отвечает она за каждые сутки
+    отдельно: у «Озера Дальнее» первые сутки без данных — клетки нет вовсе, и заливать
+    нечего (P7), а клетка, перенёсшая величину с прошлых суток, залита по той самой
+    величине, что в ней стоит (Q19).
+
+    Заливка накрывает ровно свою клетку и лежит первой — под решёткой, ломаной, числами и
+    датами (ICE-99): тон задаёт фон, а нарисованное на нём остаётся на виду. Ступень
+    выходного здесь не проверяется: за неё отвечает своя проверка (ICE-105), а эта читает
+    семейство тона — ответ про пригодность.
+    """
+    chart = _chart()
+    fills = [
+        prim for prim in chart.primitives if isinstance(prim, Rect) and prim.color in CELL_TONES
+    ]
+    cells = [
+        (row, index)
+        for row in chart.rows
+        for index in range(len(chart.days))
+        if row.cell_row(index) is not None
+    ]
+    assert len(fills) == len(cells)  # заливка есть у каждой клетки и только у клетки
+    for row, index in cells:
+        fill = _fill_at(chart, row, index)
+        assert fill.x1 - fill.x0 == pytest.approx(chart.day_width)
+        assert fill.y1 - fill.y0 == pytest.approx(chart.cell_height)
+        family = SUITABLE_TONES if row.is_suitable(index) else UNSUITABLE_TONES
+        assert fill.color in family
+    # Направление правила: решает порог самой локации, а не общий порог прогона.
+    assert all(
+        _fill_at(chart, _row(chart, "glubokoe"), index).color in UNSUITABLE_TONES
+        for index in range(len(chart.days))
+    )
+    assert all(
+        _fill_at(chart, _row(chart, "senezh"), index).color in SUITABLE_TONES
+        for index in range(len(chart.days))
+    )
+    # Клетки без данных нет — и заливки на её месте тоже; у суток с данными есть.
+    dalnee = _row(chart, "dalnee")
+    assert dalnee.cell_row(0) is None
+    assert _fill_at(chart, dalnee, 1).color in SUITABLE_TONES
+    painted = [index for index, prim in enumerate(chart.primitives) if prim in fills]
+    inked = [
+        index
+        for index, prim in enumerate(chart.primitives)
+        if isinstance(prim, Line) or (isinstance(prim, Text) and prim.align == "center")
+    ]
+    assert painted and max(painted) < min(inked)
+
+
+def test_weekend_columns_are_shaded_darker() -> None:
+    """Клетки субботы и воскресенья залиты глубже — как столбцы выходных на графике (ICE-105).
+
+    Выходные читают по всей таблице, а не по подписи даты: подписи ``ДД.ММ`` стоят в
+    каждой шапке, и без ступени два дня недели из семи по таблице не найти — тот же довод,
+    каким выходные подсвечены на графике водоёма. Ступень идёт тем же тоном, что и у
+    будней, поэтому подсветка пригодности не теряется: в выходные есть и голубые клетки,
+    и розовые, и между собой они расходятся не меньше порога палитры. День недели берётся
+    у самих суток столбца: у столбца одна дата и на шапку, и на числа.
+    """
+    chart = _chart()
+    weekend = [index for index, day in enumerate(chart.days) if day.weekday() >= 5]
+    assert weekend, "в наборе проверки нет выходных — ступень не на чем проверить"
+    for row in chart.rows:
+        for index, day in enumerate(chart.days):
+            if row.cell_row(index) is None:
+                continue
+            tone = _fill_at(chart, row, index).color
+            if day.weekday() >= 5:
+                expected = (
+                    WEEKEND_SUITABLE_CELL if row.is_suitable(index) else WEEKEND_UNSUITABLE_CELL
+                )
+            else:
+                expected = SUITABLE_CELL if row.is_suitable(index) else UNSUITABLE_CELL
+            assert tone == expected, f"сутки {day} в клетке {row.location_id}: {tone}"
+    # Ступень — тот же ответ, а не третий: она мельче порога палитры и глубже будней.
+    for weekday_tone, weekend_tone in (
+        (SUITABLE_CELL, WEEKEND_SUITABLE_CELL),
+        (UNSUITABLE_CELL, WEEKEND_UNSUITABLE_CELL),
+    ):
+        assert contrast_to_white(weekend_tone) > contrast_to_white(weekday_tone)
+        assert delta_e(weekday_tone, weekend_tone) < DELTA_E_MIN
+    # В выходные подсветка пригодности остаётся на месте: «нельзя» и «можно» там есть, и
+    # расходятся они между собой не меньше, чем в будни.
+    glubokoe = _row(chart, "glubokoe")
+    senezh = _row(chart, "senezh")
+    for index in weekend:
+        assert _fill_at(chart, glubokoe, index).color == WEEKEND_UNSUITABLE_CELL
+        assert _fill_at(chart, senezh, index).color == WEEKEND_SUITABLE_CELL
+    assert delta_e(WEEKEND_SUITABLE_CELL, WEEKEND_UNSUITABLE_CELL) >= DELTA_E_MIN
+
+
+def test_cell_fills_differ_between_themselves_and_leave_the_ink_readable() -> None:
+    """То́на клеток расходятся между собой, а нарисованное читается поверх них (ICE-87).
+
+    Заливка — ответ картинки на вопрос «можно ли кататься в эти сутки», и носитель
+    ответа один: цвет. Отвечать за два состояния он может, только если сами состояния
+    различимы: между заливками ΔE 21.0 при пороге
+    :data:`~icewizard.report.palette.DELTA_E_MIN` 20. «Нельзя» глубже «можно» — запрет
+    читается первым, — а обе заливки светлее чернил клетки и отстоят от каждого цвета
+    палитры ломаных: числа и линии на заливке не пропадают (ΔE к чернилам 84.8 и 78.5,
+    к ближайшему цвету ломаной 49.9 и 42.4). Ступень выходного (ICE-105) ответ не
+    добавляет, а повторяет его глубже: любая голубая клетка от любой розовой отстоит не
+    меньше порога (худшая пара — будни «нельзя» и выходной «можно», ΔE 20.7), а сама
+    ступень мельче порога — иначе выходной читался бы третьим состоянием. Обе выходные
+    заливки тоже светлее чернил и не спорят с ломаными (ΔE 80.6 и 74.7, 44.9 и 38.0).
+    """
+    for blue in SUITABLE_TONES:
+        for pink in UNSUITABLE_TONES:
+            apart = delta_e(blue, pink)
+            assert apart >= DELTA_E_MIN, f"клетки {blue} и {pink} не различить: ΔE {apart:.1f}"
+    assert contrast_to_white(UNSUITABLE_CELL) > contrast_to_white(SUITABLE_CELL) > 1.0
+    for name, fill in (
+        ("голубая", SUITABLE_CELL),
+        ("розовая", UNSUITABLE_CELL),
+        ("голубая выходного", WEEKEND_SUITABLE_CELL),
+        ("розовая выходного", WEEKEND_UNSUITABLE_CELL),
+    ):
+        assert delta_e(fill, INK) >= DELTA_E_MIN, f"{name} заливка спорит с числами клетки"
+        worst = min(delta_e(fill, color) for color in line_colors(DISTINCT_LINES))
+        assert worst >= DELTA_E_MIN, f"{name} заливка спорит с цветом ломаной: ΔE {worst:.1f}"
+
+
+def _shades(chart: RankingChart) -> tuple[Rect, ...]:
+    """Подложки прогнозной части окна: их на картинке не должно быть ни одной (ICE-104).
+
+    Подложка прогноза и заливка пригодной клетки — один и тот же тон
+    (:data:`FORECAST_BAND` и :data:`SUITABLE_CELL`, а с ICE-105 и
+    :data:`WEEKEND_SUITABLE_CELL`), поэтому различает их не цвет, а охват: подложка шла от
+    столбца стыка до правого края таблицы и по всей её высоте, то есть накрывала линии
+    решётки внутри себя, а заливка накрывает одну клетку и дальше её границ не идёт.
+    Ищем накрывающие: заливки — те, что лежат ровно в клетке.
+    """
+    columns = [chart.x_of(index) for index in range(1, len(chart.days))]
+    rows = [chart.rows_top + index * chart.cell_height for index in range(1, len(chart.rows))]
+    return tuple(
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Rect)
+        and prim.color == FORECAST_BAND
+        and (
+            any(prim.x0 < x < prim.x1 for x in columns)
+            or any(prim.y0 < y < prim.y1 for y in rows)
+        )
+    )
+
+
+def test_forecast_part_of_the_window_is_not_shaded() -> None:
+    """Прогнозную часть окна картинка не подсвечивает: о прогнозе говорит пунктир (ICE-104).
+
+    До ICE-104 прогнозная часть подсвечивалась подложкой :data:`FORECAST_BAND`, и подвал
+    объяснял её. Владелец подсветку отменил: цвет клетки отвечает за пригодность суток, и
+    второй смысл того же тона читался бы как продолжение — «розовая клетка в прогнозе
+    значит что-то другое». О прогнозе говорит пунктир суток расчёта (FR-30), и подвал о
+    подсветке молчит — тем более в прогоне за прошлое, где объяснять нечего (P7).
+    """
+    chart = _chart()
+    assert chart.today_index is not None  # прогноз назван — пунктиром, и только им
+    assert not _shades(chart)
+    history = _chart(_report([_Case("senezh", "Озеро Сенеж", forecast=False)]))
+    assert not _shades(history)
+    assert "ПОДСВЕТКА" not in " ".join(history.footer)
+
+
+def test_suitability_needs_both_the_ice_and_the_snow_of_the_day() -> None:
+    """Пригодность суток — лёд не тоньше порога локации и снег не глубже её отсечки (FR-25).
+
+    Правило то же, которым ранжирование отсекает локацию из рейтинга (``ice_below_min``,
+    ``snow_blocked``), но применённое к величинам одной клетки: клетка отвечает за свои
+    сутки, а не за водоём, и снег в ней не украшение, а препятствие — по нему катание и
+    не считается. Судить не о чем, когда величин этих суток нет: ``ValueError``, а не
+    пригодность по умолчанию (P7) — клетки без данных на картинке не бывает, и молчаливая
+    заливка была бы ошибкой вёрстки, а не ответом.
+    """
+    row = RankingRow(
+        location_id="probe",
+        name="Проба",
+        place=(1, 2, 3, 4, 5),
+        ice_m=(0.10, 0.04, 0.10, 0.0, None),
+        snow_m=(0.01, 0.01, 0.20, 0.01, 0.01),
+        carried=(False,) * 5,
+        color=line_color(0),
+        thresholds=RankingThresholds(min_ice_m=0.07, snow_max_m=0.05),
+    )
+    assert row.is_suitable(0)  # лёд 10 см, снег 1 см: можно
+    assert not row.is_suitable(1)  # лёд 4 см — тоньше порога локации 7 см
+    assert not row.is_suitable(2)  # снег 20 см — глубже отсечки 5 см
+    assert not row.is_suitable(3)  # льда нет: кататься не по чему
+    with pytest.raises(ValueError, match="величин суток 4"):
+        row.is_suitable(4)
 
 
 
 def test_footer_explains_marks_and_names_sources() -> None:
-    """Подвал объясняет клетку и ломаную, называет источники сводкой и оговорку (FR-37, FR-38).
+    """Подвал объясняет строку, клетку и ломаную, источники сводкой и оговорку (FR-37, FR-38).
 
     Картинку пересылают отдельно от отчёта: без подвала перенесённое число читалось
     бы как замер этих суток, а расчёт — как измерение безымянного источника. Потому
     оговорка :data:`CHART_NOTE` и сводка источников стоят на самой картинке, а
     источники называются сводкой отчёта (ICE-91): мест на картинке сразу все, и
-    лицензия, повторённая у каждого водоёма, заняла бы подвал целиком.
+    лицензия, повторённая у каждого водоёма, заняла бы подвал целиком. Чья клетка в
+    строке, подвал тоже называет (ICE-99): подписи называют места крайних колонок, а
+    не строку, и без этой строки числа строки читались бы как числа её имени. Прочерк
+    объяснён: в наборе проверки есть локация без места в первой колонке (ICE-100).
+    Заливка клетки названа по своему правилу (ICE-104): цвет клетки читают как
+    пригодность суток, и без расшифровки он говорил бы «голубое / розовое» вместо
+    «можно / нельзя». Ступень выходного названа там же (ICE-105): глубина того же тона —
+    третий видимый ответ клетки, и без слова её читали бы как «почти нельзя».
     """
     chart = _chart()
     footer = " ".join(chart.footer)
+    assert "СТРОКА — МЕСТО ЭТИХ СУТОК" in footer
+    assert "ВЕЛИЧИНЫ ЛОКАЦИИ, ЗАНЯВШЕЙ ЭТО МЕСТО" in footer
+    assert "ИМЕНА СЛЕВА И СПРАВА — РЕЙТИНГИ ПЕРВОЙ И ПОСЛЕДНЕЙ КОЛОНОК" in footer
+    assert "В СУББОТУ И ВОСКРЕСЕНЬЕ ТОТ ЖЕ ТОН ГЛУБЖЕ" in footer
+    assert "ПРОЧЕРК ПЕРЕД ИМЕНЕМ" in footer
     assert "КЛЕТКА: СВЕРХУ — СНЕГ, СМ; СНИЗУ — ЛЁД, СМ" in footer
     assert "ПЕРЕНЕСЕНА С ПРЕДЫДУЩИХ СУТОК (Q19)" in footer
     assert "ЛОМАНАЯ — МЕСТО ЛОКАЦИИ ПО СУТКАМ" in footer
     assert "ПУНКТИР — СУТКИ СОСТАВЛЕНИЯ ПРОГНОЗА" in footer
-    assert "ПОДСВЕТКА — ПРОГНОЗНАЯ ЧАСТЬ ОКНА" in footer
+    assert "ЗАЛИВКА КЛЕТКИ — ПРИГОДНОСТЬ ЭТИХ СУТОК" in footer
+    assert "ГОЛУБАЯ — ЛЁД НЕ ТОНЬШЕ ПОРОГА ЛОКАЦИИ И СНЕГ НЕ ГЛУБЖЕ ЕЁ ОТСЕЧКИ" in footer
+    assert "РОЗОВАЯ — ИНАЧЕ" in footer
     assert FORECAST_ATTRIBUTION in footer  # второй источник окна назван
     assert f"(точки данных: {POINT})" in footer  # точка данных прогона — при источнике
     assert ATTRIBUTION not in footer  # полной подписи с точкой внутри подписи нет
@@ -712,25 +1082,24 @@ def test_footer_explains_marks_and_names_sources() -> None:
     assert any("Озеро Сенеж" in label for label in chart.labels)
 
 
-def test_footer_has_no_band_note_without_forecast() -> None:
-    """О подсветке говорят, только когда она есть: подписи к небывшему не бывает (P7).
+def test_footer_is_silent_about_the_dash_when_there_is_none() -> None:
+    """О прочерке подвал молчит, пока прочерка нет: объяснять небывшее незачем (P7).
 
-    Отчёт без прогнозной части — обычный случай ``history``: подсвечивать нечего, и
-    обещать подсветку в подвале нельзя.
+    Прочерк стоит у строки, которой в первой колонке места не нашлось (данных за эти
+    сутки не было). В наборе из одной локации с полным рядом прочерка нет, и подвал
+    о нём не говорит: иначе читатель искал бы на картинке знак, которого там нет.
     """
-    chart = _chart(_report([_Case("senezh", "Озеро Сенеж", forecast=False)]))
-    assert chart.forecast_index is None
-    assert "ПОДСВЕТКА" not in " ".join(chart.footer)
-    assert not [
-        prim for prim in chart.primitives if isinstance(prim, Rect) and prim.color == FORECAST_BAND
-    ]
+    chart = _chart(_report([_Case("senezh", "Озеро Сенеж")]))
+    assert all(row.place[chart.start_index] is not None for row in chart.rows)
+    assert "ПРОЧЕРК" not in " ".join(chart.footer)
 
 
 def test_all_labels_are_covered_by_the_stroke_font() -> None:
     """Все подписи картинки есть в штриховом шрифте: рамки вместо буквы не будет (NFR-9)."""
     chart = _chart()
     labels = (*chart.labels, *chart.subtitle, *chart.footer, chart.title)
-    assert any(label.startswith("1. Озеро") for label in chart.labels)
+    names = {row.name for row in chart.rows}
+    assert names <= set(chart.labels)  # в подписях стоят имена, а не «N. имя» (ICE-100)
     assert font.missing_chars(" ".join(labels)) == ()
 
 
@@ -747,10 +1116,27 @@ def test_summary_helpers_agree_with_the_scene() -> None:
     )
     assert chart.header_top < chart.rows_top < chart.rows_bottom < chart.height
     assert chart.x_left < chart.x_right < chart.width
-    assert chart.width == int(round(chart.x_right + MARGIN_RIGHT))
+    # Оба списка прижаты к таблице одним и тем же просветом (ICE-100).
+    assert chart.left_labels_x == pytest.approx(chart.x_left - LABEL_GAP)
+    assert chart.right_labels_x == pytest.approx(chart.x_right + LABEL_GAP)
+    # Ширина листа — таблица, просвет, самая длинная подпись справа и поле; самое
+    # длинное имя справа кончается ровно у правого поля листа, а самое длинное слева
+    # начинается у левого: колонки посчитаны по ним (ICE-100).
+    right_width = max(font.text_width(text) for text in chart.right_labels)
+    assert right_width > 0
+    assert chart.width == int(round(chart.x_right + LABEL_GAP + right_width + MARGIN_RIGHT))
+    assert chart.right_labels_x + right_width == pytest.approx(chart.width - MARGIN_RIGHT)
+    left_width = max(
+        font.text_width(prim.text)
+        for prim in chart.primitives
+        if isinstance(prim, Text) and prim.align == "right"
+    )
+    assert chart.left_labels_x - left_width == pytest.approx(MARGIN_LEFT)
     assert chart.background == WHITE
-    # Строки идут по месту в столбце-якоре, и место есть у каждой: строк без места
-    # в наборе проверки нет (ICE-85).
-    anchors = [row.place[chart.anchor_index] for row in chart.rows]
-    assert anchors == list(range(1, len(anchors) + 1))
+    # Строки идут по местам первой колонки: без места — в конец, и таких строк в
+    # наборе проверки одна (ICE-100).
+    starts = [row.place[chart.start_index] for row in chart.rows]
+    known = [place for place in starts if place is not None]
+    assert known == list(range(1, len(known) + 1))
+    assert starts == [*known, *[None] * (len(starts) - len(known))]
 

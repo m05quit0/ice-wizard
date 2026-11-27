@@ -44,6 +44,7 @@ from icewizard.report.chart import (
     GRID,
     ICE,
     ICE_FILL,
+    ICE_HEIGHT,
     INK,
     MEASUREMENT,
     MUTED,
@@ -76,8 +77,8 @@ from icewizard.report.palette import (
 )
 from icewizard.report.png import PNG_SIGNATURE, encode_png, read_png
 from icewizard.report.raster import WHITE, Band, Canvas, Line, Polygon, Rect, Text
-from icewizard.snow import SnowParams
-from icewizard.state import StateSeries, integrate
+from icewizard.snow import SnowCover, SnowParams
+from icewizard.state import StateSeed, StateSeries, integrate
 
 UTC = timezone.utc
 START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -86,6 +87,8 @@ ARCHIVE_HOURS = 48
 FORECAST_HOURS = 96
 #: Индексы часов, целиком попадающих в сутки 04.01 по московскому времени (03:00…02:00).
 DAY_4_HOURS = range(69, 93)
+#: Толщина слоя в замере «льда нет»: 4 см снежуры лежат на воде, а не на льду (1.6, 1.8.E п.9).
+OBSERVED_SNOW_M = 0.04
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
 #: Вид осадков по суткам окна: дождь, снег, смешанные, «без осадков» — по кругу (ICE-87).
 PRECIP_KINDS = (PrecipType.RAIN, PrecipType.SNOW, PrecipType.MIXED, PrecipType.NONE)
@@ -137,6 +140,7 @@ def _location(
     hours: int = ARCHIVE_HOURS + FORECAST_HOURS,
     drop: range | None = None,
     no_temp: range | None = None,
+    ice_free_hour: int | None = None,
     timezone: str = MOSCOW,
     corridor: bool = True,
     forecast: bool = True,
@@ -148,9 +152,13 @@ def _location(
 
     ``drop`` выбрасывает часы из ряда вовсе (их в ряду нет), ``no_temp`` оставляет
     часы на месте, но без температуры: так приходит хвост живого прогноза, и сутки,
-    состоящие целиком из таких часов, в отчёт не входят (ICE-90). ``window`` —
-    окно отчёта, по которому строится ось суток (ICE-94); без него ось идёт
-    сутками разбивки, как у отчёта, собранного без конвейера. ``measurements`` —
+    состоящие целиком из таких часов, в отчёт не входят (ICE-90). ``ice_free_hour`` —
+    час замера «льда нет» (``ice_thickness_m: 0``): его слой лёг в воду, а не на лёд,
+    и место слоя в сутках от него — «в воде» (1.8.E п.9, ICE-101). Такой час берут
+    из ``no_temp``: пропуск состояния не меняет, и слой остаётся в воде, а первый
+    посчитанный час морозит воду пор в тонкий лёд — место сменилось бы на «на льду».
+    ``window`` — окно отчёта, по которому строится ось суток (ICE-94); без него ось
+    идёт сутками разбивки, как у отчёта, собранного без конвейера. ``measurements`` —
     хроника полевых замеров (ICE-95), и приходят они готовыми: ряд ставил замеры
     конвейер, а вёрстка только показывает то, что ей дали (P2).
     """
@@ -168,11 +176,20 @@ def _location(
     )
     state = IceState(h_ice_m=0.09)
     forcing = series.to_forcing()
-    states = integrate(forcing, model="energy", init_state=state, snow=SnowParams())
+    seeds: tuple[StateSeed, ...] = ()
+    if ice_free_hour is not None:
+        seeds = (
+            StateSeed(
+                index=ice_free_hour,
+                h_ice_m=0.0,
+                column=SnowCover(SnowParams()).column_from_depth(OBSERVED_SNOW_M, on_water=True),
+            ),
+        )
+    states = integrate(forcing, model="energy", init_state=state, snow=SnowParams(), seeds=seeds)
     presets: dict[str, StateSeries] = {}
     if corridor:
         presets = {
-            name: integrate(forcing, model=name, init_state=state, snow=SnowParams())
+            name: integrate(forcing, model=name, init_state=state, snow=SnowParams(), seeds=seeds)
             for name in PRESET_MODELS
         }
     thresholds = RankingThresholds(min_ice_m=0.07, comfortable_ice_m=0.10, snow_max_m=0.05)
@@ -326,6 +343,34 @@ def test_chart_has_six_tracks_with_own_scales() -> None:
     assert snow.y_top == pytest.approx(snow.plot_top + TRACK_PAD)
 
 
+def test_ice_strip_is_half_again_taller() -> None:
+    """Полоса льда в полтора раза выше прежней: величины на ней читаются (ICE-102, FR-30).
+
+    Владелец посмотрел отчёт и попросил увеличить высоту инфо-полосы толщины льда в
+    полтора раза: величины на ней читались плохо. Дорожка идёт первой и несёт больше
+    всех — ступени суток заливкой и жирной линией, полосу коридора пресетов и две
+    подписи порогов, — а её шкала строится по ряду, поэтому прежние 150 пикселей на
+    живом отчёте давали около четырёх пикселей на сантиметр. Растёт она одна: высоты
+    соседей прежние, зато вместе с дорожкой растёт и её шкала — сантиметр льда берёт
+    в полтора раза больше пикселей. Шкала дорожки внутри не масштабируется ровно в
+    полтора раза (отступы ``TRACK_PAD`` и строка подписи от высоты не зависят), но
+    читаемость держит нижняя граница: на подставленном окне (6 суток, шкала 0…60 см)
+    сантиметру льда достаётся не меньше трёх пикселей против прежних 1.95.
+    """
+    chart = build_chart(_location())
+    assert chart is not None
+    ice = _track(chart, "ТОЛЩИНА ЛЬДА, СМ")
+    strip = ice.bottom - ice.top
+    assert strip == pytest.approx(ICE_HEIGHT)
+    assert strip == pytest.approx(225.0)  # прежние 150 пикселей плюс половина (ICE-102)
+    # Полоса льда — самая высокая из дорожек, и она же выше любой из них (ICE-88).
+    others = [track.bottom - track.top for track in chart.tracks if track is not ice]
+    assert strip > max(others)
+    # Шкала выросла вместе с дорожкой: пикселей на сантиметр льда стало больше.
+    per_cm = (ice.y_bottom - ice.y_top) / (ice.high - ice.low) / 100.0
+    assert per_cm >= 3.0
+
+
 def test_track_caption_row_carries_no_grey_explanation() -> None:
     """В строке подписи дорожки стоит только сама подпись: серых пояснений справа нет (ICE-89).
 
@@ -420,8 +465,8 @@ def test_all_labels_fit_the_stroke_font() -> None:
     """Все слова картинки покрыты шрифтом: рамки на месте буквы нет (NFR-9).
 
     Проверяются подписи, подвал и шапка разом: расшифровки стоят в подвале не всегда
-    (замер «ICE-95», знак снежуры «ICE-98»), и их слова обязаны быть в шрифте, а не
-    рамками на месте букв. Знак минус в подписях шкалы — дефис: он в шрифте тоже есть.
+    (замер «ICE-95», заливка и знак снежуры «ICE-101»), и их слова обязаны быть в шрифте,
+    а не рамками на месте букв. Знак минус в подписях шкалы — дефис: он в шрифте тоже есть.
     """
     hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
     chart = build_chart(_location(measurements=(_measurement(hour),)), model="energy")
@@ -429,7 +474,7 @@ def test_all_labels_fit_the_stroke_font() -> None:
     slushy = build_chart(_location(hours=ARCHIVE_HOURS + 48), model="energy")
     assert slushy is not None
     assert "Озеро Сенеж" in chart.labels  # имя водоёма
-    assert any("НИЖЕ НУЛЯ — СНЕЖУРА" in line for line in slushy.footer)  # слова знака
+    assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in slushy.footer)  # слова заливки и знака
     words: list[str] = []
     for part in (chart, slushy):
         words += [*part.labels, *part.footer, *part.subtitle]
@@ -520,7 +565,7 @@ def test_snow_steps_stand_on_snow_values() -> None:
     assert snow.scale == 100.0
 
 
-# --- Дорожка снега ниже нуля: снежура (1.8.E п.9, ICE-98) ----------------------
+# --- Дорожка снега: заливка на обе стороны нуля — снежура (1.8.E п.9, ICE-98, ICE-101) ---
 
 
 def _slush_indexes(item: LocationReport) -> list[int]:
@@ -533,89 +578,128 @@ def _slush_indexes(item: LocationReport) -> list[int]:
     return [index for index, row in enumerate(item.daily) if row.slush]
 
 
-def test_slush_days_stand_below_zero_and_are_filled() -> None:
-    """Сутки со снежурой стоят ниже нуля и залиты до нулевой линии (1.8.E п.9, ICE-98).
+def _slush_fills(chart: Chart) -> list[Polygon]:
+    """Фигуры заливки снежуры: по одной на каждый отрезок подряд идущих суток одной стороны.
 
-    Ноль дорожки — поверхность льда, а где льда нет — поверхность воды: слой, поры
-    которого заняла вода, стоит этажом ниже. Величина у снега и снежуры одна — толщина
-    по плотности слоя, — поэтому по одной линии состояние не прочитать, и снежура
-    отмечена заливкой до нулевой линии: по ней видно, что слой лежит в воде, а не на
-    льду. Уровень берётся у отчёта со знаком, а знак у него от состояния слоя: вёрстка
-    знака не выдумывает (P2).
+    Сторона у суток своя — «на льду» или «в воде», — и фигура через нуль залила бы ещё
+    и полосу, где слоя не было (P7), поэтому отрезков ровно столько, сколько смен места
+    у суток со снежурой (ICE-101).
     """
-    item = _location(hours=ARCHIVE_HOURS + 48)
-    chart = build_chart(item)
-    assert chart is not None
-    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
-    slush = _slush_indexes(item)
-    assert slush  # в подставленном окне снежура есть — иначе проверке нечего читать
-    # Шкала ушла ниже нуля и вмещает самый глубокий уровень: под нулём его не обрезают.
-    assert snow.low <= min(row.snow_level_m for row in item.daily) < 0.0
-    assert snow.high >= max(row.h_snow_m for row in item.daily)
-    zero = snow.y(0.0)
-    steps = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW]
-    for index in slush:
-        row = item.daily[index]
-        level = snow.y(-row.h_snow_m)
-        assert level > zero, row.day  # ниже нуля: вниз на экране значит глубже в воду
-        assert any(
-            prim.y0 == pytest.approx(prim.y1)
-            and prim.x0 == pytest.approx(chart.x_of(index))
-            and prim.y0 == pytest.approx(level)
-            for prim in steps
-        ), row.day
-    # Заливка: подряд идущие сутки снежуры — одна фигура во всю их ширину, сверху ступени
-    # ряда, снизу нулевая линия, и вся она ниже нуля.
-    assert all(before + 1 == after for before, after in zip(slush, slush[1:], strict=False))
-    fills = [
+    return [
         prim for prim in chart.primitives if isinstance(prim, Polygon) and prim.color == SLUSH_FILL
     ]
-    assert len(fills) == 1
-    fill = fills[0]
-    assert all(point[1] > zero for point in fill.points[:-2])
-    assert all(point[1] == pytest.approx(zero) for point in fill.points[-2:])
-    assert sorted(point[0] for point in fill.points[-2:]) == pytest.approx(
-        [chart.x_of(slush[0]), chart.x_of(slush[-1] + 1)]
-    )
-    # Нулевая линия — граница «на льду — в воде» — идёт через всю дорожку.
-    assert any(
-        isinstance(prim, Line)
-        and prim.color == MUTED
-        and prim.dash
-        and prim.y0 == pytest.approx(zero)
-        and prim.y1 == pytest.approx(zero)
-        and prim.x0 == pytest.approx(chart.x_left)
-        and prim.x1 == pytest.approx(chart.x_right)
-        for prim in chart.primitives
-    )
-    # Заливка не только объявлена в сцене, но и закрашена: в столбце самых глубоких суток
-    # снежуры под нулевой линией стоит её цвет — проверено по пикселям готового PNG.
+
+
+def _fill_pixels(chart: Chart, item: LocationReport, index: int) -> set[bytes]:
+    """Цвета пикселей столбца суток между нулевой линией и уровнем слоя — из готового PNG.
+
+    Проверка по пикселям говорит о том, что заливка не только объявлена в сцене, но и
+    закрашена на картинке: цвет берётся из пикселей отрендеренного файла, а не из
+    примитивов сцены.
+    """
     data = chart_png(item)
     assert data is not None
     width, _, pixels = read_png(data)
-    deepest = min(slush, key=lambda index: item.daily[index].snow_level_m)
-    x = int(chart.x_of(deepest)) + 5
-    rows = range(int(zero) + 1, int(snow.y(item.daily[deepest].snow_level_m)) + 1)
-    assert bytes(SLUSH_FILL) in {
-        bytes(pixels[(row * width + x) * 3 : (row * width + x) * 3 + 3]) for row in rows
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    row = item.daily[index]
+    x = int(chart.x_of(index)) + 5
+    zero = int(snow.y(0.0))
+    level = int(snow.y(row.snow_level_m))
+    return {
+        bytes(pixels[(row_index * width + x) * 3 : (row_index * width + x) * 3 + 3])
+        for row_index in range(min(zero, level) + 1, max(zero, level) + 1)
     }
 
 
-def test_slush_does_not_break_the_snow_line() -> None:
-    """Линия снега не рвётся на нуле: у снежуры та же величина, только со знаком (ICE-98).
+def _zero_line(chart: Chart, snow: Track) -> list[Line]:
+    """Нулевая линия дорожки снега: граница «на льду — в воде» (ICE-101)."""
+    return [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line)
+        and prim.color == MUTED
+        and prim.dash
+        and prim.y0 == pytest.approx(snow.y(0.0))
+        and prim.y1 == pytest.approx(snow.y(0.0))
+        and prim.x0 == pytest.approx(chart.x_left)
+        and prim.x1 == pytest.approx(chart.x_right)
+    ]
 
-    Пропуск суток линию рвёт (P7) — это проверяет проверка про разрыв ряда, — а снежура
-    нет: слой садится в воду и возвращается той же величиной, и по непрерывной линии видно,
-    куда слой делся и откуда вернулся. Переходов через нулевой уровень у линии ровно
-    столько, сколько у ряда смен «в воде — на льду»: лишний переход значил бы, что вёрстка
-    дорисовала то, чего в расчёте нет (P2), а пропавший — что часть ряда потерялась.
+
+def test_slush_is_filled_to_zero_on_both_sides() -> None:
+    """Снежура залита до нуля с обеих сторон: и мокрый слой на льду, и слой в воде (ICE-101).
+
+    Ноль дорожки — поверхность льда, а где льда нет — поверхность воды, и знак у
+    величины отвечает только на один вопрос: где лёд под слоем. В окне есть обе смены
+    места — сутки, где слой намок на льду, и сутки от замера «льда нет» (1.6), чей слой
+    лёг в воду, — поэтому заливок две: одна вверх от нуля, другая вниз. Мокрость
+    читается заливкой, место — знаком, а величина у обоих состояний одна, поэтому ни
+    того, ни другого по одной линии не прочитать (P1, P2).
     """
-    item = _location(hours=ARCHIVE_HOURS + 72)
+    item = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(90, 93), ice_free_hour=92)
+    chart = build_chart(item)
+    assert chart is not None
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    in_water = [index for index, row in enumerate(item.daily) if row.slush_in_water]
+    on_ice = [index for index, row in enumerate(item.daily) if row.slush_on_ice]
+    assert in_water and on_ice  # обе стороны нуля нарисованы — иначе проверке нечего читать
+    assert not set(in_water) & set(on_ice)
+    zero = snow.y(0.0)
+    # Шкала ушла ниже нуля и вмещает самый глубокий уровень: под нулём его не обрезают.
+    assert snow.low <= item.daily[in_water[0]].snow_level_m < 0.0
+    assert snow.high >= max(row.h_snow_m for row in item.daily)
+    # Ступени стоят на уровне суток со знаком: у суток в воде он отрицательный, и подпись
+    # у края называет ту же величину, что и линия (P1).
+    steps = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW]
+    for index in [*in_water, *on_ice]:
+        row = item.daily[index]
+        assert any(
+            prim.y0 == pytest.approx(prim.y1)
+            and prim.x0 == pytest.approx(chart.x_of(index))
+            and prim.y0 == pytest.approx(snow.y(row.snow_level_m))
+            for prim in steps
+        ), row.day
+    # Заливок две — по одной на сторону нуля: в каждой нулевая линия служит основанием, а
+    # глубиной — уровень своих суток, и чужая сторона в неё не заходит.
+    fills = _slush_fills(chart)
+    assert len(fills) == 2
+    in_water_fill = [fill for fill in fills if max(point[1] for point in fill.points) > zero]
+    on_ice_fill = [fill for fill in fills if min(point[1] for point in fill.points) < zero]
+    assert len(in_water_fill) == 1 and len(on_ice_fill) == 1
+    deep = item.daily[in_water[0]]
+    assert max(point[1] for point in in_water_fill[0].points) == pytest.approx(
+        snow.y(deep.snow_level_m)
+    )
+    assert all(point[1] == pytest.approx(zero) for point in in_water_fill[0].points[-2:])
+    shallow = item.daily[on_ice[-1]]
+    assert min(point[1] for point in on_ice_fill[0].points) == pytest.approx(
+        snow.y(shallow.snow_level_m)
+    )
+    assert all(point[1] == pytest.approx(zero) for point in on_ice_fill[0].points[-2:])
+    # Нулевая линия — граница «на льду — в воде» — идёт через всю дорожку.
+    assert _zero_line(chart, snow)
+    # Заливка не только объявлена в сцене, но и закрашена: её цвет стоит и под нулевой
+    # линией, и над ней — проверено по пикселям готового PNG.
+    assert bytes(SLUSH_FILL) in _fill_pixels(chart, item, in_water[0])
+    assert bytes(SLUSH_FILL) in _fill_pixels(chart, item, on_ice[-1])
+
+
+def test_slush_does_not_break_the_snow_line() -> None:
+    """Линия снега не рвётся на нуле: место слоя — знак, а состояние — заливка (ICE-101).
+
+    Пропуск суток линию рвёт (P7) — это проверяет проверка про разрыв ряда, — а смена места
+    нет: слой садится в воду и возвращается на лёд той же величиной, и по непрерывной линии
+    видно, куда слой делся и откуда вернулся. Переходов через нулевой уровень у линии ровно
+    столько, сколько у ряда смен «в воде — на льду»: лишний переход значил бы, что вёрстка
+    дорисовала смену, которой в расчёте нет (P2), а пропавший — что часть ряда потерялась.
+    """
+    item = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(90, 93), ice_free_hour=92)
     chart = build_chart(item)
     assert chart is not None
     snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
     slush = _slush_indexes(item)
     assert 0 < len(slush) < len(item.daily)  # снежура есть, и рядом с нею — сутки на льду
+    assert any(row.snow_level_m < 0.0 for row in item.daily)  # слой зашёл в воду и вернулся
     steps = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW]
     flat = [prim for prim in steps if prim.y0 == pytest.approx(prim.y1)]
     assert len(flat) == len(item.daily)  # ступень на каждые сутки: на снежуре разрыва нет
@@ -672,36 +756,54 @@ def test_window_without_slush_keeps_the_snow_track_plain() -> None:
 
 
 def test_slush_is_named_where_the_layer_lies() -> None:
-    """Снежура названа словом там, где нарисована: у края дорожки, в шапке и в подвале (ICE-98).
+    """Снежура названа словом там, где нарисована: у края дорожки, в шапке и в подвале (ICE-101).
 
-    Подпись величины у правого края говорит, как слой лежит: пропитанный водой — снежурой,
-    — и стоит она ниже нулевой линии, там же, где нарисован слой. Слово и место подписи
-    берутся из одного состояния слоя, что и высота линии: подпись, обещавшая снег там, где
-    нарисована вода, врала бы о картинке (P1). Расшифровка знака стоит в подвале тогда и
-    только тогда, когда на дорожке есть отрицательный уровень: картинка объясняет то, что
-    на ней нарисовано, и молчит о том, чего нет (P7).
+    Подпись величины у правого края называет слой пропитанным водой, а место подписи берётся
+    у знака уровня: мокрый слой на льду стоит выше нуля, слой в воде — ниже. И слово, и место
+    берутся из того же состояния слоя, что и высота линии: подпись, обещавшая снег там, где
+    нарисована вода, врала бы о картинке (P1). Поэтому же подпись «СНЕЖУРА» у суток на льду
+    стоит выше нуля — знак отвечает за место, а не за мокрость (ICE-101). Расшифровка знака и
+    заливки стоит в подвале тогда и только тогда, когда на дорожке есть сутки со снежурой:
+    картинка объясняет то, что на ней нарисовано, и молчит о том, чего нет (P7).
     """
-    slushy = _location(hours=ARCHIVE_HOURS + 48)
+    # Мокрый слой на льду: подпись стоит там же, где линия, — выше нуля, хотя слой мокрый.
+    wet_on_ice = _location(hours=ARCHIVE_HOURS + 48)
+    # Мокрый слой в воде: замер «льда нет» (1.6) в последнем часу оставляет слой на воде, и та
+    # же подпись уезжает под нулевую линию — за местом подписи стоит тот же знак.
+    wet_in_water = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(94, 96), ice_free_hour=95)
+    # Сухой слой на льду: подпись называет снег и стоит выше нуля.
     solid = _location(hours=ARCHIVE_HOURS + 24)
-    assert slushy.entry.slush and not solid.entry.slush  # проба читает оба состояния
-    below = build_chart(slushy)
-    above = build_chart(solid)
-    assert below is not None and above is not None
-    label = next(text for text in below.labels if text.startswith("СНЕЖУРА"))
-    assert label == f"СНЕЖУРА {cm_value(slushy.entry.h_snow_m)}"
-    text = next(prim for prim in below.primitives if isinstance(prim, Text) and prim.text == label)
-    assert text.y > _track(below, "ТОЛЩИНА СНЕГА, СМ").y(0.0)  # подпись там же, где слой
-    assert "СНЕЖУРА" in " ".join(below.subtitle)
-    assert any("НИЖЕ НУЛЯ — СНЕЖУРА" in line for line in below.footer)
-    # Сутки на льду названы снегом, и подпись их стоит выше нуля.
-    snow_label = next(text for text in above.labels if text.startswith("СНЕГ "))
-    assert snow_label == f"СНЕГ {cm_value(solid.entry.h_snow_m)}"
-    plain = next(
-        prim for prim in above.primitives if isinstance(prim, Text) and prim.text == snow_label
+    assert wet_on_ice.entry.slush and wet_in_water.entry.slush and not solid.entry.slush
+    assert wet_on_ice.entry.snow_level_m > 0.0  # мокрый, но на льду: знак положительный
+    assert wet_in_water.entry.snow_level_m < 0.0
+    above = build_chart(wet_on_ice)
+    in_water = build_chart(wet_in_water)
+    plain = build_chart(solid)
+    assert above is not None and in_water is not None and plain is not None
+    label = next(text for text in above.labels if text.startswith("СНЕЖУРА"))
+    assert label == f"СНЕЖУРА {cm_value(wet_on_ice.entry.h_snow_m)}"
+    text = next(prim for prim in above.primitives if isinstance(prim, Text) and prim.text == label)
+    assert text.y < _track(above, "ТОЛЩИНА СНЕГА, СМ").y(0.0)  # мокрый, но на льду: выше нуля
+    assert "СНЕЖУРА" in " ".join(above.subtitle)
+    assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in above.footer)
+    # Тот же слой, но в воде: слово то же, место — под нулевой линией.
+    deep = next(text for text in in_water.labels if text.startswith("СНЕЖУРА"))
+    assert deep == f"СНЕЖУРА {cm_value(wet_in_water.entry.h_snow_m)}"
+    sunk = next(
+        prim for prim in in_water.primitives if isinstance(prim, Text) and prim.text == deep
     )
-    assert plain.y < _track(above, "ТОЛЩИНА СНЕГА, СМ").y(0.0)
-    assert "СНЕЖУРА" not in " ".join(above.footer)
-    # Снежура есть в окне, но не в целевых сутках: знак на дорожке есть — расшифровка нужна,
+    assert sunk.y > _track(in_water, "ТОЛЩИНА СНЕГА, СМ").y(0.0)  # под нулём: слой в воде
+    assert "СНЕЖУРА" in " ".join(in_water.subtitle)
+    assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in in_water.footer)
+    # Сухой слой на льду назван снегом, и подпись его стоит выше нуля.
+    snow_label = next(text for text in plain.labels if text.startswith("СНЕГ "))
+    assert snow_label == f"СНЕГ {cm_value(solid.entry.h_snow_m)}"
+    on_ice = next(
+        prim for prim in plain.primitives if isinstance(prim, Text) and prim.text == snow_label
+    )
+    assert on_ice.y < _track(plain, "ТОЛЩИНА СНЕГА, СМ").y(0.0)
+    assert "СНЕЖУРА" not in " ".join(plain.footer)
+    # Снежура есть в окне, но не в целевых сутках: заливка на дорожке есть — расшифровка нужна,
     # а подпись у края называет снег, потому что целевые сутки на льду.
     mixed = _location(hours=ARCHIVE_HOURS + 72)
     chart = build_chart(mixed)
@@ -709,7 +811,7 @@ def test_slush_is_named_where_the_layer_lies() -> None:
     assert not mixed.entry.slush and _slush_indexes(mixed)
     assert any(text.startswith("СНЕГ ") for text in chart.labels)
     assert not [text for text in chart.labels if text.startswith("СНЕЖУРА")]
-    assert any("НИЖЕ НУЛЯ — СНЕЖУРА" in line for line in chart.footer)
+    assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in chart.footer)
 
 
 def test_slush_fill_does_not_compete_with_the_ink_of_its_track() -> None:
@@ -750,17 +852,17 @@ def test_slush_fill_does_not_compete_with_the_ink_of_its_track() -> None:
 def test_tick_labels_keep_the_digits_of_their_step() -> None:
     """Подпись деления читается обратно в своё число — и у дробного шага (ICE-98, P1).
 
-    Шаг шкалы бывает 2.5 см (``_nice_step`` даёт 1, 2, 2.5, 5…): целыми знаками такой шаг
-    не записать, и подписи «0 2 5 8» разошлись бы с делениями, по которым читают величину.
-    Знаки подпись берёт у своего шага, а не у дорожки, поэтому у целых шагов подписи
-    остаются целыми — и читаются обратно в то число, на котором стоят.
+    Шаг шкалы бывает 2.5 см (``_nice_step`` даёт 1, 2, 2.5, 5…), и у шкалы снега он такой:
+    ряд доходит до 7.5 см, а целыми делениями такая шкала не читается — подписи «0 2 5 8»
+    разошлись бы с делениями, по которым читают величину. Знаки подпись берёт у своего
+    шага, а не у дорожки, поэтому у целых шагов подписи остаются целыми.
     """
-    item = _location(hours=ARCHIVE_HOURS + 48)  # снежура тянет шкалу ниже нуля: шаг 2.5 см
+    item = _location(hours=ARCHIVE_HOURS + 48)  # снег доходит до 7.5 см: шаг шкалы 2.5 см
     chart = build_chart(item)
     assert chart is not None
     snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
     assert snow.tick_step == pytest.approx(2.5)
-    assert [snow.tick_text(value) for value in snow.ticks] == ["-2.5", "0.0", "2.5", "5.0", "7.5"]
+    assert [snow.tick_text(value) for value in snow.ticks] == ["0.0", "2.5", "5.0", "7.5"]
     for track in chart.tracks:
         for value in track.ticks:
             assert float(track.tick_text(value)) == pytest.approx(value * track.scale)

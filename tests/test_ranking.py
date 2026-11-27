@@ -61,6 +61,16 @@ def _hour(index: int, temp_c: float | None, snowfall_kg_m2: float = 0.0) -> Hour
     )
 
 
+def _per_hour(value: float | Sequence[float], hours: int) -> list[float]:
+    """Снегопад по часам: одно число на весь ряд или своя величина каждому часу."""
+    if isinstance(value, (int, float)):
+        return [float(value)] * hours
+    falls = [float(item) for item in value]
+    if len(falls) != hours:
+        raise ValueError(f"снегопад задан на {len(falls)} ч, а ряд — на {hours} ч")
+    return falls
+
+
 def _run(
     *,
     location_id: str = "lake-x",
@@ -68,7 +78,7 @@ def _run(
     temps: Sequence[float | None] | None = None,
     hours: int = ARCHIVE_HOURS + FORECAST_HOURS,
     temp_c: float = FROST_C,
-    snowfall_kg_m2: float = 0.0,
+    snowfall_kg_m2: float | Sequence[float] = 0.0,
     h_ice_m: float = 0.10,
     forecast_from_hour: int | None = ARCHIVE_HOURS,
     min_ice_m: float = 0.07,
@@ -80,7 +90,11 @@ def _run(
     """Прогон локации так, как его собирает конвейер 1.8.F: ряд → интегратор → пороги."""
     if temps is None:
         temps = [temp_c] * hours
-    points = [_hour(index, temp, snowfall_kg_m2) for index, temp in enumerate(temps)]
+    falls = _per_hour(snowfall_kg_m2, len(temps))
+    points = [
+        _hour(index, temp, fall)
+        for index, (temp, fall) in enumerate(zip(temps, falls, strict=True))
+    ]
     series = HourlySeries.from_points(points, source="тест", kind=SeriesKind.MERGED)
     states = integrate(
         series.to_forcing(), model="energy", init_state=IceState(h_ice_m=h_ice_m), snow=SnowParams()
@@ -375,17 +389,24 @@ def test_snow_cutoff_exclude_and_flag() -> None:
 def test_snow_on_thin_ice_goes_into_snow_ice() -> None:
     """Снег на тонком льду идёт в лёд снежурой, а не в отсечку (1.8.E п.9).
 
-    Тот же снегопад, но ледяная вода под ним тонка: лёд держит над водой лишь
-    ``(ρ_w − ρ_ice)·h`` ≈ 8 кг/м² на 10 см, слой его топит, пропитывается водой и
-    каждый морозный час частично мёрзнет в «снежный лёд» — поэтому к целевому часу
-    он тоньше отсечки, хотя за серию всё же перерастал её (``max_h_snow_m``). Отсечка
-    же читает целевое окно, а не весь ряд (FR-23), — и рейтинг этих двух фактов не
-    путает.
+    Снегопад 1 кг/м² в час по 5 см льда: лёд держит над водой лишь ``(ρ_w − ρ_ice)·h``
+    ≈ 4 кг/м² (п.9), и на пятом часу слой его топит. Дальше снегопада нет, но лёд
+    намерзает: первой мёрзнет вода пор, и за сорок морозных часов весь слой — вода
+    вместе с унесённым ею снегом — уходит в лёд «снежным льдом» (п.9). Поэтому за серию
+    слой перерастал отсечку (``max_h_snow_m`` ≈ 10 см), а к целевому часу снега на льду
+    нет. Отсечка читает целевое окно, а не весь ряд (FR-23), — и рейтинг этих двух
+    фактов не путает: локация остаётся в зачёте.
     """
-    item = _run(location_id="snowy", name="Снежное", hours=48, snowfall_kg_m2=0.5)
+    item = _run(
+        location_id="snowy",
+        name="Снежное",
+        hours=96,
+        h_ice_m=0.05,
+        snowfall_kg_m2=[1.0] * 12 + [0.0] * 84,
+    )
     assert item.states.slush_hours > 0  # слой пропитывался водой
     assert item.states.max_h_snow_m > item.thresholds.snow_max_m
-    assert item.states.points[-1].h_snow_m < item.thresholds.snow_max_m
+    assert item.states.points[-1].h_snow_m == pytest.approx(0.0)  # снежура домёрзла в лёд
     assert rank_locations([item]).excluded == ()
 
 

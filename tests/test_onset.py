@@ -11,15 +11,24 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pytest
-from icewizard.models.base import Forcing
+from icewizard.models.base import Forcing, IceState
 from icewizard.onset import (
     OnsetParams,
+    WaterColumn,
     find_onset,
     water_column_heat_capacity_j_m2k,
+    water_melt_flux_kg_m2_s,
+    water_temp_step_c,
     water_temperature_series,
 )
+from icewizard.snow import SnowParams
 from icewizard.state import integrate
-from icewizard.units import C_P_W_J_KG_K, RHO_W_KG_M3
+from icewizard.units import (
+    C_P_W_J_KG_K,
+    L_FUSION_J_KG,
+    RHO_W_KG_M3,
+    SECONDS_PER_HOUR,
+)
 
 START = datetime(2024, 10, 15, 0, 0)
 
@@ -190,3 +199,179 @@ def test_season_flow_cooling_then_ice_growth() -> None:
     assert series.onset_index == 0
     assert series.h_ice_m > 0.0
     assert series.coverage == pytest.approx(1.0)
+
+
+# --- Столб в расчёте: снег в воде и снегопад на тонком льду (1.8.B, 1.8.E п.9) -
+
+
+def _snowy(count: int, temp_c: float, snowfall_kg_m2: float) -> list[Forcing]:
+    """Ряд часов со снегопадом: температура и водный эквивалент твёрдых осадков (FR-20)."""
+    return [Forcing(temp_c=temp_c, snowfall_kg_m2=snowfall_kg_m2) for _ in range(count)]
+
+
+def test_snow_melt_flux_needs_warm_water() -> None:
+    """Поток плавления снега — ``h_bulk·T_w/L``: у нуля и ниже вода снег не ест (1.8.B)."""
+    bulk = OnsetParams().bulk_coefficient_w_m2k
+    assert water_melt_flux_kg_m2_s(0.0) == pytest.approx(0.0)
+    assert water_melt_flux_kg_m2_s(-3.0) == pytest.approx(0.0)
+    warm = water_melt_flux_kg_m2_s(4.0)
+    assert warm == pytest.approx(bulk * 4.0 / L_FUSION_J_KG)
+    assert water_melt_flux_kg_m2_s(2.0) == pytest.approx(warm / 2.0)
+    # За час вода при 4 °C съедает 0.65 кг/м² — снежок, а не сугроб: ливень её переупрямит.
+    assert warm * SECONDS_PER_HOUR == pytest.approx(0.6467, abs=5e-4)
+
+
+def test_heat_given_to_snow_cools_the_water() -> None:
+    """Теплота, отданная снегу, охлаждает столб как мороз: ``ΔT = sink/C_w`` (1.8.B)."""
+    calm = OnsetParams(bulk_coefficient_w_m2k=0.0)  # воздух не участвует: виден только снег
+    water = WaterColumn(depth_m=2.0, params=calm, temp_start_c=4.0)
+    assert water.step(4.0, 4.0, SECONDS_PER_HOUR) == pytest.approx(4.0)
+    heat = water.heat_capacity_j_m2k  # ровно градус теплоты двухметрового столба
+    assert water.step(4.0, 4.0, SECONDS_PER_HOUR, sink_j_m2=heat) == pytest.approx(3.0)
+    # Ниже нуля вода не опускается: у нуля теплоту отдаёт кристаллизация (1.8.B).
+    assert water.step(0.5, 0.5, SECONDS_PER_HOUR, sink_j_m2=5.0 * heat) == pytest.approx(0.0)
+    # Тот же шаг без столба — та же температура: ``WaterColumn.step`` только подставляет своё.
+    assert water_temp_step_c(
+        4.0, 4.0, depth_m=2.0, params=calm, sink_j_m2=heat
+    ) == pytest.approx(3.0)
+
+
+def test_snow_melt_per_step_is_capped_by_water_heat() -> None:
+    """Больше, чем у воды есть теплоты, шаг снег не съест: ``C_w·T_w/L`` (1.8.B)."""
+    puddle = WaterColumn(depth_m=0.01, temp_start_c=1.0)  # сантиметр воды: теплоты мало
+    cap = puddle.heat_capacity_j_m2k * 1.0 / L_FUSION_J_KG
+    assert cap < water_melt_flux_kg_m2_s(1.0) * SECONDS_PER_HOUR  # запас меньше потока
+    assert puddle.melt_kg_m2(1.0, SECONDS_PER_HOUR) == pytest.approx(cap)
+    # Дольше шага запас не растёт: вода отдала своё — дальше берётся теплота кристаллизации.
+    assert puddle.melt_kg_m2(1.0, 100 * SECONDS_PER_HOUR) == pytest.approx(cap)
+    # И вполовину холоднее — вполовину меньше: у воды нет ни запаса, ни потока сверх него.
+    assert puddle.melt_kg_m2(0.5, SECONDS_PER_HOUR) == pytest.approx(0.5 * cap)
+    # Глубокая вода ограничена не запасом, а потоком через поверхность: 2 м, 4 °C.
+    deep = WaterColumn(depth_m=2.0, temp_start_c=4.0)
+    assert deep.melt_kg_m2(4.0, SECONDS_PER_HOUR) == pytest.approx(
+        water_melt_flux_kg_m2_s(4.0) * SECONDS_PER_HOUR
+    )
+
+
+def test_water_column_start_temp_falls_back_to_params() -> None:
+    """Без своей температуры столб начинает с ``onset.water_temp_start_c`` (1.8.B)."""
+    assert WaterColumn(depth_m=2.0).start_temp_c == pytest.approx(OnsetParams().water_temp_start_c)
+    assert WaterColumn(depth_m=2.0, temp_start_c=1.5).start_temp_c == pytest.approx(1.5)
+    assert WaterColumn(depth_m=2.0).heat_capacity_j_m2k == pytest.approx(
+        water_column_heat_capacity_j_m2k(2.0)
+    )
+
+
+def test_snow_melts_in_warm_water() -> None:
+    """Снегопад над тёплой водой сходит в неё, а не ложится слоем (1.8.B, ICE-103)."""
+    forcing = _snowy(3, 1.0, 0.5)
+    warm = integrate(
+        forcing,
+        model="energy",
+        snow=SnowParams(),
+        water=WaterColumn(depth_m=0.5, temp_start_c=4.0),
+    )
+    dry = integrate(forcing, model="energy", snow=SnowParams())
+    # Вода съела весь снегопад: слоя нет, льда нет, а теплота плавления видна в T_w.
+    assert warm.m_snow_kg_m2 == pytest.approx(0.0)
+    assert warm.h_ice_m == pytest.approx(0.0)
+    assert warm.snow_melted_in_water_kg_m2 == pytest.approx(1.5)
+    assert warm.water_temp_c is not None and warm.water_temp_c < 4.0
+    # Без столба (``onset`` не задан) снег над водой ложится снежурой — прежнее поведение:
+    # часть его съедает и воздух (+1 °C), но слой стоит.
+    assert dry.m_snow_kg_m2 > 1.0
+    assert dry.water_temp_c is None
+
+
+def test_snowstorm_sinks_thin_ice() -> None:
+    """Сильный снегопад топит тонкий лёд: сутки выходят «льда нет, снежура в воде» (1.8.E п.9).
+
+    6 кг/м² снега в час кладут на 3 см льда 6 кг/м² — тот держит лишь ``83·h`` = 2.5 кг/м²,
+    — снегопад перебирает порог ``storm_fresh_kg_m2``, а вода внизу ещё теплее нуля
+    (столб 1.8.B). Лёд не переживает затопления: он уходит в ноль, и, пока снегопад идёт,
+    новый не нарастает — вода ест его тут же. Снежура остаётся в воде, и вода её
+    подъедает с поверхности.
+    """
+    forcing = _snowy(24, -8.0, 6.0)
+    storm = integrate(
+        forcing,
+        model="energy",
+        init_state=IceState(h_ice_m=0.03),
+        snow=SnowParams(),
+        water=WaterColumn(depth_m=2.0, temp_start_c=4.0),
+    )
+    assert storm.smothered_hours == 1
+    assert storm.h_ice_m == pytest.approx(0.0)
+    assert storm.points[0].ice_smothered_m == pytest.approx(0.03)
+    assert storm.points[0].dh_ice_m == pytest.approx(-0.03)
+    assert storm.m_snow_kg_m2 > 100.0  # снегопад остался в воде слоем, а не ушёл со льдом
+    assert storm.points[-1].slush is True
+    assert storm.snow_melted_in_water_kg_m2 > 0.0  # вода ест снежуру с поверхности
+    assert storm.water_temp_c is not None and storm.water_temp_c < 4.0
+
+
+def test_snowstorm_leaves_thick_ice() -> None:
+    """Тот же снегопад толстому льду не страшен: затопление он переживает (1.8.E п.9)."""
+    forcing = _snowy(24, -8.0, 6.0)
+    thick = integrate(
+        forcing,
+        model="energy",
+        init_state=IceState(h_ice_m=0.12),
+        snow=SnowParams(),
+        water=WaterColumn(depth_m=2.0, temp_start_c=4.0),
+    )
+    assert thick.smothered_hours == 0
+    assert thick.h_ice_m > 0.12
+
+
+def test_light_snowfall_does_not_count_as_a_storm() -> None:
+    """Порог ``storm_fresh_kg_m2`` отделяет снегопад от обычного снега (1.8.E п.9).
+
+    Тот же снег и тот же тонкий лёд, но порог поднят выше выпавшего за окно: затопление
+    есть, снегопада — нет, и лёд живёт.
+    """
+    forcing = _snowy(24, -8.0, 6.0)
+    mild = integrate(
+        forcing,
+        model="energy",
+        init_state=IceState(h_ice_m=0.03),
+        snow=SnowParams(storm_fresh_kg_m2=200.0),
+        water=WaterColumn(depth_m=2.0, temp_start_c=4.0),
+    )
+    assert mild.smothered_hours == 0
+    assert mild.h_ice_m > 0.0
+
+
+def test_cold_water_does_not_smother_the_ice() -> None:
+    """На морозе вода над утонувшим льдом мёрзнет: лёд остаётся (1.8.E п.9, P7).
+
+    Тот же снегопад и тот же тонкий лёд, но столба нет: воды теплее нуля под слоем не
+    известно, и лёд не снимаем — условие про воду не выполнено, а домысливать его нечем.
+    """
+    forcing = _snowy(24, -8.0, 6.0)
+    cold = integrate(
+        forcing, model="energy", init_state=IceState(h_ice_m=0.03), snow=SnowParams()
+    )
+    assert cold.smothered_hours == 0
+    assert cold.h_ice_m > 0.0
+    assert cold.m_snow_kg_m2 > 100.0  # слой на льду, а не сходит: снежура стоит и пухнет
+
+
+def test_snowstorm_then_frost_makes_ice_of_the_slush() -> None:
+    """Кончился снегопад и остыла вода — снежура мёрзнет, и лёд возвращается (1.8.E п.9).
+
+    Затопление — не приговор: оно длится, пока идёт снегопад и вода теплее нуля. Дальше
+    мороз берётся за воду пор, и толщина растёт заново — из снежуры, а не из ничего.
+    """
+    forcing = _snowy(24, -8.0, 6.0) + _hours(72, -12.0)
+    series = integrate(
+        forcing,
+        model="energy",
+        init_state=IceState(h_ice_m=0.03),
+        snow=SnowParams(),
+        water=WaterColumn(depth_m=2.0, temp_start_c=4.0),
+    )
+    assert series.smothered_hours == 1
+    assert series.water_temp_c == pytest.approx(0.0)
+    assert series.h_ice_m > 0.0
+    assert series.m_snow_kg_m2 < series.points[23].m_snow_kg_m2  # слой пошёл в лёд

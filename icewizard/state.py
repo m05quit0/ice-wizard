@@ -16,19 +16,29 @@
 снежуру (снег, пропитанный водой, 1.8.E п.9), а таяние сначала съедает снег и
 только остатком утоньшает лёд. Лёд, стаявший до нуля, уносит слой с собой: снега
 без льда не бывает, поэтому над открытой водой он не копится — там он может
-только пропитаться водой и примерзнуть первым морозом.
+только пропитаться водой и примерзнуть первым морозом. Исключение — снежура:
+слой, уже лежащий в воде, с уходом льда не сходит, а ждёт мороза.
+
+Вода подключается аргументом ``water`` (1.8.B, :class:`~icewizard.onset.WaterColumn`):
+до шага модели она решает, что станет со снегом, попавшим в открытую воду, — пока
+``T_w > 0``, вода съедает снег за счёт своей теплоты (``SnowCover.accumulate`` с
+``water_melt_kg_m2``), а теплота, отданная снегу и утонувшему под снегопадом льду,
+вычитается из той же воды (``WaterColumn.step``). Без ``water`` столб не ведётся:
+снег в воде не тает, а ложится снежурой (прежнее поведение).
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .melt import MeltParams, wrap_with_melt
 from .models import IceModel, create_model
 from .models.base import Forcing, IceState
+from .onset import WaterColumn
 from .snow import SnowColumn, SnowCover, SnowParams
-from .units import SECONDS_PER_HOUR, m_to_mm
+from .units import L_FUSION_J_KG, RHO_ICE_KG_M3, SECONDS_PER_HOUR, m_to_mm
 
 
 @dataclass(frozen=True)
@@ -57,6 +67,28 @@ class StatePoint:
 
     slush: bool = False
     """Слой на конец часа был снежурой (1.8.E п.9)."""
+
+    water_temp_c: float | None = None
+    """Температура воды на конец часа, °C (1.8.B); ``None`` — столб не ведётся.
+
+    Столб ведётся, когда расчёт получил ``water`` (:class:`~icewizard.onset.WaterColumn`):
+    он решает, тает ли снег в воде и сколько теплоты вода отдаёт снегу и льду.
+    """
+
+    snow_melted_in_water_kg_m2: float = 0.0
+    """Сколько снега вода съела за этот час, кг/м² (1.8.B).
+
+    Снег, попавший в открытую воду теплее нуля, не ложится снежурой, а сходит в
+    воду: масса слоя его не видит, а теплота, ушедшая на плавление, — видна в
+    :attr:`water_temp_c`.
+    """
+
+    ice_smothered_m: float = 0.0
+    """Сколько льда утонуло под снегопадом за этот час, м (1.8.E п.9).
+
+    Сильный снегопад сажает лёд под воду (``SnowCover.smothers_ice``): лёд не
+    переживает затопления, и сутки выходят «льда нет, снежура в воде».
+    """
 
 
 @dataclass(frozen=True)
@@ -141,6 +173,26 @@ class StateSeries:
     def m_water_kg_m2(self) -> float:
         """Вода в порах слоя в конце ряда, кг/м² (снежура, 1.8.E п.9)."""
         return self.points[-1].m_water_kg_m2 if self.points else 0.0
+
+    @property
+    def water_temp_c(self) -> float | None:
+        """Температура воды в конце ряда, °C (1.8.B); ``None`` — столб не ведётся."""
+        return self.points[-1].water_temp_c if self.points else None
+
+    @property
+    def snow_melted_in_water_kg_m2(self) -> float:
+        """Сколько снега за ряд съела вода, кг/м² (1.8.B): сумма по часам.
+
+        Это снегопад, который сходил в воду, а не ложился снежурой: у глубоких
+        водоёмов вода теплее нуля дольше, и снег тает в ней, а у остывших мелких
+        он остаётся в воде слоем (1.8.E п.9).
+        """
+        return sum(point.snow_melted_in_water_kg_m2 for point in self.points)
+
+    @property
+    def smothered_hours(self) -> int:
+        """Сколько часов снегопад топил тонкий лёд (``SnowCover.smothers_ice``)."""
+        return sum(1 for point in self.points if point.ice_smothered_m > 0.0)
 
     @property
     def end_state(self) -> IceState:
@@ -242,6 +294,9 @@ def _point(
     growing: bool,
     uncertain: bool = False,
     mismatch: bool = False,
+    water_temp_c: float | None = None,
+    snow_melted_in_water_kg_m2: float = 0.0,
+    ice_smothered_m: float = 0.0,
 ) -> StatePoint:
     """Собрать точку ряда: слой снега описан массой, а толщина — производная (FR-19)."""
     return StatePoint(
@@ -258,6 +313,9 @@ def _point(
         snow_mismatch=mismatch,
         m_water_kg_m2=column.m_water_kg_m2,
         slush=column.is_wet,
+        water_temp_c=water_temp_c,
+        snow_melted_in_water_kg_m2=snow_melted_in_water_kg_m2,
+        ice_smothered_m=ice_smothered_m,
     )
 
 
@@ -269,6 +327,7 @@ def integrate(
     step_seconds: float = SECONDS_PER_HOUR,
     melt: MeltParams | None = None,
     snow: SnowParams | None = None,
+    water: WaterColumn | None = None,
     seeds: Sequence[StateSeed] = (),
 ) -> StateSeries:
     """Проинтегрировать часовой ряд: :class:`Forcing` → :class:`StateSeries`.
@@ -276,8 +335,8 @@ def integrate(
     ``model`` — имя из реестра или готовая модель; ``init_state`` — состояние на
     начало ряда; ``step_seconds`` — длительность шага (по умолчанию 1 ч);
     ``melt`` — параметры таяния (1.8.D); ``snow`` — параметры снега (1.8.E);
-    ``seeds`` — полевые замеры: часы ряда, с которых состояние берётся из
-    наблюдения (§1.6).
+    ``water`` — водный столб (1.8.B); ``seeds`` — полевые замеры: часы ряда, с
+    которых состояние берётся из наблюдения (§1.6).
 
     Без ``melt`` модель работает как есть: ядро ``energy`` тает само, а пресеты —
     нет (см. :mod:`icewizard.melt`). Без ``snow`` снег не ведётся вовсе: модели
@@ -288,15 +347,24 @@ def integrate(
     уже пропитанный водой слой (снежура, 1.8.E п.9). Зерно замера (``seeds``, 1.6)
     этим не ограничено: оно названо своим часом, задаёт и лёд, и массу с возрастом
     слоя, и заменяет накопленное до него состояние — замер важнее расчёта, а от
-    его часа и лёд, и снег снова идут своим ходом.
+    его часа и лёд, и снег снова идут своим ходом. Без ``water`` столб воды не
+    ведётся: снег в воде не тает, а ложится снежурой, как было до ICE-103.
 
-    Порядок внутри часа: слой накопил снег и пропитался (если утопил лёд), затем
-    шаг модели, затем расход энергии — намерзание морозит снежуру (п.9), таяние
-    съедает снег (п.5). Поток ``q_w_m2`` в точке — поток модели через поверхность,
-    а ``dh_ice_m`` — фактическое изменение льда: кроме остатка энергии после таяния
-    снега туда входит и домёрзшая снежура. Пропуски не меняют состояние (в том
-    числе не добавляют снега) и лишь уменьшают :attr:`StateSeries.coverage`; лёд не
-    уходит ниже нуля, а стаявший до нуля уносит снег с собой.
+    Порядок внутри часа: слой накопил снег (и пропал в тёплой воде, если она его
+    съела) и пропитался (если утопил лёд), тонкий лёд под сильным снегопадом ушёл
+    под воду, затем шаг модели, затем расход энергии — намерзание морозит снежуру
+    (п.9), таяние съедает снег (п.5). Поток ``q_w_m2`` в точке — поток модели через
+    поверхность, а ``dh_ice_m`` — фактическое изменение льда: кроме остатка энергии
+    после таяния снега туда входит и домёрзшая снежура, а утонувший под снегопадом
+    лёд вычтен целиком. Пока идёт снегопад, утопивший лёд, и вода теплее нуля, лёд
+    под слоем не нарастает: морозить энергии часа нечего — вода съела бы новый лёд
+    тут же (п.9), поэтому ``growing`` у таких часов описывает поток, а не толщину.
+    Пропуски не меняют состояние (в том числе не добавляют снега и не охлаждают воду)
+    и лишь уменьшают :attr:`StateSeries.coverage`; лёд не уходит ниже нуля, а стаявший
+    до нуля уносит снег с собой (п.5). Слой, поставленный замером «льда нет» на воду,
+    держится там, пока его час не посчитан: пропуск состояния не меняет, а первый
+    посчитанный час слой либо домораживает в лёд (п.9), либо сносит его вместе с
+    водой (п.5).
     """
     active: IceModel = _resolve_model(model)
     if melt is not None:
@@ -308,8 +376,16 @@ def integrate(
         m_water_kg_m2=max(0.0, state.m_water_kg_m2),
     )
     by_index = {seed.index: seed for seed in seeds}
+    #: Окно снегопада: за него складывается свежий снег, который топит тонкий лёд (п.9).
+    storm_window_s = 0.0 if snow is None else max(0.0, snow.storm_window_h) * SECONDS_PER_HOUR
+    fresh_storm: deque[tuple[float, float]] = deque()
+    #: Режим затопления: лёд утонул под снегопадом и, пока снегопад идёт, а вода
+    #: теплее нуля, заново не нарастает — новый лёд под снежурой ждёт мороза (п.9).
+    drowned = False
+    water_temp_c = None if water is None else water.start_temp_c
     points: list[StatePoint] = []
     for index, hour in enumerate(forcing):
+        elapsed_s = index * step_seconds
         seed = by_index.get(index)
         if seed is not None:
             # Замер важнее расчёта: с его часа состояние берётся из наблюдения (1.6).
@@ -322,49 +398,125 @@ def integrate(
                 column = seed.column
             state = _seeded(state, column, seed, cover)
         state_before, column_before = state, column
+        water_at_start = water_temp_c
         uncertain = False
+        melted_in_water_kg_m2 = 0.0
+        smothered_m = 0.0
+        sink_j_m2 = 0.0
         if cover is not None and hour.temp_c is not None:
             # Слой ведётся и без льда: снег, утопивший лёд (или лежащий на открытой
-            # воде), становится снежурой, а не сходит (1.8.E п.9).
-            accumulated = cover.accumulate(column, hour, step_seconds, h_ice_m=state.h_ice_m)
+            # воде), становится снежурой, а не сходит (1.8.E п.9). Вода под ним
+            # (1.8.B) решает, останется ли снег в ней: пока T_w > 0, она его ест.
+            water_melt_kg_m2 = 0.0
+            if water is not None and water_at_start is not None and state.h_ice_m <= 0.0:
+                water_melt_kg_m2 = water.melt_kg_m2(water_at_start, step_seconds)
+            accumulated = cover.accumulate(
+                column,
+                hour,
+                step_seconds,
+                h_ice_m=state.h_ice_m,
+                water_melt_kg_m2=water_melt_kg_m2,
+            )
             column, uncertain = accumulated.column, accumulated.uncertain
+            melted_in_water_kg_m2 = accumulated.melted_in_water_kg_m2
+            sink_j_m2 += melted_in_water_kg_m2 * L_FUSION_J_KG
             state = _state_with_snow(state, h_ice_m=state.h_ice_m, column=column, cover=cover)
+            if storm_window_s > 0.0:
+                fresh_storm.append((elapsed_s, accumulated.fresh_kg_m2))
+                while fresh_storm and elapsed_s - fresh_storm[0][0] >= storm_window_s:
+                    fresh_storm.popleft()
+                fresh_window_kg_m2 = sum(mass for _, mass in fresh_storm)
+                storm_over = fresh_window_kg_m2 >= cover.params.storm_fresh_kg_m2
+                water_warm = water_at_start is not None and float(water_at_start) > 0.0
+                if drowned and not (storm_over and water_warm):
+                    # Снегопад кончился или вода замёрзла: затопление пережито — лёд
+                    # снова нарастает как обычно, а снежура мёрзнет первой (п.9).
+                    drowned = False
+                if drowned or cover.smothers_ice(
+                    column,
+                    state.h_ice_m,
+                    fresh_window_kg_m2=fresh_window_kg_m2,
+                    water_temp_c=water_at_start,
+                ):
+                    # Сильный снегопад утопил тонкий лёд: он не переживает затопления —
+                    # вода стоит над ним и отнимает его теплоту (1.8.E п.9, ICE-103).
+                    drowned = True
+                    smothered_m = state.h_ice_m
+                    sink_j_m2 += smothered_m * RHO_ICE_KG_M3 * L_FUSION_J_KG
+                    state = _state_with_snow(state, h_ice_m=0.0, column=column, cover=cover)
         result = active.step(state, hour, step_seconds)
         if result.gap:
-            # Пропуск часа не меняет состояние: слой возвращается к началу часа (P7).
+            # Пропуск часа не меняет состояние: слой возвращается к началу часа (P7),
+            # вместе с ним — и окно снегопада: снега этого часа в слое нет.
             state, column = state_before, column_before
+            if storm_window_s > 0.0 and fresh_storm and fresh_storm[-1][0] == elapsed_s:
+                fresh_storm.pop()
             points.append(
                 _point(
-                    index, state, column, cover, dh_ice_m=0.0, q_w_m2=0.0, gap=True, growing=False
+                    index,
+                    state,
+                    column,
+                    cover,
+                    dh_ice_m=0.0,
+                    q_w_m2=0.0,
+                    gap=True,
+                    growing=False,
+                    water_temp_c=water_at_start,
                 )
             )
             continue
         dh_ice = result.dh_ice_m
-        if cover is not None:
-            # Энергия часа тратится по порядку: снежура мёрзнет первой (п.9), снег тает
-            # первым (п.5), а лёд получает то, что осталось.
-            frozen = cover.freeze(column, dh_ice)
-            column, dh_ice = frozen.column, frozen.dh_ice_m
-            melted = cover.melt(column, dh_ice)
-            column, dh_ice = melted.column, melted.dh_ice_m
-        if state.h_ice_m + dh_ice <= 0.0:
-            # Лёд стаял: снег сходит вместе с ним, дальше состояние — «открытая вода».
-            dh_ice = -state.h_ice_m
-            column = SnowColumn()
-        state = _state_with_snow(state, h_ice_m=state.h_ice_m + dh_ice, column=column, cover=cover)
+        if drowned:
+            # Под снежурой в тёплой воде льда нет и не будет, пока стоит снегопад:
+            # морозить энергии часа нечего, а лёд, наросший было, вода съела бы тут же
+            # (1.8.E п.9). Снежура ждёт первого мороза (п.9).
+            dh_ice = 0.0
+        else:
+            if cover is not None:
+                # Энергия часа тратится по порядку: снежура мёрзнет первой (п.9), снег
+                # тает первым (п.5), а лёд получает то, что осталось.
+                frozen = cover.freeze(column, dh_ice)
+                column, dh_ice = frozen.column, frozen.dh_ice_m
+                melted = cover.melt(column, dh_ice)
+                column, dh_ice = melted.column, melted.dh_ice_m
+            if state.h_ice_m + dh_ice <= 0.0:
+                if state.h_ice_m <= 0.0 and column.is_wet:
+                    # Снежура в воде льда не ждёт: слой уже лежал в воде (п.9), его
+                    # съедает вода с поверхности, а остаток мёрзнет первым морозом. Со
+                    # льдом он не «сходит вместе»: льда под ним и не было (ICE-101).
+                    dh_ice = 0.0
+                else:
+                    # Лёд стаял: снег сходит вместе с ним, дальше — «открытая вода».
+                    dh_ice = -state.h_ice_m
+                    column = SnowColumn()
+            state = _state_with_snow(
+                state, h_ice_m=state.h_ice_m + dh_ice, column=column, cover=cover
+            )
+        if water is not None and water_at_start is not None and hour.temp_c is not None:
+            # Снег и лёд, ушедшие в воду, отнимают её теплоту (1.8.B): столб остывает
+            # и от них тоже, а не только от воздуха.
+            water_temp_c = water.step(
+                water_at_start, float(hour.temp_c), step_seconds, sink_j_m2=sink_j_m2
+            )
         mismatch = cover is not None and cover.observed_mismatch(column, hour.snow_depth_m)
+        #: Изменение льда для точки: утонувший под снегопадом лёд ушёл из состояния
+        #: до шага модели, поэтому в приращении часа он тоже виден (1.8.E п.9).
+        dh_reported = dh_ice - smothered_m
         points.append(
             _point(
                 index,
                 state,
                 column,
                 cover,
-                dh_ice_m=dh_ice,
+                dh_ice_m=dh_reported,
                 q_w_m2=result.q_w_m2,
                 gap=False,
                 growing=result.growing,
                 uncertain=uncertain,
                 mismatch=mismatch,
+                water_temp_c=water_temp_c,
+                snow_melted_in_water_kg_m2=melted_in_water_kg_m2,
+                ice_smothered_m=smothered_m,
             )
         )
     return StateSeries(model=active.name, step_seconds=step_seconds, points=tuple(points))

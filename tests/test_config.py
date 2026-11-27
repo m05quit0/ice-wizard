@@ -21,7 +21,12 @@ from icewizard.cli import EXIT_CONFIG_ERROR, EXIT_OK, main
 from icewizard.config import Config, ConfigError, load_config, parse_config, tz_database_available
 from icewizard.melt import MeltAwareModel
 from icewizard.models import PRESET_MODELS, EnergyModel, StefanModel, UnknownModelError
-from icewizard.snow import DEFAULT_SLUSH_DENSITY_KG_M3
+from icewizard.snow import (
+    DEFAULT_SLUSH_DENSITY_KG_M3,
+    DEFAULT_SMOTHER_ICE_M,
+    DEFAULT_STORM_FRESH_KG_M2,
+    DEFAULT_STORM_WINDOW_H,
+)
 from icewizard.units import RHO_W_KG_M3
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
@@ -495,6 +500,35 @@ def test_slush_settings_are_validated() -> None:
     data = _example()
     data["snow"]["slush"] = "да"
     _rejects(data, "ожидался true или false")
+
+
+def test_storm_smothering_settings_are_validated() -> None:
+    """Снегопад, который топит тонкий лёд: порог, окно и толщина льда (1.8.E п.9, ICE-103)."""
+    config = _parse(_example())
+    assert config.snow.storm_fresh_kg_m2 == pytest.approx(DEFAULT_STORM_FRESH_KG_M2)
+    assert config.snow.storm_window_h == pytest.approx(DEFAULT_STORM_WINDOW_H)
+    assert config.snow.smother_ice_m == pytest.approx(DEFAULT_SMOTHER_ICE_M)
+    # Параметры доезжают до модели снега: по ним считается снегопад (SnowParams, 1.8.E).
+    params = config.snow_params(config.locations[0])
+    assert params.storm_fresh_kg_m2 == pytest.approx(DEFAULT_STORM_FRESH_KG_M2)
+    assert params.storm_window_h == pytest.approx(DEFAULT_STORM_WINDOW_H)
+    assert params.smother_ice_m == pytest.approx(DEFAULT_SMOTHER_ICE_M)
+    data = _example()
+    data["snow"]["storm_fresh_kg_m2"] = 8.0
+    data["snow"]["storm_window_h"] = 12.0
+    data["snow"]["smother_ice_m"] = 0.08
+    tuned = _parse(data)
+    assert tuned.snow_params(tuned.locations[0]).storm_fresh_kg_m2 == pytest.approx(8.0)
+    assert tuned.snow_params(tuned.locations[0]).storm_window_h == pytest.approx(12.0)
+    assert tuned.snow_params(tuned.locations[0]).smother_ice_m == pytest.approx(0.08)
+    # Ноль и минус — не настройка, а её отсутствие: окна нет, порога нет, толщины нет.
+    for key in ("storm_fresh_kg_m2", "storm_window_h", "smother_ice_m"):
+        data = _example()
+        data["snow"][key] = 0.0
+        _rejects(data, key)
+        data = _example()
+        data["snow"][key] = -1.0
+        _rejects(data, key)
 
 
 def test_observed_snow_density_is_validated() -> None:
