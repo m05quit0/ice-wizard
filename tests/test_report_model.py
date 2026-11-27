@@ -93,6 +93,11 @@ ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Р�
 FORECAST_ATTRIBUTION = "Open-Meteo.com — CC BY 4.0 (ссылка на источник обязательна)"
 INITIAL = "замер 2024-12-01 (8 см)"
 POINT = "станция ВМО 27612"
+#: Координаты и средняя глубина водоёма теста (FR-02): карточка печатает их
+#: пунктами, а точка данных (:data:`POINT`) остаётся станцией источника (FR-03).
+LAT = 56.20000
+LON = 36.95000
+DEPTH_M = 6.5
 #: Короткая подпись архива (ICE-91): та же лицензия, но без точки данных — точка у
 #: каждого водоёма своя (FR-03), и её называет сводка отчёта, а не сама подпись.
 SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погоды»"
@@ -148,6 +153,9 @@ class _Case:
     timezone: str = MOSCOW
     provider_id: str = "rp5"
     point: str = POINT
+    lat: float | None = LAT
+    lon: float | None = LON
+    depth_m: float | None = DEPTH_M
     initial_state: str = INITIAL
     #: Хроника полевых замеров локации так, как её собирает конвейер (1.6, 1.10):
     #: отчёт называет все замеры, а не только задавший старт (P7).
@@ -199,7 +207,7 @@ class _Case:
         )
 
     def meta(self) -> LocationMeta:
-        """Паспорт локации: провайдер, точка, атрибуция, сводка и старт сезона (FR-32, FR-37)."""
+        """Паспорт локации: провайдер, точка, место, атрибуция и старт (FR-32, FR-37)."""
         return LocationMeta(
             location_id=self.location_id,
             name=self.name,
@@ -207,6 +215,9 @@ class _Case:
             provider_id=self.provider_id,
             provider_type="rp5",
             point=self.point,
+            lat=self.lat,
+            lon=self.lon,
+            depth_m=self.depth_m,
             archive_attribution=ATTRIBUTION,
             forecast_attribution=FORECAST_ATTRIBUTION,
             source_summary=SOURCE_SUMMARY,
@@ -1135,6 +1146,42 @@ def test_markdown_carries_details_and_sources() -> None:
     assert "**Источники данных (FR-37):**" in text
     assert f"- {SOURCE_SUMMARY} (точки данных: {POINT})" in text
     assert DISCLAIMER in text
+
+
+def test_markdown_card_carries_coordinates_and_depth() -> None:
+    """Карточка ``md``: координаты и глубина водоёма вместо момента расчёта (ICE-106, FR-02, FR-32).
+
+    Владелец попросил убрать из инфо-блока локации «Целевой момент» и «Лёд в
+    целевой момент»: вход расчёта дублировался — момент стоит в разбивке по
+    суткам ниже своей карточки, — а сам водоём не был назван нигде. Координаты и
+    средняя глубина (FR-02) стоят пунктами карточки: по ним видно, где водоём и
+    по какой глубине считалось остывание воды, тогда как точка данных (``point``)
+    говорит только, откуда взят ряд (FR-03, FR-37). Числа к целевому моменту
+    карточка не повторяет — они сутками окна ниже.
+    """
+    report = _single()
+    item = report.locations[0]
+    text = render_markdown(report)
+    assert f"- **Координаты:** {LAT:.5f}, {LON:.5f}" in text
+    assert f"- **Глубина:** {DEPTH_M:g} м" in text
+    assert "- **Целевой момент:**" not in text
+    assert "- **Лёд в целевой момент:**" not in text
+    assert item.target_text not in text  # момент расчёта в карточке не назван
+
+
+def test_markdown_card_is_silent_about_missing_coordinates_and_depth() -> None:
+    """Паспорт без координат и глубины: пунктов нет, а не «нет данных» (ICE-106, P7).
+
+    ``LocationMeta`` собирают и те, у кого записи конфига нет (картинки, тесты):
+    выдуманная пара координат или глубина «0 м» сказали бы читателю о водоёме
+    то, чего в паспорте не было, а прочерк здесь читался бы как пропуск в
+    источнике. Пустое поле конфига — тот же случай, что пустой ``point`` (FR-32).
+    """
+    report = _report([_Case(lat=None, lon=None, depth_m=None)])
+    text = render_markdown(report)
+    assert "### 1. Озеро Сенеж (`senezh`)" in text
+    assert "- **Координаты:**" not in text
+    assert "- **Глубина:**" not in text
 
 
 def test_markdown_links_chart_images() -> None:

@@ -2,11 +2,12 @@
 
 Консольный отчёт показывает главное — рейтинг и причины; ``md`` добавляет то, без
 чего прогон нельзя проверить: параметры модели, происхождение начального
-состояния, хроники полевых замеров, разбивку по суткам (толщина, снег,
-температура, ATDD) и качество ряда (1.10, FR-32). Источники данных названы в
-подвале, и там же один раз (FR-37, ICE-91): в карточке локации стоит её точка
-данных, а лицензия источника — в сводке. Файл пишется в UTF-8 (NFR-5) — это
-забота доставки (ICE-44), здесь только текст.
+состояния, координаты и среднюю глубину водоёма, хроники полевых замеров,
+разбивку по суткам (толщина, снег, температура, ATDD) и качество ряда
+(1.10, FR-32). Источники данных названы в подвале, и там же один раз
+(FR-37, ICE-91): в карточке локации стоит её точка данных, а лицензия
+источника — в сводке. Файл пишется в UTF-8 (NFR-5) — это забота доставки
+(ICE-44), здесь только текст.
 
 Рейтинг в ``md`` — картинка мест по суткам (ICE-79, ICE-80): она адресуется
 зарезервированным ключом, а не ``location_id`` — картинка одна на отчёт, — и
@@ -197,7 +198,10 @@ def _location_facts(item: LocationReport) -> list[str]:
     """Список подробностей локации: по одному факту в пункте (FR-32).
 
     Точка данных (станция или пункт) у локации своя и стоит здесь — по ней ищут
-    архив (FR-03, FR-37). Лицензия и условия источника — одни на прогон, поэтому
+    архив (FR-03, FR-37). Координаты и средняя глубина — из паспорта локации
+    (FR-02): по ним видно, где водоём и по какой глубине считалось остывание
+    воды, а у паспорта без записи конфига их нет — пункт тогда не печатается
+    (P7). Лицензия и условия источника — одни на прогон, поэтому
     стоят в сводке подвала, а не в карточке каждого водоёма (ICE-91). Причина
     отсутствия прогноза — не атрибуция, а факт локации (FR-16), и она остаётся
     здесь: без неё читатель карточки не знает, почему окно кончилось архивом.
@@ -206,14 +210,13 @@ def _location_facts(item: LocationReport) -> list[str]:
     """
     meta, entry = item.meta, item.entry
     lines = [_bullet("Место", "вне рейтинга" if entry.rank is None else str(entry.rank))]
+    if meta.lat is not None and meta.lon is not None:
+        lines.append(_bullet("Координаты", f"{meta.lat:.5f}, {meta.lon:.5f}"))
+    if meta.depth_m is not None:
+        lines.append(_bullet("Глубина", f"{meta.depth_m:g} м"))
     if entry.h_ice_start_m is not None:
         lines.append(_bullet("Лёд сегодня", cm_text(entry.h_ice_start_m)))
-    if entry.target_time is None:
-        lines.append(_bullet("Целевой момент", f"нет данных ({DASH})"))
-    else:
-        lines.append(_bullet("Целевой момент", item.target_text))
-        ice = f"{cm_text(entry.h_ice_m)} ({_delta_text(entry.dh_24h_m)})"
-        lines.append(_bullet("Лёд в целевой момент", ice))
+    if entry.target_time is not None:
         snow = f"{cm_text(entry.h_snow_m)}, масса {entry.m_snow_kg_m2:.2f} кг/м²"
         lines.append(_bullet("Снег", snow))
         corridor = item.corridor_text
@@ -246,14 +249,6 @@ def _location_facts(item: LocationReport) -> list[str]:
     for note in entry.warnings:
         lines.append(_bullet("Предупреждение", f"{note.text} (`{note.code}`)"))
     return lines
-
-
-def _delta_text(delta_m: float | None) -> str:
-    """Прирост льда за сутки: ``+0.7 см`` / ``-0.3 см``; ``None`` — ряда не хватило."""
-    if delta_m is None:
-        return f"прирост за сутки {DASH}"
-    sign = "+" if delta_m >= 0 else "−"
-    return f"прирост за сутки {sign}{cm_text(abs(delta_m))}"
 
 
 def _pad(cell: str, width: int, right: bool) -> str:
