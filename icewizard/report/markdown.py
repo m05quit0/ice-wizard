@@ -114,14 +114,16 @@ def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) 
 
 
 def _title(report: Report) -> str:
-    """Шапка отчёта: что посчитано, чем и по каким порогам (FR-32, FR-39)."""
+    """Шапка отчёта: что посчитано, чем и по каким порогам (FR-32, FR-39).
+
+    Целевого дня здесь нет: он всегда завтрашний (FR-24) и назван быть не должен.
+    """
     tz_name = report.common_timezone()
     lines = [
         f"# ice-wizard — отчёт о толщине льда ({report.generated_at.date().isoformat()})",
         "",
         _bullet("Расчёт", moment_pair(report.generated_at, tz_name)),
         _bullet("Модель", f"{report.model}, шаг {report.step_hours:g} ч"),
-        _bullet("Целевой день", report.target_text),
         _bullet("Пороги", thresholds_line(report.thresholds)),
     ]
     window = report.window_text()

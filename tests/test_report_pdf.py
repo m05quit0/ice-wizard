@@ -240,7 +240,6 @@ def _empty_report() -> Report:
         generated_at=GENERATED,
         model="energy",
         step_seconds=3600.0,
-        target_day="last",
         thresholds=RankingThresholds(),
         locations=(),
     )

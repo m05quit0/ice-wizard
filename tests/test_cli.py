@@ -398,17 +398,14 @@ def test_run_unknown_model_is_usage_error(
     assert error.value.code == cli.EXIT_CONFIG_ERROR
 
 
-def test_run_target_day_override_and_bad_value(
+def test_run_target_day_flag_is_gone(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
-    """``--target-day`` меняет цель отчёта, неизвестный формат — код 2 (FR-24)."""
+    """``--target-day`` убран: целевой день всегда завтрашний, и выбора нет (FR-24)."""
     config = _write_config(tmp_path)
-    code = cli.main(["run", "--config", str(config), "--days", "3", "--target-day", "+1d"])
-    out = capsys.readouterr().out
-    assert code == cli.EXIT_OK
-    assert "через 1 сут" in out
-    code = cli.main(["run", "--config", str(config), "--days", "3", "--target-day", "завтра"])
-    assert code == cli.EXIT_CONFIG_ERROR
+    with pytest.raises(SystemExit) as error:
+        cli.main(["run", "--config", str(config), "--days", "3", "--target-day", "+1d"])
+    assert error.value.code == cli.EXIT_CONFIG_ERROR
     assert "--target-day" in capsys.readouterr().err
 
 

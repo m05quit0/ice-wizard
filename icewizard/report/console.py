@@ -138,10 +138,11 @@ def render_console(report: Report) -> str:
 
 
 def _header(report: Report) -> str:
-    """Шапка прогона: момент расчёта, модель, шаг, цель и пороги (FR-32).
+    """Шапка прогона: момент расчёта, модель, шаг и пороги (FR-32).
 
     Источников здесь нет: их называет подвал, и по одному разу (ICE-91) — сводка
-    с точками данных прогона.
+    с точками данных прогона. Целевого дня в шапке тоже нет: ранжирование всегда
+    смотрит на завтра (FR-24), и называть нечего.
     """
     tz_name = report.common_timezone()
     lines = [
@@ -151,7 +152,6 @@ def _header(report: Report) -> str:
                 f"расчёт: {moment_pair(report.generated_at, tz_name)}",
                 f"модель: {report.model}",
                 f"шаг: {_step_text(report)}",
-                f"цель: {report.target_text}",
             )
         ),
         _limits(report),

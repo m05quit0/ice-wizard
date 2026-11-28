@@ -40,7 +40,6 @@ from ..providers.base import HourlySeries, combine_precip_types
 from ..ranking import Ranking, RankingEntry, RankingThresholds, local_zone
 from ..state import StateSeries
 from ..units import SECONDS_PER_HOUR, atdd_k_s, k_s_to_c_day, m_to_cm
-from .texts import target_day_note
 
 _T = TypeVar("_T")
 
@@ -608,7 +607,6 @@ class Report:
 
     model: str
     step_seconds: float
-    target_day: str
     thresholds: RankingThresholds
     locations: tuple[LocationReport, ...]
     """Строки в порядке отчёта: рейтинг по FR-26, затем исключённые (1.10)."""
@@ -682,11 +680,6 @@ class Report:
         return self.step_seconds / SECONDS_PER_HOUR
 
     @property
-    def target_text(self) -> str:
-        """Целевой момент словами: «last — последние сутки прогноза» (FR-24)."""
-        return f"{self.target_day} — {target_day_note(self.target_day)}"
-
-    @property
     def source_summary(self) -> tuple[str, ...]:
         """Сводка источников прогона (FR-37, ICE-91): одна строка на источник.
 
@@ -716,10 +709,6 @@ class Report:
     def common_timezone(self) -> str | None:
         """Пояс, общий для всех локаций (FR-32); ``None`` — пояса разные."""
         return _common(item.meta.timezone for item in self.locations)
-
-    def common_target_time(self) -> datetime | None:
-        """Целевой момент, общий для всех локаций; ``None`` — моменты разные."""
-        return _common(item.entry.target_time for item in self.locations)
 
     def window_text(self) -> str | None:
         """Целевое окно, общее для всех локаций (FR-23); ``None`` — окна разные.
@@ -1205,7 +1194,6 @@ def build_report(
         generated_at=generated_at.astimezone(timezone.utc),
         model=model,
         step_seconds=step_seconds,
-        target_day=ranking.target_day,
         thresholds=thresholds,
         locations=tuple(details[entry.location_id] for entry in ranking.entries),
         model_params=dict(model_params or {}),

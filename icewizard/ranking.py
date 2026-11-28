@@ -5,9 +5,10 @@
 параметрами разделов ``ranking``, ``data`` и ``snow``. Порядок работы задан
 FR-24…FR-26:
 
-1. **Целевой момент** (FR-24): ``last`` — последний час ряда (последние сутки
-   прогноза), ``+Nd`` — через N суток от начала прогноза, ``date:ГГГГ-ММ-ДД`` —
-   конкретная дата в поясе локации; толщина берётся в найденный час.
+1. **Целевой момент** (FR-24): последний час **завтрашних** суток в поясе
+   локации — «сегодня» отсчитывается от суток начала прогноза (завтра это
+   следующие за ними сутки, :data:`TARGET_DAY_OFFSET_DAYS`); толщина берётся в
+   найденный час.
 2. **Жёсткие фильтры** (FR-25): лёд ниже порога, ``snow_blocked`` (FR-23),
    недостаточное покрытие данными, активное таяние за последние сутки, оттепель в
    целевом окне. Локация не попадает в рейтинг, но остаётся в отчёте вместе с
@@ -23,14 +24,13 @@ ATDD, морозные и тёплые часы, и на нём же прове�
 «Последние сутки» для FR-25 — это 24 часа, заканчивающиеся целевым часом
 (:data:`THAWING_WINDOW_HOURS`): при более коротком ряде берётся весь ряд.
 
-Сутки разбивки (:attr:`RankingEntry.h_ice_daily_m`) и разбор ``date:`` —
+Сутки разбивки (:attr:`RankingEntry.h_ice_daily_m`) и сами целевые сутки —
 календарные в поясе локации (:func:`local_zone`), а не UTC: сутки у водоёма
 кончаются в его полночь, и отчёт, график и выгрузки обязаны считать их одинаково.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -47,7 +47,6 @@ __all__ = [
     "DEFAULT_MIN_COVERAGE",
     "DEFAULT_MIN_ICE_M",
     "DEFAULT_SNOW_CUTOFF",
-    "DEFAULT_TARGET_DAY",
     "EXCLUSION_COVERAGE_LOW",
     "EXCLUSION_ICE_BELOW_MIN",
     "EXCLUSION_NO_DATA",
@@ -55,7 +54,7 @@ __all__ = [
     "EXCLUSION_THAWING_NOW",
     "EXCLUSION_THAW_IN_FORECAST",
     "SNOW_BLOCKED",
-    "TARGET_DAY_PATTERN",
+    "TARGET_DAY_OFFSET_DAYS",
     "THAWING_WINDOW_HOURS",
     "WARNING_ICE_BELOW_COMFORTABLE",
     "WARNING_MELT_24H",
@@ -68,8 +67,6 @@ __all__ = [
     "RankingParams",
     "RankingStatus",
     "RankingThresholds",
-    "TargetDay",
-    "TargetKind",
     "local_zone",
     "rank_locations",
     "sort_key",
@@ -78,11 +75,10 @@ __all__ = [
 
 # --- Значения по умолчанию (разделы ``ranking``/``safety``/``data`` конфига, 1.6) --
 
-#: Целевой момент по умолчанию: последние сутки прогноза (FR-24).
-DEFAULT_TARGET_DAY = "last"
-
-#: Разбор ``ranking.target_day``: ``last``, ``+Nd`` или ``date:ГГГГ-ММ-ДД`` (1.6, FR-24).
-TARGET_DAY_PATTERN = re.compile(r"^(?:last|\+(\d+)d|date:(\d{4}-\d{2}-\d{2}))$")
+#: Целевые сутки: сколько суток от суток начала прогноза (FR-24). Целевой момент —
+#: последний час этих суток, то есть завтрашние сутки: владелец выбирает водоём по
+#: тому, каким лёд будет завтра, и отдельной настройки для этого не нужно.
+TARGET_DAY_OFFSET_DAYS = 1
 
 #: Длина окна «активное таяние в последние 24 ч» (FR-25), ч.
 THAWING_WINDOW_HOURS = 24
@@ -140,11 +136,15 @@ _TEXT_THAWING_NOW = "в последние 24 ч шло таяние (поток
 _TEXT_THAW = "в целевом окне была оттепель (T_air > 0 °C)"
 
 
-# --- Целевой день (FR-24) -----------------------------------------------------
+# --- Статусы и ошибки ранжирования (FR-24, FR-27) -----------------------------
 
 
 class RankingError(ValueError):
-    """Ранжирование невозможно: ряд и целевой день не согласованы (код возврата 3)."""
+    """Ранжирование невозможно: ряд не согласован (код возврата 3).
+
+    Целевой момент ранжирование находит само и подменить себя не даёт, поэтому
+    ошибка осталась одна: пустой ряд (или ряд, разошедшийся с рядом состояний).
+    """
 
 
 class RankingStatus(str, Enum):
@@ -153,60 +153,6 @@ class RankingStatus(str, Enum):
     OK = "OK"
     WARN = "WARN"
     EXCLUDED = "EXCLUDED"
-
-
-class TargetKind(str, Enum):
-    """Вид целевого дня (FR-24)."""
-
-    LAST = "last"
-    OFFSET = "offset"
-    DATE = "date"
-
-
-def _format_error(value: str) -> str:
-    """Текст ошибки разбора целевого дня — общий для конфига и CLI."""
-    return f"формат {value!r} не поддержан; ожидается last, +Nd или date:ГГГГ-ММ-ДД"
-
-
-@dataclass(frozen=True)
-class TargetDay:
-    """Разобранный ``ranking.target_day`` (FR-24).
-
-    Разбор живёт здесь, а схема конфигурации пользуется им же: правило
-    «``last`` | ``+Nd`` | ``date:ГГГГ-ММ-ДД``» описано ровно один раз.
-    """
-
-    kind: TargetKind
-    days: int = 0
-    """Сколько суток от начала прогноза (только для :attr:`TargetKind.OFFSET`)."""
-
-    day: date | None = None
-    """Календарная дата в поясе локации (только для :attr:`TargetKind.DATE`)."""
-
-    @classmethod
-    def parse(cls, value: str) -> TargetDay:
-        """Разобрать запись из конфига; неизвестный формат — :class:`RankingError`."""
-        text = value.strip()
-        match = TARGET_DAY_PATTERN.match(text)
-        if match is None:
-            raise RankingError(_format_error(text))
-        offset, day_text = match.groups()
-        if offset is not None:
-            return cls(kind=TargetKind.OFFSET, days=int(offset))
-        if day_text is not None:
-            try:
-                return cls(kind=TargetKind.DATE, day=date.fromisoformat(day_text))
-            except ValueError as error:
-                raise RankingError(_format_error(text)) from error
-        return cls(kind=TargetKind.LAST)
-
-    def __str__(self) -> str:
-        """Каноническая запись: та же, что принимает конфиг."""
-        if self.kind is TargetKind.OFFSET:
-            return f"+{self.days}d"
-        if self.kind is TargetKind.DATE and self.day is not None:
-            return f"date:{self.day.isoformat()}"
-        return DEFAULT_TARGET_DAY
 
 
 # --- Пояс локации -------------------------------------------------------------
@@ -239,24 +185,20 @@ class RankingParams:
     Пороги толщины сюда не входят: они задаются по локации
     (:class:`RankingThresholds`, наследование — ``config.Thresholds``, ICE-34), а
     здесь только то, что одинаково для всего прогона.
+
+    Целевого дня среди параметров нет: целевой момент всегда завтрашний
+    (:data:`TARGET_DAY_OFFSET_DAYS`, FR-24), и выбирать его в конфиге нечего.
     """
 
-    target_day: str = DEFAULT_TARGET_DAY
     exclude_thawing: bool = False
     exclude_above_zero: bool = False
     min_coverage: float = DEFAULT_MIN_COVERAGE
     snow_cutoff: str = DEFAULT_SNOW_CUTOFF
 
     def __post_init__(self) -> None:
-        TargetDay.parse(self.target_day)
         if self.snow_cutoff not in SNOW_CUTOFFS:
             known = ", ".join(sorted(SNOW_CUTOFFS))
             raise RankingError(f"snow.cutoff = {self.snow_cutoff!r}: ожидается {known}")
-
-    @property
-    def target(self) -> TargetDay:
-        """Разобранный целевой день (FR-24)."""
-        return TargetDay.parse(self.target_day)
 
 
 @dataclass(frozen=True)
@@ -457,7 +399,6 @@ class RankingEntry:
 class Ranking:
     """Итог ранжирования: места и исключённые локации (FR-24…FR-27)."""
 
-    target_day: str
     ranked: tuple[RankingEntry, ...] = ()
     excluded: tuple[RankingEntry, ...] = ()
 
@@ -491,54 +432,32 @@ class Ranking:
 
 def target_index(
     hours: Sequence[HourlyPoint],
-    target_day: str | TargetDay,
     *,
     forecast_from: datetime | None = None,
     timezone: str | None = None,
 ) -> int:
-    """Индекс целевого часа ряда (FR-24).
+    """Индекс целевого часа ряда — последний час завтрашних суток (FR-24).
 
-    * ``last`` — последний час ряда (для ряда «архив + прогноз» это конец прогноза);
-    * ``+Nd`` — первый час не раньше «начала прогноза + N суток»; если прогноз
-      короче, берётся последний час (отчёт при этом показывает фактический момент,
-      поэтому подмена не остаётся незамеченной);
-    * ``date:ГГГГ-ММ-ДД`` — последний час этих суток в поясе локации; даты нет в
-      ряду — :class:`RankingError` с покрытым интервалом: это уже ошибка настроек,
-      а не причина исключения локации.
+    Целевые сутки — календарные в поясе локации (:func:`local_zone`), те же, что
+    несут суточная разбивка отчёта и столбцы ``+N``: считай их по UTC, и у
+    водоёма с поясом, отличным от UTC, момент уехал бы в чужие сутки.
 
-    ``forecast_from`` — начало прогноза, от которого отсчитывается ``+Nd``; без
-    него отсчёт идёт от первого часа ряда. ``timezone`` — пояс локации
-    (:func:`local_zone`): сутки те же, что в суточной разбивке отчёта, поэтому
-    ``date:`` выбирает тот же день, что читатель видит в столбцах и на графике.
+    ``forecast_from`` — начало прогноза: от его суток и отсчитывается «завтра»
+    (:data:`TARGET_DAY_OFFSET_DAYS`); без него отсчёт идёт от первого часа ряда.
+    Ряд короче завтрашних суток — берётся последний час ряда: отчёт называет
+    фактический момент, поэтому подмена не остаётся незамеченной.
     """
     if not hours:
         raise RankingError("ряд пуст: целевой момент не определить")
     zone = local_zone(timezone)
-    target = TargetDay.parse(target_day) if isinstance(target_day, str) else target_day
-    if target.kind is TargetKind.LAST:
-        return len(hours) - 1
-    if target.kind is TargetKind.OFFSET:
-        start = hour_key(forecast_from) if forecast_from is not None else hours[0].time_utc
-        moment = start + timedelta(days=target.days)
-        for index, hour in enumerate(hours):
-            if hour.time_utc >= moment:
-                return index
-        return len(hours) - 1
-    if target.day is None:
-        raise RankingError("целевой день вида date: собран без даты")
+    start = hour_key(forecast_from) if forecast_from is not None else hours[0].time_utc
+    target_day = start.astimezone(zone).date() + timedelta(days=TARGET_DAY_OFFSET_DAYS)
     matching = [
         index
         for index, hour in enumerate(hours)
-        if hour.time_utc.astimezone(zone).date() == target.day
+        if hour.time_utc.astimezone(zone).date() == target_day
     ]
-    if not matching:
-        first = hours[0].time_utc.astimezone(zone).date()
-        last = hours[-1].time_utc.astimezone(zone).date()
-        raise RankingError(
-            f"в ряду нет часов за {target.day.isoformat()}: ряд покрывает "
-            f"{first.isoformat()}…{last.isoformat()} ({timezone or 'UTC'})"
-        )
-    return matching[-1]
+    return matching[-1] if matching else len(hours) - 1
 
 
 def sort_key(entry: RankingEntry) -> tuple[float, float, float, int, int, str]:
@@ -576,14 +495,13 @@ def rank_locations(
     консольный отчёт 1.10.
     """
     active = params if params is not None else RankingParams()
-    target = active.target
-    entries = [_evaluate(item, active, target) for item in locations]
+    entries = [_evaluate(item, active) for item in locations]
     ranked = sorted((entry for entry in entries if entry.is_ranked), key=sort_key)
     numbered = tuple(
         replace(entry, rank=position) for position, entry in enumerate(ranked, start=1)
     )
     excluded = tuple(entry for entry in entries if not entry.is_ranked)
-    return Ranking(target_day=active.target_day, ranked=numbered, excluded=excluded)
+    return Ranking(ranked=numbered, excluded=excluded)
 
 
 # --- Вспомогательные расчёты окна ----------------------------------------------
@@ -669,7 +587,7 @@ def _cm(value_m: float) -> str:
 # --- Строка отчёта -------------------------------------------------------------
 
 
-def _evaluate(item: RankingInput, params: RankingParams, target: TargetDay) -> RankingEntry:
+def _evaluate(item: RankingInput, params: RankingParams) -> RankingEntry:
     """Посчитать целевые величины, применить фильтры и собрать строку отчёта (FR-24…FR-27)."""
     hours = item.series.points
     thresholds = item.thresholds
@@ -688,9 +606,7 @@ def _evaluate(item: RankingInput, params: RankingParams, target: TargetDay) -> R
             exclusions=(RankingNote(EXCLUSION_NO_DATA, _TEXT_NO_DATA),),
         )
     points = item.states.points
-    index = target_index(
-        hours, target, forecast_from=item.forecast_from, timezone=item.timezone
-    )
+    index = target_index(hours, forecast_from=item.forecast_from, timezone=item.timezone)
     point = points[index]
     window_from = _window_start(hours, item.forecast_from)
     filter_from = min(window_from, index)

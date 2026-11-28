@@ -337,7 +337,6 @@ def test_report_without_days_has_no_ranking_png() -> None:
         generated_at=GENERATED,
         model="energy",
         step_seconds=3600.0,
-        target_day="last",
         thresholds=RankingThresholds(),
         locations=(),
     )

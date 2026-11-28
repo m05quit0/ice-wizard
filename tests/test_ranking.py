@@ -33,8 +33,6 @@ from icewizard.ranking import (
     RankingParams,
     RankingStatus,
     RankingThresholds,
-    TargetDay,
-    TargetKind,
     rank_locations,
     sort_key,
     target_index,
@@ -141,62 +139,53 @@ def _entry(
 # --- Целевой момент (FR-24) ---------------------------------------------------
 
 
-def test_target_last_is_end_of_series() -> None:
-    """``last`` — последний час ряда: толщина берётся в нём (FR-24)."""
+def test_target_is_last_hour_of_tomorrow() -> None:
+    """Целевые сутки — завтрашние от начала прогноза: толщина берётся в их последнем часе.
+
+    «Сегодня» прогона — сутки, в которых начался прогноз (FR-24), значит цель — не
+    конец ряда, а его середина: ранжирование смотрит на завтра, как и обещает отчёт.
+    """
     item = _run()
     result = rank_locations([item])
     entry = result.best
     assert entry is not None
-    assert entry.target_index == item.states.steps - 1
-    assert entry.target_time == START + timedelta(hours=ARCHIVE_HOURS + FORECAST_HOURS - 1)
-    assert entry.h_ice_m == pytest.approx(item.states.h_ice_m)
+    assert entry.target_index == ARCHIVE_HOURS + 47
+    assert entry.target_time == START + timedelta(hours=ARCHIVE_HOURS + 47)
+    assert entry.h_ice_m == pytest.approx(item.states.points[entry.target_index].h_ice_m)
     assert entry.status is RankingStatus.OK
     assert entry.rank == 1
 
 
-def test_target_offset_counts_from_forecast_start() -> None:
-    """``+Nd`` отсчитывается от начала прогноза, а не от начала ряда (FR-24)."""
-    result = rank_locations([_run()], params=RankingParams(target_day="+3d"))
-    entry = result.best
-    assert entry is not None
-    assert entry.target_index == ARCHIVE_HOURS + 3 * 24
-    assert entry.target_time == START + timedelta(hours=ARCHIVE_HOURS + 3 * 24)
-    assert result.target_day == "+3d"
+def test_target_days_count_from_forecast_start() -> None:
+    """«Сегодня» — сутки начала прогноза, а не первые сутки ряда (FR-24).
+
+    Ряд несёт неделю архива перед прогнозом: отсчитай целевые сутки от неё, и целью
+    стал бы архивный день, которого прогноз не касается вовсе.
+    """
+    hours = _run().series.points
+    forecast_from = START + timedelta(hours=ARCHIVE_HOURS)
+    assert target_index(hours, forecast_from=forecast_from) == ARCHIVE_HOURS + 47
+    # Без начала прогноза «сегодня» — сутки первого часа ряда: 02.01, его последний час.
+    assert target_index(hours) == 47
 
 
-def test_target_offset_beyond_forecast_keeps_last_hour() -> None:
-    """Короткий прогноз не уводит целевой момент за ряд: берётся последний час (FR-24)."""
+def test_target_beyond_the_series_keeps_last_hour() -> None:
+    """Ряд короче завтрашних суток не уводит целевой час за ряд: берётся последний (FR-24)."""
     hours = _run(hours=192).series.points
     forecast_from = START + timedelta(hours=ARCHIVE_HOURS)
-    assert target_index(hours, "+3d", forecast_from=forecast_from) == 191
+    assert target_index(hours, forecast_from=forecast_from) == 191
 
 
-def test_target_date_defaults_to_utc_day() -> None:
-    """``date:ДАТА`` без пояса — последний час этих суток UTC (FR-24)."""
-    result = rank_locations([_run()], params=RankingParams(target_day="date:2025-01-05"))
+def test_target_day_is_calendar_day_in_location_timezone() -> None:
+    """Целевые сутки — календарные в поясе локации: у Москвы они кончаются на три часа раньше."""
+    result = rank_locations([_run(timezone="Europe/Moscow")])
     entry = result.best
     assert entry is not None
-    assert entry.target_time == datetime(2025, 1, 5, 23, tzinfo=UTC)
-    assert entry.target_index == 5 * 24 - 1
-    assert entry.target_day == date(2025, 1, 5)
-
-
-def test_target_date_follows_location_timezone() -> None:
-    """``date:ДАТА`` — сутки в поясе локации: у Москвы они кончаются на три часа раньше (ICE-73)."""
-    result = rank_locations(
-        [_run(timezone="Europe/Moscow")], params=RankingParams(target_day="date:2025-01-05")
-    )
-    entry = result.best
-    assert entry is not None
-    # 05.01 20:00 UTC — это 05.01 23:00 MSK: последний час московских суток.
-    assert entry.target_time == datetime(2025, 1, 5, 20, tzinfo=UTC)
-    assert entry.target_index == 5 * 24 - 4
-    assert entry.target_day == date(2025, 1, 5)
-    with pytest.raises(RankingError, match="Europe/Moscow"):
-        rank_locations(
-            [_run(hours=4 * 24, timezone="Europe/Moscow")],
-            params=RankingParams(target_day="date:2025-01-06"),
-        )
+    # Прогноз начался 08.01 в 03:00 МСК, поэтому завтра — 09.01, а последний час этих
+    # московских суток — 09.01 23:00 МСК, то есть 20:00 UTC.
+    assert entry.target_time == datetime(2025, 1, 9, 20, tzinfo=UTC)
+    assert entry.target_index == ARCHIVE_HOURS + 44
+    assert entry.target_day == date(2025, 1, 9)
 
 
 def test_daily_ice_uses_location_timezone() -> None:
@@ -235,9 +224,9 @@ def test_daily_ice_skips_a_day_without_temperature() -> None:
     Так выглядит хвост живого прогноза: часы в ряду есть, а величин в них нет. Шаг
     модели по таким часам пропущен, поэтому толщина суток была бы перенесённой с
     прошлых суток: столбцы таблицы показывали бы сутки прогноза, которых в ряду не
-    было, а с ними разъехались бы и разбивка отчёта, и ось картинки. Целевой момент
-    от этого не съезжает: он назван последним часом ряда, а величина берётся из
-    состояния (P7).
+    было, а с ними разъехались бы и разбивка отчёта, и ось картинки. Целевые сутки
+    считаются по часам ряда, а не по столбцам (FR-24): пропуск часов в сутках
+    целевого момента не сдвигает, а величина берётся из состояния (P7).
     """
     temps: list[float | None] = [FROST_C] * (ARCHIVE_HOURS + FORECAST_HOURS - 24) + [None] * 24
     item = _run(temps=temps)
@@ -249,8 +238,8 @@ def test_daily_ice_skips_a_day_without_temperature() -> None:
         date(2025, 1, 10),
     ]
     assert entry.ice_on(date(2025, 1, 11)) is None  # суток без расчёта в столбцах нет
-    assert entry.target_day == date(2025, 1, 11)  # а целевой момент остался на месте
-    assert entry.h_ice_m == pytest.approx(item.states.points[-1].h_ice_m)
+    assert entry.target_day == date(2025, 1, 9)  # а целевые сутки — завтрашние (FR-24)
+    assert entry.h_ice_m == pytest.approx(item.states.points[entry.target_index].h_ice_m)
     # Сутки, где хоть один час с температурой есть, остаются: пропуск часов внутри
     # них — не повод убрать сутки (P7).
     partly = _run(temps=[FROST_C] * (ARCHIVE_HOURS + FORECAST_HOURS - 6) + [None] * 6)
@@ -259,38 +248,16 @@ def test_daily_ice_skips_a_day_without_temperature() -> None:
     assert len(partial.h_ice_daily_m) == FORECAST_HOURS // 24
 
 
-def test_target_date_outside_series_is_error() -> None:
-    """Даты нет в ряду — ошибка настроек с покрытым интервалом, а не «нет данных» (FR-24)."""
-    with pytest.raises(RankingError, match="нет часов за"):
-        rank_locations([_run()], params=RankingParams(target_day="date:2025-03-01"))
-
-
 def test_target_index_rejects_empty_series() -> None:
     """Пустой ряд: целевой момент не определить."""
     with pytest.raises(RankingError, match="ряд пуст"):
-        target_index([], "last")
+        target_index([])
 
 
-def test_parse_target_day() -> None:
-    """Разбор ``ranking.target_day``: три вида записи, остальное — ошибка (FR-24)."""
-    assert TargetDay.parse("last") == TargetDay(TargetKind.LAST)
-    assert TargetDay.parse("+3d") == TargetDay(TargetKind.OFFSET, days=3)
-    assert TargetDay.parse("date:2025-01-05").day == date(2025, 1, 5)
-    assert str(TargetDay.parse("+3d")) == "+3d"
-    assert str(TargetDay.parse("date:2025-01-05")) == "date:2025-01-05"
-    assert str(TargetDay.parse(" last ")) == "last"
-    for bad in ("3d", "+d", "tomorrow", "2025-01-05", "date:2025-1-5", "date:2025-02-30"):
-        with pytest.raises(RankingError, match="формат"):
-            TargetDay.parse(bad)
-
-
-def test_params_validate_target_and_cutoff() -> None:
-    """Параметры проверяются при сборке: целевой день и поведение отсечки снега (FR-23…FR-25)."""
-    with pytest.raises(RankingError, match="формат"):
-        RankingParams(target_day="3d")
+def test_params_validate_cutoff() -> None:
+    """Параметры проверяются при сборке: поведение отсечки снега (FR-23…FR-25)."""
     with pytest.raises(RankingError, match=r"snow\.cutoff"):
         RankingParams(snow_cutoff="skip")
-    assert RankingParams(target_day="+2d").target == TargetDay(TargetKind.OFFSET, days=2)
     assert RankingParams(snow_cutoff="flag").snow_cutoff == "flag"
 
 
@@ -526,7 +493,10 @@ def test_window_metrics_and_daily_ice() -> None:
     entry = rank_locations([item]).best
     assert entry is not None
     assert entry.atdd_c_day == pytest.approx(0.0)
-    assert entry.frost_hours == FORECAST_HOURS
+    # Окно ранжирования — от начала прогноза до последнего часа завтрашних суток (FR-24):
+    # прогноз начинается 08.01, целевые сутки — 09.01, и морозных часов в окне 48 из 96.
+    assert entry.target_day == date(2025, 1, 9)
+    assert entry.frost_hours == 48
     assert entry.dh_24h_m == pytest.approx(
         entry.h_ice_m - item.states.points[entry.target_index - 24].h_ice_m
     )
@@ -556,14 +526,14 @@ def test_today_ice_is_end_of_archive() -> None:
 
     Колонка FR-27 показывает, насколько обстановка изменилась за прогноз, поэтому
     её величина обязана относиться к «сегодня» прогона: суточные итоги начинаются
-    с первых суток окна, а толщина «до окна» берётся отдельно.
+    с первых суток окна, а толщина «до окна» берётся отдельно. Целевой момент при
+    этом — завтрашние сутки (FR-24), то есть середина окна, а не его конец.
     """
     item = _run()
-    result = rank_locations([item], params=RankingParams(target_day="+2d"))
+    result = rank_locations([item])
     entry = result.best
     assert entry is not None
-    assert result.target_day == "+2d"
-    assert entry.target_index == ARCHIVE_HOURS + 2 * 24
+    assert entry.target_index == ARCHIVE_HOURS + 47
     assert entry.h_ice_start_m == pytest.approx(item.states.points[ARCHIVE_HOURS - 1].h_ice_m)
     assert entry.h_ice_m == pytest.approx(item.states.points[entry.target_index].h_ice_m)
     assert entry.h_ice_start_m is not None

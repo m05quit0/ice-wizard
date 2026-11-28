@@ -67,7 +67,7 @@ def test_example_config_parses() -> None:
     assert config.snow.cutoff == "exclude"
     assert config.melt.model == "conductive"
     assert config.data.min_coverage == pytest.approx(0.9)
-    assert config.ranking.target_day == "last"
+    assert config.ranking.exclude_thawing is False
     assert config.delivery.out == ("console",)
     # Штамп {date} в имени файла идёт по UTC (общий пояс расчёта — Москва, FR-30).
     assert config.delivery.time_zone == "UTC"
@@ -274,20 +274,17 @@ def test_step_seconds_must_be_whole_hours() -> None:
     _rejects(data, "кратен часу")
 
 
-def test_ranking_target_day_format() -> None:
-    """``ranking.target_day`` — ``last``, ``+Nd`` или ``date:ГГГГ-ММ-ДД``."""
+def test_ranking_rejects_unknown_key() -> None:
+    """``ranking`` знает только фильтры: целевого дня среди ключей нет (FR-24, FR-25)."""
     data = _example()
-    data["ranking"]["target_day"] = "+3d"
-    assert _parse(data).ranking.target_day == "+3d"
-    data["ranking"]["target_day"] = "3d"
-    _rejects(data, "формат")
+    data["ranking"]["target_day"] = "last"
+    _rejects(data, "target_day")
 
 
 def test_ranking_params_for_run() -> None:
     """Ранжирование получает ``ranking``, покрытие ``data`` и отсечку ``snow`` (ICE-42)."""
     config = _parse(_example())
     params = config.ranking_params()
-    assert params.target_day == config.ranking.target_day
     assert params.exclude_thawing == config.ranking.exclude_thawing
     assert params.exclude_above_zero == config.ranking.exclude_above_zero
     assert params.min_coverage == config.data.min_coverage

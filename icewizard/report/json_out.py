@@ -34,7 +34,7 @@ from .model import (
     Report,
     iso_moment,
 )
-from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label, target_day_note
+from .texts import CORRIDOR_NOTE, DISCLAIMER, status_label
 
 __all__ = ["render_json", "report_dict"]
 
@@ -46,8 +46,6 @@ def report_dict(report: Report) -> dict[str, Any]:
         "model": report.model,
         "model_params": {name: value for name, value in sorted(report.model_params.items())},
         "step_hours": report.step_hours,
-        "target_day": report.target_day,
-        "target_note": target_day_note(report.target_day),
         "thresholds": _thresholds(report),
         "window": report.window_text(),
         "disclaimer": DISCLAIMER,

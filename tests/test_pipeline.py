@@ -345,7 +345,9 @@ def test_report_window_covers_whole_run_window() -> None:
     assert run.start_estimated is False
     assert run.coverage_limited is False
     assert run.forecast_missing is False
-    assert run.entry.target_time == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    # Целевые сутки — завтрашние от начала прогноза (FR-24): прогон начат 10.01 по МСК,
+    # значит целевые сутки — 11.01, а последний их час — 11.01 20:00 UTC.
+    assert run.entry.target_time == datetime(2025, 1, 11, 20, tzinfo=UTC)
     assert run.entry.h_ice_m > 0.0
     assert run.entry.rank == 1
     assert len(run.series.points) == run.states.steps == row.hours
@@ -380,8 +382,10 @@ def test_report_horizon_shows_archive_before_the_window() -> None:
     ]
     assert [day.hours for day in row.daily] == [21, 24, 24, 24, 24, 24, 3]
     assert len(run.series.points) == run.states.steps == row.hours
-    # Целевой момент — конец окна, а не конец показа: ранжирование не сдвинулось.
-    assert run.entry.target_time == datetime(2025, 1, 12, 23, tzinfo=UTC)
+    # Целевые сутки — завтрашние от начала прогноза (FR-24), а не конец показа:
+    # ранжирование смотрит на 11.01 по МСК (11.01 20:00 UTC), хотя на графике
+    # справа видно и 12.01.
+    assert run.entry.target_time == datetime(2025, 1, 11, 20, tzinfo=UTC)
     # На графике мест те же сутки: подписи слева названы первой колонкой окна,
     # список справа — последней (ICE-100).
     chart = build_ranking_chart(_report(outcome))

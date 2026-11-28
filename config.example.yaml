@@ -74,7 +74,7 @@ data:
   retries: 3
 
 ranking:
-  target_day: last               # last | +3d | date:2025-01-15
+  # целевого дня здесь нет: ранжирование всегда смотрит на завтрашние сутки (FR-24)
   exclude_thawing: false
   exclude_above_zero: false
 

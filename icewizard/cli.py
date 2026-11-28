@@ -9,7 +9,7 @@
 
 * **Ключи** — только объявленные в 1.9: выбор локаций (``--location``, ``--all``),
   окно (``--start-date``/``--days`` у ``run``, ``--from``/``--to`` у ``history``),
-  переопределения конфига на один прогон (``--model``, ``--target-day``), вывод
+  переопределения конфига на один прогон (``--model``), вывод
   (``--out``) и эксплуатация (``--quiet``, ``--debug``, ``--dry-run``, ``--lock``,
   ``--max-runtime``, ``--offline``/``--refresh``).
 * **Вывод** — через :func:`icewizard.report.render`: второй вёрстки отчёта нет (P2).
@@ -55,7 +55,7 @@ from .pipeline import (
     utc_now,
 )
 from .providers.base import ProviderError, SeriesError
-from .ranking import RankingError, TargetDay, local_zone
+from .ranking import local_zone
 from .report import (
     FILE_FORMATS,
     RANKING_IMAGE_KEY,
@@ -187,16 +187,11 @@ def _add_selection_keys(command: argparse.ArgumentParser) -> None:
 
 
 def _add_override_keys(command: argparse.ArgumentParser) -> None:
-    """Переопределения конфига на один прогон: модель и целевой день (1.9)."""
+    """Переопределения конфига на один прогон: модель (1.9)."""
     command.add_argument(
         "--model",
         choices=sorted(MODEL_REGISTRY),
         help="модель роста/таяния вместо general.model (1.8.C)",
-    )
-    command.add_argument(
-        "--target-day",
-        metavar="last|+Nd|date:ДАТА",
-        help="целевой день ранжирования вместо ranking.target_day (FR-24)",
     )
 
 
@@ -442,21 +437,12 @@ def _select_locations(config: Config, args: argparse.Namespace) -> tuple[Locatio
 def _override(config: Config, args: argparse.Namespace) -> Config:
     """Применить ключи, переопределяющие конфиг на один прогон (1.9).
 
-    Меняются только ``general.model`` и ``ranking.target_day``: остальное приходит
-    из конфига, а подмена прочих настроек ключами прятала бы, что считалось.
+    Меняется только ``general.model``: остальное приходит из конфига, а подмена
+    прочих настроек ключами прятала бы, что считалось.
     """
-    general, ranking = config.general, config.ranking
-    if args.model is not None:
-        general = replace(general, model=args.model)
-    if args.target_day is not None:
-        try:
-            TargetDay.parse(args.target_day)
-        except RankingError as error:
-            raise CliUsageError(f"--target-day: {error}") from error
-        ranking = replace(ranking, target_day=args.target_day)
-    if general is config.general and ranking is config.ranking:
+    if args.model is None:
         return config
-    return replace(config, general=general, ranking=ranking)
+    return replace(config, general=replace(config.general, model=args.model))
 
 
 def _parse_out(value: str | None, config: Config) -> tuple[str, ...]:

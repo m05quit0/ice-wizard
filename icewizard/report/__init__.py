@@ -59,7 +59,6 @@ from .texts import (
     DISCLAIMER,
     SHORT_REASONS,
     status_label,
-    target_day_note,
 )
 
 #: Форматы файла отчёта (FR-30): ``md`` — человеку, ``csv``/``json`` — анализу,
@@ -126,7 +125,6 @@ __all__ = [
     "render_table",
     "report_dict",
     "status_label",
-    "target_day_note",
     "thresholds_line",
 ]
 

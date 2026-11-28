@@ -40,11 +40,8 @@ from .ranking import (
     DEFAULT_COMFORTABLE_ICE_M,
     DEFAULT_MIN_COVERAGE,
     DEFAULT_MIN_ICE_M,
-    DEFAULT_TARGET_DAY,
-    RankingError,
     RankingParams,
     RankingThresholds,
-    TargetDay,
     local_zone,
 )
 from .report import FILE_FORMATS
@@ -707,38 +704,30 @@ def _parse_data(root: Mapping[str, Any]) -> DataConfig:
     )
 
 
-_RANKING_KEYS: frozenset[str] = frozenset({"target_day", "exclude_thawing", "exclude_above_zero"})
+_RANKING_KEYS: frozenset[str] = frozenset({"exclude_thawing", "exclude_above_zero"})
 
 
 @dataclass(frozen=True)
 class RankingConfig:
-    """Раздел ``ranking``: целевой момент и жёсткие фильтры рейтинга (1.4.E, FR-25)."""
+    """Раздел ``ranking``: жёсткие фильтры рейтинга (1.4.E, FR-25).
 
-    target_day: str = "last"
+    Целевого дня в разделе нет: он всегда завтрашний (FR-24, решение владельца —
+    водоём выбирают по тому, каким лёд будет завтра, и настраивать здесь нечего).
+    """
+
     exclude_thawing: bool = False
     exclude_above_zero: bool = False
 
 
 def _parse_ranking(root: Mapping[str, Any]) -> RankingConfig:
-    """Разобрать ``ranking``: ``target_day`` — ``last``, ``+Nd`` или ``date:ГГГГ-ММ-ДД``."""
+    """Разобрать ``ranking``: отсечки таяния и оттепели (FR-25)."""
     where = "ranking"
     section = _section(root, where, "")
     _check_keys(section, _RANKING_KEYS, where)
-    target_day = _str_field(section, "target_day", where, DEFAULT_TARGET_DAY)
-    _check_target_day(target_day, f"{where}.target_day")
     return RankingConfig(
-        target_day=target_day,
         exclude_thawing=_bool_field(section, "exclude_thawing", where, False),
         exclude_above_zero=_bool_field(section, "exclude_above_zero", where, False),
     )
-
-
-def _check_target_day(value: str, where: str) -> None:
-    """Проверить ``ranking.target_day`` разбором ранжирования: правило живёт в нём (FR-24)."""
-    try:
-        TargetDay.parse(value)
-    except RankingError as error:
-        _fail(where, str(error))
 
 
 _SAFETY_KEYS: frozenset[str] = frozenset({"min_ice_m", "comfortable_ice_m"})
@@ -1467,7 +1456,6 @@ class Config:
         одинаково для всего прогона (1.4.E).
         """
         return RankingParams(
-            target_day=self.ranking.target_day,
             exclude_thawing=self.ranking.exclude_thawing,
             exclude_above_zero=self.ranking.exclude_above_zero,
             min_coverage=self.data.min_coverage,

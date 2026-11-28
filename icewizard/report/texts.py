@@ -1,4 +1,4 @@
-"""Тексты отчёта: дисклеймер, подписи статуса и целевого момента (FR-32, FR-38).
+"""Тексты отчёта: дисклеймер и подписи статуса (FR-32, FR-38).
 
 Строки собраны в одном месте, потому что их печатают все каналы (консоль, ``md``,
 ``csv``, ``json``), а формулировка «расчёт — не измерение» обязана совпадать везде
@@ -22,8 +22,6 @@ from ..ranking import (
     WARNING_THAW_IN_FORECAST,
     RankingEntry,
     RankingStatus,
-    TargetDay,
-    TargetKind,
 )
 
 __all__ = [
@@ -32,7 +30,6 @@ __all__ = [
     "DISCLAIMER",
     "SHORT_REASONS",
     "status_label",
-    "target_day_note",
 ]
 
 #: Дисклеймер в каждом отчёте (FR-38): расчёт ≠ измерение; лёд неоднороден
@@ -90,18 +87,3 @@ def status_label(entry: RankingEntry) -> str:
     if note is None:
         return RankingStatus.OK.value
     return f"{entry.status.value} ({SHORT_REASONS.get(note.code, note.code)})"
-
-
-def target_day_note(target_day: str) -> str:
-    """Подпись целевого момента для шапки отчёта (FR-24).
-
-    ``last`` → «последние сутки прогноза», ``+Nd`` → «через N сут от начала
-    прогноза», ``date:…`` → «дата ГГГГ-ММ-ДД». Разбор — тот же, что у
-    ранжирования: одна запись ``ranking.target_day`` читается один раз.
-    """
-    target = TargetDay.parse(target_day)
-    if target.kind is TargetKind.OFFSET:
-        return f"через {target.days} сут от начала прогноза"
-    if target.kind is TargetKind.DATE and target.day is not None:
-        return f"дата {target.day.isoformat()}"
-    return "последние сутки прогноза"

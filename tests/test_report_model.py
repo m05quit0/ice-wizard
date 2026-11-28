@@ -32,7 +32,6 @@ from icewizard.ranking import (
     WARNING_MELT_24H,
     Ranking,
     RankingEntry,
-    RankingError,
     RankingInput,
     RankingNote,
     RankingParams,
@@ -71,7 +70,6 @@ from icewizard.report import (
     render_markdown,
     report_dict,
     status_label,
-    target_day_note,
     thresholds_line,
 )
 from icewizard.report.console import day_days, day_labels
@@ -311,7 +309,6 @@ def _raw_report(thresholds: RankingThresholds, locations: tuple[LocationReport, 
         generated_at=GENERATED,
         model="energy",
         step_seconds=3600.0,
-        target_day="last",
         thresholds=thresholds,
         locations=locations,
     )
@@ -458,7 +455,7 @@ def test_report_rejects_broken_order() -> None:
 def test_build_report_requires_details_for_every_entry() -> None:
     """Локация без подробностей — ошибка сборки: строка не теряется молча (FR-32)."""
     entry = _entry(location_id="ghost")
-    ranking = Ranking(target_day="last", ranked=(entry,))
+    ranking = Ranking(ranked=(entry,))
     with pytest.raises(ReportError, match="ghost"):
         build_report(
             generated_at=GENERATED,
@@ -477,7 +474,7 @@ def test_build_report_requires_aware_time() -> None:
             generated_at=datetime(2025, 1, 4, 6),
             model="energy",
             step_seconds=3600.0,
-            ranking=Ranking(target_day="last"),
+            ranking=Ranking(),
             thresholds=RankingThresholds(),
             details={},
         )
@@ -812,7 +809,9 @@ def test_report_shows_missing_hours() -> None:
 def test_location_texts() -> None:
     """Строки паспорта локации: целевой момент, данные и стык архива с прогнозом (FR-32)."""
     item = _single().locations[0]
-    assert item.target_text.startswith("2025-01-05 23:00 UTC")
+    # Целевой час — последний час завтрашних от начала прогноза суток (FR-24): прогноз
+    # начинается 04.01 по МСК, значит целевые сутки — 05.01, а 23:00 МСК — это 20:00 UTC.
+    assert item.target_text.startswith("2025-01-05 20:00 UTC")
     assert item.data_text == "120 ч, покрытие 100%"
     assert item.seam_text.startswith("стык архива и прогноза: 2025-01-04 00:00 UTC")
 
@@ -829,16 +828,11 @@ def test_location_without_data_has_no_moment() -> None:
 
 
 def test_report_summary_fields() -> None:
-    """Шапка отчёта: модель, шаг, цель, пояс, окно и источники сводкой (FR-32, FR-37)."""
+    """Шапка отчёта: модель, шаг, пояс, окно и источники сводкой (FR-32, FR-37)."""
     report = _report([_Case(), _Case(location_id="second", name="Озеро Второе", h_ice_m=0.15)])
     assert report.model == "energy"
     assert report.step_hours == pytest.approx(1.0)
-    assert report.target_day == "last"
-    assert report.target_text == "last — последние сутки прогноза"
     assert report.common_timezone() == MOSCOW
-    assert report.common_target_time() == START + timedelta(
-        hours=ARCHIVE_HOURS + FORECAST_HOURS - 1
-    )
     window = report.window_text()
     assert window is not None
     assert window.startswith("2025-01-04 00:00 UTC")
@@ -900,10 +894,9 @@ def test_source_summary_falls_back_to_full_attribution() -> None:
 
 
 def test_report_summary_is_silent_about_differences() -> None:
-    """Разные окна, пояса и моменты не сводятся к одному: шапка молчит, а не врёт (FR-32)."""
+    """Разные окна и пояса не сводятся к одному: шапка молчит, а не врёт (FR-32)."""
     report = _report([_Case(), _Case(location_id="second", hours=48)])
     assert report.window_text() is None
-    assert report.common_target_time() is None
     assert _single(_Case(timezone="UTC")).common_timezone() == "UTC"
     mixed = _report([_Case(), _Case(location_id="second", timezone="UTC")])
     assert mixed.common_timezone() is None
@@ -951,15 +944,6 @@ def test_status_label_shows_short_reason() -> None:
     assert status_label(unknown) == "EXCLUDED (new_filter)"
     both = replace(excluded, warnings=(RankingNote(WARNING_MELT_24H, "идёт таяние"),))
     assert status_label(both) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_ICE_BELOW_MIN]})"
-
-
-def test_target_day_note_variants() -> None:
-    """Подпись целевого дня: три вида записи ``ranking.target_day`` (FR-24)."""
-    assert target_day_note("last") == "последние сутки прогноза"
-    assert target_day_note("+3d") == "через 3 сут от начала прогноза"
-    assert target_day_note("date:2025-01-05") == "дата 2025-01-05"
-    with pytest.raises(RankingError, match="формат"):
-        target_day_note("3d")
 
 
 def test_cm_and_number_text() -> None:
@@ -1024,7 +1008,7 @@ def test_console_report_has_header_table_and_footer() -> None:
     assert head.startswith("ice-wizard | расчёт: 2025-01-04 06:00 UTC")
     assert f"модель: {report.model}" in head
     assert "шаг: 1 ч" in head
-    assert head.endswith(f"цель: {report.target_text}")
+    assert head.endswith("шаг: 1 ч")  # целевого дня в шапке нет: цель всегда завтра (FR-24)
     assert lines[1].startswith(f"Пороги: {thresholds_line(report.thresholds)}")
     assert lines[1].endswith(f"окно: {report.window_text()}")
     assert lines[2] == f"Старт: {INITIAL}"
@@ -1118,7 +1102,7 @@ def test_markdown_carries_details_and_sources() -> None:
     assert text.endswith("\n")
     assert text.startswith("# ice-wizard — отчёт о толщине льда (2025-01-04)\n")
     assert f"- **Модель:** {report.model}, шаг 1 ч" in text
-    assert f"- **Целевой день:** {report.target_text}" in text
+    assert "- **Целевой день:**" not in text  # цель всегда завтра: называть нечего (FR-24)
     assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text
     assert f"- **Начальное состояние:** {INITIAL}" in text
     assert "- **Параметры модели:** h_bulk_w_m2k = 2" in text
@@ -1273,7 +1257,7 @@ def test_csv_has_columns_and_si_values() -> None:
     assert good["location_id"] == "senezh" and good["name"] == "Озеро Сенеж"
     assert good["rank"] == "1" and good["status"] == "OK"
     assert good["timezone"] == MOSCOW and good["point"] == "станция ВМО 27612"
-    assert good["target_time_utc"] == "2025-01-05T23:00:00+00:00"
+    assert good["target_time_utc"] == "2025-01-05T20:00:00+00:00"
     assert good["forecast_from_utc"] == "2025-01-04T00:00:00+00:00"
     assert good["h_ice_start_m"] == number_text(start)
     assert good["h_ice_m"] == number_text(entry.h_ice_m)
@@ -1332,8 +1316,7 @@ def test_json_carries_structure_and_nulls() -> None:
     payload = json.loads(text)
     assert payload["model"] == "energy"
     assert payload["step_hours"] == pytest.approx(1.0)
-    assert payload["target_day"] == "last"
-    assert payload["target_note"] == "последние сутки прогноза"
+    assert "target_day" not in payload  # целевой день не называется: цель всегда завтра (FR-24)
     assert payload["thresholds"] == {
         "min_ice_m": pytest.approx(0.07),
         "comfortable_ice_m": pytest.approx(0.10),
@@ -1386,7 +1369,9 @@ def test_json_carries_structure_and_nulls() -> None:
     assert days["2025-01-05"]["temp_max_c"] == pytest.approx(-10.0)
     assert days["2025-01-05"]["wind_ms"] == pytest.approx(3.0)
     assert days["2025-01-05"]["cloud_fraction"] == pytest.approx(0.5)
-    assert days["2025-01-06"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
+    # Толщина целевого часа стоит в целевых сутках (05.01 по МСК), а не в крайних сутках
+    # окна: окно кончается позже цели, и сутки за ним целевыми не становятся (FR-24, P1).
+    assert days["2025-01-05"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
 
     assert blank["rank"] is None and blank["is_ranked"] is False
     assert blank["status"] == "EXCLUDED"

@@ -27,6 +27,7 @@ from icewizard.models.base import IceState, PrecipType
 from icewizard.providers.base import HourlyPoint, HourlySeries, SeriesKind
 from icewizard.ranking import RankingInput, RankingThresholds, local_zone, rank_locations
 from icewizard.report import (
+    DailyBreakdown,
     LocationMeta,
     LocationReport,
     MeasurementRecord,
@@ -144,6 +145,7 @@ def _location(
     timezone: str = MOSCOW,
     corridor: bool = True,
     forecast: bool = True,
+    forecast_from_hour: int = ARCHIVE_HOURS,
     precip: bool = True,
     window: tuple[datetime, datetime] | None = None,
     measurements: Sequence[MeasurementRecord] = (),
@@ -157,6 +159,8 @@ def _location(
     и место слоя в сутках от него — «в воде» (1.8.E п.9, ICE-101). Такой час берут
     из ``no_temp``: пропуск состояния не меняет, и слой остаётся в воде, а первый
     посчитанный час морозит воду пор в тонкий лёд — место сменилось бы на «на льду».
+    ``forecast_from_hour`` — час начала прогноза (по умолчанию — конец архива): от
+    него ранжирование отсчитывает целевые сутки, а значит, и целевой час (FR-24).
     ``window`` — окно отчёта, по которому строится ось суток (ICE-94); без него ось
     идёт сутками разбивки, как у отчёта, собранного без конвейера. ``measurements`` —
     хроника полевых замеров (ICE-95), и приходят они готовыми: ряд ставил замеры
@@ -167,7 +171,7 @@ def _location(
         for index in range(hours)
         if drop is None or index not in drop
     ]
-    forecast_from = START + timedelta(hours=ARCHIVE_HOURS) if forecast else None
+    forecast_from = START + timedelta(hours=forecast_from_hour) if forecast else None
     series = HourlySeries.from_points(
         points,
         source=ATTRIBUTION,
@@ -230,6 +234,20 @@ def _location(
         report_start=None if window is None else window[0],
         report_end=None if window is None else window[1],
     )
+
+
+def _target_row(item: LocationReport) -> DailyBreakdown:
+    """Сутки разбивки, которые называет правый край картинки: целевые сутки строки (FR-24).
+
+    Подписи у края берутся у целевого часа ранжирования, а средние и суммы суток —
+    у тех суток, в которые он попал: у дней и часов на картинке одна и та же сетка
+    (P2), поэтому проверка берёт сутки так же, как их берёт вёрстка.
+    """
+    day = item.entry.target_day
+    assert day is not None, "у строки нет целевого момента"
+    rows = [row for row in item.daily if row.day == day]
+    assert rows, f"в разбивке отчёта нет целевых суток {day}"
+    return rows[0]
 
 
 def _track(chart: Chart, title: str) -> Track:
@@ -768,9 +786,15 @@ def test_slush_is_named_where_the_layer_lies() -> None:
     """
     # Мокрый слой на льду: подпись стоит там же, где линия, — выше нуля, хотя слой мокрый.
     wet_on_ice = _location(hours=ARCHIVE_HOURS + 48)
-    # Мокрый слой в воде: замер «льда нет» (1.6) в последнем часу оставляет слой на воде, и та
-    # же подпись уезжает под нулевую линию — за местом подписи стоит тот же знак.
-    wet_in_water = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(94, 96), ice_free_hour=95)
+    # Мокрый слой в воде: замер «льда нет» (1.6) в целевом часу — последнем часу суток
+    # 04.01 по МСК — оставляет слой на воде, и та же подпись уезжает под нулевую линию:
+    # за местом подписи стоит знак того же целевого часа (P1).
+    target_hour = DAY_4_HOURS[-1]
+    wet_in_water = _location(
+        hours=ARCHIVE_HOURS + 48,
+        no_temp=range(target_hour, ARCHIVE_HOURS + 48),
+        ice_free_hour=target_hour,
+    )
     # Сухой слой на льду: подпись называет снег и стоит выше нуля.
     solid = _location(hours=ARCHIVE_HOURS + 24)
     assert wet_on_ice.entry.slush and wet_in_water.entry.slush and not solid.entry.slush
@@ -803,9 +827,10 @@ def test_slush_is_named_where_the_layer_lies() -> None:
     )
     assert on_ice.y < _track(plain, "ТОЛЩИНА СНЕГА, СМ").y(0.0)
     assert "СНЕЖУРА" not in " ".join(plain.footer)
-    # Снежура есть в окне, но не в целевых сутках: заливка на дорожке есть — расшифровка нужна,
-    # а подпись у края называет снег, потому что целевые сутки на льду.
-    mixed = _location(hours=ARCHIVE_HOURS + 72)
+    # Снежура есть в окне, но не в целевых сутках: прогноз начинается 04.01, целевые
+    # сутки — 05.01, и мокрыми остались сутки начала прогноза. Заливка на дорожке есть —
+    # расшифровка нужна, а подпись у края называет снег, потому что целевой час на льду.
+    mixed = _location(hours=ARCHIVE_HOURS + 72, forecast_from_hour=ARCHIVE_HOURS + 24)
     chart = build_chart(mixed)
     assert chart is not None
     assert not mixed.entry.slush and _slush_indexes(mixed)
@@ -1197,7 +1222,12 @@ def test_corridor_band_and_label() -> None:
     # Полоса посчитана по тем же суткам, что таблица и ось, и низ не выше верха.
     assert [row.day for row in item.corridor_daily] == [row.day for row in item.daily]
     assert all(row.low_m <= row.high_m for row in item.corridor_daily)
-    assert item.corridor_daily[-1].high_m == pytest.approx(item.corridor.high_m)
+    # Коридор отчёта — толщина пресетов в целевом часе, и стоит он на сутках этого часа:
+    # полоса растёт во времени, поэтому её край совпадает с коридором строки (FR-40).
+    target = _target_row(item)
+    band = next(row for row in item.corridor_daily if row.day == target.day)
+    assert band.low_m == pytest.approx(item.corridor.low_m)
+    assert band.high_m == pytest.approx(item.corridor.high_m)
     bands = [
         prim for prim in chart.primitives if isinstance(prim, Band) and prim.color == CORRIDOR_BAND
     ]
@@ -1248,7 +1278,7 @@ def test_wind_and_cloud_tracks_are_drawn() -> None:
         for point in prim.points[-2:]
     )
     # Средние за сутки величины подписаны у правого края теми же числами.
-    last = item.daily[-1]
+    last = _target_row(item)
     assert last.wind_ms is not None and last.cloud_fraction is not None
     assert f"ВЕТЕР {last.wind_ms:.1f}" in chart.labels
     assert f"ОБЛАЧНОСТЬ {last.cloud_fraction * 100:.0f}" in chart.labels
@@ -1403,7 +1433,7 @@ def test_precip_track_shows_daily_sums_and_kind_icons() -> None:
         if row.precip_kg_m2 is not None:
             assert all(high <= precip.y(row.precip_kg_m2) for _, high in map(_y_range, column))
     # Подпись правого края называет сумму целевых суток — ту же, что у столбика.
-    target = item.daily[-1]
+    target = _target_row(item)
     assert target.precip_kg_m2 is not None
     assert f"ОСАДКИ {target.precip_kg_m2:.1f}" in chart.labels
     # Расшифровка значков стоит в подвале: не на всяком окне она видна в подписи.
@@ -1570,8 +1600,9 @@ def test_chart_days_follow_location_timezone() -> None:
     assert utc_chart.days == tuple(row.day for row in utc.daily)
     # Первый час ряда — 03:00 МСК, поэтому первые сутки Москвы короче на три часа.
     assert moscow.daily[0].hours == 21 and utc.daily[0].hours == 24
-    # Целевой момент попадает в последние сутки оси, подпись величины — та же, что в строке.
-    assert moscow.entry.target_day == moscow_chart.days[-1]
+    # Целевые сутки — завтрашние от начала прогноза (FR-24): 04.01, в их колонке и
+    # стоит подпись величины, — а не последние сутки ряда.
+    assert moscow.entry.target_day == date(2025, 1, 4)
     assert f"ЛЁД {cm_value(moscow.entry.h_ice_m)}" in moscow_chart.labels
 
 
