@@ -21,6 +21,7 @@ import yaml
 from icewizard.config import Config, ProviderConfig, parse_config
 from icewizard.models import PRESET_MODELS
 from icewizard.pipeline import (
+    LocationRun,
     PipelineError,
     PipelineNoDataError,
     RunOutcome,
@@ -345,9 +346,9 @@ def test_report_window_covers_whole_run_window() -> None:
     assert run.start_estimated is False
     assert run.coverage_limited is False
     assert run.forecast_missing is False
-    # Целевые сутки — завтрашние от начала прогноза (FR-24): прогон начат 10.01 по МСК,
-    # значит целевые сутки — 11.01, а последний их час — 11.01 20:00 UTC.
-    assert run.entry.target_time == datetime(2025, 1, 11, 20, tzinfo=UTC)
+    # Целевой час — полдень ближайших суток (FR-24): прогон начат 10.01 по МСК, значит
+    # цель — полдень 11.01, то есть 11.01 09:00 UTC.
+    assert run.entry.target_time == datetime(2025, 1, 11, 9, tzinfo=UTC)
     assert run.entry.h_ice_m > 0.0
     assert run.entry.rank == 1
     assert len(run.series.points) == run.states.steps == row.hours
@@ -382,10 +383,10 @@ def test_report_horizon_shows_archive_before_the_window() -> None:
     ]
     assert [day.hours for day in row.daily] == [21, 24, 24, 24, 24, 24, 3]
     assert len(run.series.points) == run.states.steps == row.hours
-    # Целевые сутки — завтрашние от начала прогноза (FR-24), а не конец показа:
-    # ранжирование смотрит на 11.01 по МСК (11.01 20:00 UTC), хотя на графике
-    # справа видно и 12.01.
-    assert run.entry.target_time == datetime(2025, 1, 11, 20, tzinfo=UTC)
+    # Целевой час — полдень ближайших суток (FR-24), а не конец показа: ранжирование
+    # смотрит на 11.01 по МСК (её полдень — 11.01 09:00 UTC), хотя на графике справа
+    # видно и 12.01.
+    assert run.entry.target_time == datetime(2025, 1, 11, 9, tzinfo=UTC)
     # На графике мест те же сутки: подписи слева названы первой колонкой окна,
     # список справа — последней (ICE-100).
     chart = build_ranking_chart(_report(outcome))
@@ -800,8 +801,15 @@ def test_report_renders_in_all_formats() -> None:
 # --- Начальное состояние (1.8.A) ----------------------------------------------
 
 
-def test_auto_start_searches_onset() -> None:
-    """``initial_state: auto``: расчёт начинается с найденного ледостава, а не с начала сезона."""
+def test_auto_start_names_onset_and_keeps_the_row_from_the_season() -> None:
+    """``initial_state: auto``: ряд идёт от начала сезона, а найденный ледостав назван (1.8.A).
+
+    Ледостав ряд не заводит (ICE-111): у локации без замера суток до него не было
+    вовсе — на графике левее ледостава стояла пустая бумага, а в таблице рейтинга
+    пустые клетки. Вода приходит в расчёт из своего ряда остывания (``_water_column``
+    тянет его по всему архиву), поэтому рост начинается в тот же час, что нашёл
+    ``find_onset``, — ряд просто длиннее, а лёд тот же.
+    """
     data = _data()
     data["locations"][0]["initial_state"] = "auto"
     data["onset"]["strategy"] = "air_temp_negative"
@@ -818,12 +826,54 @@ def test_auto_start_searches_onset() -> None:
     run = outcome.runs[0]
     # Архив просится с начала сезона: раньше ледостава искать нечего (1.6).
     assert provider.calls[0][2] == datetime(2024, 10, 15, tzinfo=UTC)
-    assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 10, 15, tzinfo=UTC)
     assert "ледостав 2024-11-04" in run.initial_note
     assert "начальное состояние оценено" in run.initial_note
     assert run.start_estimated is True
     assert run.coverage_limited is False
     assert run.entry.h_ice_m > 0.0
+
+
+def test_auto_start_counts_the_days_before_onset() -> None:
+    """Сутки до найденного ледостава в ряду есть — с погодой и разбивкой, а не дырой (ICE-111).
+
+    Горизонт архива показывает окно шире прогона, и вместе с ним — дни до ледостава.
+    Раньше ряд начинался ледоставом, и у локации без замера этих суток не было вовсе:
+    в разбивке отчёта и в таблице рейтинга на их месте стояли дыры. В этих данных до
+    ледостава тепло (+3 °C), поэтому лёд в тех сутках нулевой; в мороз ядро наращивает
+    лёд и до ледостава — это отдельный дефект физики (ICE-112), и проверка о нём не
+    говорит: она держит только то, что сутки посчитаны и стоят в разбивке.
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    data["onset"]["strategy"] = "air_temp_negative"
+    config = _config(data)
+    run = run_pipeline(
+        config,
+        config.locations,
+        # Окно прогона (05.11…10.11) позже ледостава, а горизонт отчёта (5 суток)
+        # показывает и дни до него: 31.10…10.11.
+        settings=_settings(
+            now=datetime(2024, 11, 12, 9, 30, tzinfo=UTC),
+            days=6,
+            start_date=date(2024, 11, 5),
+            report_history_days=5,
+        ),
+        provider_factory=_factory({"senezh": _StubProvider(archive_temp=_warm_then_frost)}),
+        clock=_clock(datetime(2024, 11, 12, 9, 30, tzinfo=UTC)),
+    ).runs[0]
+    assert run.state_start == datetime(2024, 10, 15, tzinfo=UTC)
+    assert run.series.first_utc == datetime(2024, 10, 31, tzinfo=UTC)
+    # Сутки до ледостава посчитаны и стоят в разбивке: льда в них нет, а не «данных нет».
+    days = {row.day: row for row in run.report.daily}
+    assert len(days) == 12  # 31.10…11.11: окно отчёта и последний его час
+    assert min(days) == date(2024, 10, 31)
+    assert max(days) == date(2024, 11, 11)
+    assert days[date(2024, 10, 31)].h_ice_m == pytest.approx(0.0)
+    assert days[date(2024, 11, 3)].h_ice_m == pytest.approx(0.0)
+    # Названный ледостав — тот час, с которого лёд растёт: до него нули, с него рост.
+    assert "ледостав 2024-11-04" in run.initial_note
+    assert days[date(2024, 11, 4)].h_ice_m > 0.0
 
 
 def test_measurement_returns_ice_to_measured_thickness() -> None:
@@ -940,6 +990,56 @@ def test_measurement_without_ice_zeroes_ice_and_seeds_slush() -> None:
     assert run.states.slush_hours > 0
 
 
+def test_measurement_slush_soaks_the_layer_on_ice() -> None:
+    """Поле ``slush`` в замере: снег пропитан водой — снежура на льду (1.6, 1.8.E п.9).
+
+    Лёд 20 см держит над водой куда больше, чем слой замера (3 см × 300 кг/м³): такой
+    снег лёд сам не топит, и без поля ``slush`` слой остался бы сухим. Но владелец
+    видел мокрый снег своими глазами, и наблюдение важнее критерия затопления (п.9):
+    слой заводится пропитанным, его вода мёрзнет первой и уходит в лёд вместе с
+    унесённым в лёд снегом. Поэтому в том же прогоне без поля лёд к концу часа тоньше,
+    а снега в слое больше.
+    """
+    hour = datetime(2024, 12, 20, 6, tzinfo=UTC)  # 09:00 MSK
+
+    def _observe(*, slush: bool) -> LocationRun:
+        data = _data()
+        data["locations"][0]["initial_state"] = {"date": "2024-12-01", "ice_thickness_m": 0.20}
+        data["locations"][0]["measurements"] = [
+            {
+                "date": "2024-12-20",
+                "hour": 9,
+                "snow_depth_m": 0.03,
+                "ice_thickness_m": 0.20,
+                "slush": slush,
+            }
+        ]
+        config = _config(data)
+        return run_pipeline(
+            config,
+            config.locations,
+            settings=_settings(report_history_days=25),  # окно отчёта заходит за замер (ICE-77)
+            provider_factory=_factory({"senezh": _StubProvider()}),
+            clock=_clock(NOW),
+        ).runs[0]
+
+    wet, dry = _observe(slush=True), _observe(slush=False)
+    index = next(i for i, point in enumerate(wet.series.points) if point.time_utc == hour)
+    record = wet.report.measurements[0]
+    assert record.slush is True
+    assert record.values_text == "снежура 3.0 см, лёд 20.0 см"
+    assert "снежура заведена по замеру: слой пропитан водой (1.8.E п.9)" in (
+        wet.report.measurements_text
+    )
+    assert "снежура 3.0 см" in wet.initial_note  # строка старта говорит теми же словами
+    seeded, plain = wet.states.points[index], dry.states.points[index]
+    assert seeded.slush is True and seeded.m_water_kg_m2 > 0.0
+    assert seeded.m_snow_kg_m2 < plain.m_snow_kg_m2
+    assert seeded.h_ice_m > plain.h_ice_m
+    assert dry.report.measurements[0].slush is False
+    assert dry.report.measurements[0].values_text == "снег 3.0 см, лёд 20.0 см"
+
+
 def test_measurement_starts_row_when_configured_state_is_later() -> None:
     """Позже наблюдения заводить расчёт нечем: ряд начинается с замера (1.8.A).
 
@@ -966,13 +1066,61 @@ def test_measurement_starts_row_when_configured_state_is_later() -> None:
     assert "от него заведён расчёт (начало ряда)" in run.report.measurements_text
 
 
+def test_modelled_onset_later_than_measurement_keeps_the_row_earlier() -> None:
+    """Ледостав, найденный позже наблюдения, ряд не укорачивает: до метки идут расчётные часы.
+
+    Ряд заводится началом сезона (1.8.A, ICE-111), поэтому наблюдение возвращает лёд к
+    измеренному своим часом, а левее метки стоят посчитанные часы. Прежнее укорачивание
+    ряда до часа замера выбрасывало левую часть окна: на графике левее зелёной метки не
+    было ни погоды, ни расчёта, ни излома (ICE-110, P7).
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    data["onset"]["strategy"] = "air_temp_negative"
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-11-01", "hour": 9, "snow_depth_m": 0.03, "ice_thickness_m": 0.11}
+    ]
+    config = _config(data)
+    provider = _StubProvider(archive_temp=_warm_then_frost)
+    run = run_pipeline(
+        config,
+        config.locations,
+        # Окно прогона (05.11…10.11) позже замера, а горизонт отчёта (5 суток) показывает
+        # и дни до него: 31.10…10.11. Так замер остаётся наблюдением до окна (1.6), а
+        # картинка обязана покрыть и часы левее его часа.
+        settings=_settings(
+            now=datetime(2024, 11, 12, 9, 30, tzinfo=UTC),
+            days=6,
+            start_date=date(2024, 11, 5),
+            report_history_days=5,
+        ),
+        provider_factory=_factory({"senezh": provider}),
+        clock=_clock(datetime(2024, 11, 12, 9, 30, tzinfo=UTC)),
+    ).runs[0]
+    # Архив просится с начала сезона, а не с часа замера: ряд идёт своим ходом (1.8.A).
+    assert provider.calls[0][2] == datetime(2024, 10, 15, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 10, 15, tzinfo=UTC)
+    # Окно отчёта начинается раньше часа замера: данные левее метки есть (график не пуст).
+    assert run.series.first_utc == datetime(2024, 10, 31, tzinfo=UTC)
+    assert run.report.daily[0].day == date(2024, 10, 31)
+    assert "ледостав 2024-11-04" in run.initial_note
+    # Час до замера — расчёт (лёд модели по погоде), сам час берёт лёд из наблюдения.
+    hour = datetime(2024, 11, 1, 6, tzinfo=UTC)  # 09:00 MSK
+    index = next(i for i, point in enumerate(run.series.points) if point.time_utc == hour)
+    assert run.states.points[index - 1].h_ice_m == pytest.approx(0.0)
+    assert run.states.points[index].h_ice_m == pytest.approx(0.11, abs=1e-3)
+    assert run.report.measurements[0].starts is False
+    assert run.report.measurements[0].ice_reset is True
+    assert "лёд заведён заново от измеренной толщины" in run.report.measurements_text
+
+
 def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
     """Наблюдение без толщины льда старт не двигает, а снег заводит (1.6, 1.8.A).
 
-    Лёд берётся авто-стартом (он ищет ледостав от ``onset.season_start``), поэтому
-    архив просится как обычно, а слой снега приходит с даты наблюдения: масса слоя
-    к окну та же, что в наблюдении (мороз без осадков, FR-22), а толщина меньше —
-    слой уплотнился.
+    Лёд берётся авто-стартом от начала сезона (найденный ледостав только назван,
+    ICE-111), поэтому архив просится как обычно, а слой снега приходит с даты
+    наблюдения: масса слоя к окну та же, что в наблюдении (мороз без осадков, FR-22),
+    а толщина меньше — слой уплотнился.
     """
     data = _data()
     data["locations"][0]["initial_state"] = "auto"
@@ -988,7 +1136,7 @@ def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
         clock=_clock(NOW),
     ).runs[0]
     assert provider.calls[0][2] == datetime(2024, 10, 15, tzinfo=UTC)
-    assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
+    assert run.state_start == datetime(2024, 10, 15, tzinfo=UTC)
     assert "замер 2024-12-20 00:00 MSK: снег 3.0 см, толщина льда не измерена" in run.initial_note
     assert "авто: поиск ледостава" in run.initial_note
     assert "снег наблюдения" not in run.initial_note  # слой встал на свой час — молча
@@ -1024,18 +1172,22 @@ def test_observation_without_thickness_keeps_configured_start() -> None:
 @pytest.mark.parametrize(
     ("slush", "verdict"),
     [
-        (True, "снег наблюдения 2024-11-01 00:00 MSK применён с 2024-11-04 03:00 MSK"),
-        (False, "снег наблюдения 2024-11-01 00:00 MSK не удержался"),
+        (True, ""),
+        (
+            False,
+            "снег наблюдения 2024-11-01 00:00 MSK не удержался: на этот час модель льда не видит",
+        ),
     ],
     ids=["снежура", "без-снежуры"],
 )
-def test_observation_before_modelled_onset_says_its_verdict(slush: bool, verdict: str) -> None:
-    """Замер раньше ледостава: ряд начинается с ледостава, судьба снега названа (1.8.E п.5, п.9).
+def test_observation_before_onset_says_the_fate_of_the_snow(slush: bool, verdict: str) -> None:
+    """Замер до ледостава: льда в тот час нет, и судьба слоя названа (1.8.E п.5, п.9).
 
-    Раньше ледостава ряд заводить нечем (1.8.A), поэтому наблюдённый снег встаёт первым
-    часом расчёта — а лёд там уже есть, и слой над водой не сходит: со снежурой он
-    примерзает (п.9), и строка говорит о сдвиге часа замера. Без снежуры (`snow.slush:
-    false`) слой над водой не держится вовсе (п.5) — тоже сказано, а не умолчано.
+    Ряд идёт от начала сезона (ICE-111), поэтому наблюдение встаёт своим часом, а лёд
+    там ещё нулевой: вода тепла, и роста нет. Со снежурой (``snow.slush: true``) слой
+    встаёт мокрым и держится в воде (п.9) — отчёт молчит, потому что наблюдение встало
+    на свой час; без снежуры сухой слой над водой не держится вовсе (п.5) — и об этом
+    сказано, а не умолчано (P7).
     """
     data = _data()
     data["locations"][0]["initial_state"] = "auto"
@@ -1050,8 +1202,12 @@ def test_observation_before_modelled_onset_says_its_verdict(slush: bool, verdict
         provider_factory=_factory({"senezh": _StubProvider(archive_temp=_warm_then_frost)}),
         clock=_clock(NOW),
     ).runs[0]
-    assert run.state_start == datetime(2024, 11, 4, tzinfo=UTC)
-    assert verdict in run.initial_note
+    assert run.state_start == datetime(2024, 10, 15, tzinfo=UTC)
+    if verdict:
+        assert verdict in run.initial_note
+    else:
+        assert "снег наблюдения" not in run.initial_note
+    assert "снег заведён по замеру" in run.report.measurements_text
     assert run.states.m_snow_kg_m2 == pytest.approx(0.0)
 
 

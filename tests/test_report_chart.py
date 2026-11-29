@@ -785,13 +785,16 @@ def test_slush_is_named_where_the_layer_lies() -> None:
     картинка объясняет то, что на ней нарисовано, и молчит о том, чего нет (P7).
     """
     # Мокрый слой на льду: подпись стоит там же, где линия, — выше нуля, хотя слой мокрый.
-    wet_on_ice = _location(hours=ARCHIVE_HOURS + 48)
-    # Мокрый слой в воде: замер «льда нет» (1.6) в целевом часу — последнем часу суток
-    # 04.01 по МСК — оставляет слой на воде, и та же подпись уезжает под нулевую линию:
-    # за местом подписи стоит знак того же целевого часа (P1).
-    target_hour = DAY_4_HOURS[-1]
+    # Стык этих рядов — начало суток 04.01 по МСК, поэтому цель (полдень 04.01) лежит
+    # внутри суток со снежурой, а не на их конце (FR-24, ICE-101).
+    wet_on_ice = _location(hours=ARCHIVE_HOURS + 48, forecast_from_hour=DAY_4_HOURS.start)
+    # Мокрый слой в воде: замер «льда нет» (1.6) в целевом часу оставляет слой на воде,
+    # и та же подпись уезжает под нулевую линию: за местом подписи стоит знак того же
+    # целевого часа (P1).
+    target_hour = wet_on_ice.entry.target_index
     wet_in_water = _location(
         hours=ARCHIVE_HOURS + 48,
+        forecast_from_hour=DAY_4_HOURS.start,
         no_temp=range(target_hour, ARCHIVE_HOURS + 48),
         ice_free_hour=target_hour,
     )
@@ -827,10 +830,13 @@ def test_slush_is_named_where_the_layer_lies() -> None:
     )
     assert on_ice.y < _track(plain, "ТОЛЩИНА СНЕГА, СМ").y(0.0)
     assert "СНЕЖУРА" not in " ".join(plain.footer)
-    # Снежура есть в окне, но не в целевых сутках: прогноз начинается 04.01, целевые
-    # сутки — 05.01, и мокрыми остались сутки начала прогноза. Заливка на дорожке есть —
-    # расшифровка нужна, а подпись у края называет снег, потому что целевой час на льду.
-    mixed = _location(hours=ARCHIVE_HOURS + 72, forecast_from_hour=ARCHIVE_HOURS + 24)
+    # Снежура есть в окне, но не в целевом часе: вода из слоя ушла к 05.01, и целевые
+    # сутки стоят сухими. Заливка на дорожке есть — расшифровка нужна, — а подпись у края
+    # называет снег, потому что целевой час на льду и без воды (FR-24, ICE-101). Прогон
+    # взят в UTC: у полудня цели свой час в каждом поясе, и сухие сутки у UTC — свои.
+    mixed = _location(
+        hours=ARCHIVE_HOURS + 72, forecast_from_hour=ARCHIVE_HOURS + 28, timezone="UTC"
+    )
     chart = build_chart(mixed)
     assert chart is not None
     assert not mixed.entry.slush and _slush_indexes(mixed)
@@ -1222,12 +1228,10 @@ def test_corridor_band_and_label() -> None:
     # Полоса посчитана по тем же суткам, что таблица и ось, и низ не выше верха.
     assert [row.day for row in item.corridor_daily] == [row.day for row in item.daily]
     assert all(row.low_m <= row.high_m for row in item.corridor_daily)
-    # Коридор отчёта — толщина пресетов в целевом часе, и стоит он на сутках этого часа:
-    # полоса растёт во времени, поэтому её край совпадает с коридором строки (FR-40).
-    target = _target_row(item)
-    band = next(row for row in item.corridor_daily if row.day == target.day)
-    assert band.low_m == pytest.approx(item.corridor.low_m)
-    assert band.high_m == pytest.approx(item.corridor.high_m)
+    # Коридор отчёта — толщина пресетов в целевом часе (FR-40), а полоса идёт по суткам
+    # и на своём краю несёт итог суток: цель — полдень, и с концом суток её величина
+    # больше не совпадает (FR-24). Подпись полосы называет ту же величину, что отчёт.
+    assert _target_row(item).day == item.entry.target_day
     bands = [
         prim for prim in chart.primitives if isinstance(prim, Band) and prim.color == CORRIDOR_BAND
     ]
@@ -1600,9 +1604,10 @@ def test_chart_days_follow_location_timezone() -> None:
     assert utc_chart.days == tuple(row.day for row in utc.daily)
     # Первый час ряда — 03:00 МСК, поэтому первые сутки Москвы короче на три часа.
     assert moscow.daily[0].hours == 21 and utc.daily[0].hours == 24
-    # Целевые сутки — завтрашние от начала прогноза (FR-24): 04.01, в их колонке и
-    # стоит подпись величины, — а не последние сутки ряда.
-    assert moscow.entry.target_day == date(2025, 1, 4)
+    # Целевые сутки — сутки полудня цели (FR-24): стык стоит на 03.01 в 00:00 МСК, это
+    # ещё ночь, поэтому цель — полдень тех же суток, 03.01, и подпись величины отвечает
+    # её толщине, а не последним суткам ряда.
+    assert moscow.entry.target_day == date(2025, 1, 3)
     assert f"ЛЁД {cm_value(moscow.entry.h_ice_m)}" in moscow_chart.labels
 
 

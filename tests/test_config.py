@@ -473,6 +473,30 @@ def test_measurement_ice_zero_means_no_ice() -> None:
     _rejects(data, "меньше допустимого 0")
 
 
+def test_measurement_slush_marks_the_layer_wet() -> None:
+    """``slush`` в наблюдении — снежура: снег пропитан водой (1.6, 1.8.E п.9).
+
+    Поле необязательно и по умолчанию ложно: слой такого замера сухой, как и до
+    появления поля. Лёд при этом называет место слоя: есть лёд — снежура на льду,
+    измерен нулём — снежура в воде. Число вместо флага — потерянный смысл, а не
+    «почти правда»: ошибка конфига (P7).
+    """
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.04, "ice_thickness_m": 0.11},
+        {"date": "2024-12-21", "snow_depth_m": 0.05, "slush": True},
+    ]
+    measurements = _parse(data).locations[0].measurements
+    assert measurements[0].slush is False
+    assert measurements[1].slush is True
+
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.05, "slush": 1},
+    ]
+    _rejects(data, "slush")
+
+
 def test_slush_settings_are_validated() -> None:
     """Снежура ведётся по умолчанию, её плотность — между уплотнением и водой (1.8.E п.9)."""
     config = _parse(_example())

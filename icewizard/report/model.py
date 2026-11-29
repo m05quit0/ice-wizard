@@ -337,7 +337,9 @@ class MeasurementRecord:
 
     Величины выгружаются как измерены: ``None`` в :attr:`ice_thickness_m` — «не
     измерена», а не ноль (P7), а ``0`` — «льда нет»: снег такого замера лежит не на
-    льду, а в воде (снежура, 1.8.E п.9).
+    льду, а в воде (снежура, 1.8.E п.9). Снежуру владелец называет и сам —
+    :attr:`slush`: пропитанный водой снег видно своими глазами, а по одной массе
+    слоя модель нашла бы его не всегда (критерий затопления, п.9).
     """
 
     moment: datetime
@@ -348,6 +350,14 @@ class MeasurementRecord:
 
     ice_thickness_m: float | None
     """Измеренная толщина льда, м; ``None`` — не измерена, а не ноль (P7)."""
+
+    slush: bool = False
+    """Замер сообщил снежуру: снег пропитан водой (``slush: true``, 1.8.E п.9).
+
+    Место слоя называет измеренный лёд: лёд есть — снежура на льду, лёд измерен
+    нулём — снежура в воде (тогда снежура видна и без поля,
+    :attr:`slush_in_water`).
+    """
 
     applied_at: datetime | None = None
     """Час ряда, с которого действует замер, UTC; ``None`` — в ряд не встал (P7)."""
@@ -367,6 +377,25 @@ class MeasurementRecord:
         return self.applied_at is not None
 
     @property
+    def slush_in_water(self) -> bool:
+        """Слой замера лежит в воде: лёд измерен нулём («льда нет», 1.8.E п.9).
+
+        Ноль — измерение, а не пропуск: под слоем открытая вода, и снег пропитан
+        ею независимо от поля ``slush`` — топить его нечему (P7).
+        """
+        return self.ice_thickness_m is not None and self.ice_thickness_m <= 0.0
+
+    @property
+    def slush_layer(self) -> bool:
+        """Слой замера — снежура: он пропитан водой (1.8.E п.9).
+
+        Вода приходит двумя путями: её увидел владелец (:attr:`slush`) или лёд под
+        слоем измерен нулём — тогда слой лежит прямо в воде (:attr:`slush_in_water`).
+        Пустой слой снежурой не бывает: пропитывать нечего.
+        """
+        return self.snow_depth_m > 0.0 and (self.slush or self.slush_in_water)
+
+    @property
     def values_text(self) -> str:
         """Что в замере измерено: ``снег 3.0 см, лёд 8.0 см`` (снег обязателен, 1.6).
 
@@ -375,15 +404,17 @@ class MeasurementRecord:
         нет» (``0`` — открытая вода под снегом, то есть снежура, 1.8.E п.9).
         Ноль — это измерение, а не пропуск: он читается той же строкой, что и
         строка старта расчёта (``_measurement_note``), чтобы отчёт говорил про
-        замер одними словами.
+        замер одними словами. Слой назван снегом, а снежурой — пропитанный водой
+        (``slush``): по слову видно состояние слоя, а место называет лёд.
         """
         snow = cm_text(self.snow_depth_m)
-        if self.ice_thickness_m is None:
-            return f"снег {snow}, лёд не измерен"
-        if self.ice_thickness_m <= 0.0:
+        if self.slush_in_water:
             layer = f"снежура {snow}" if self.snow_depth_m > 0.0 else "снега нет"
             return f"льда нет, {layer}"
-        return f"снег {snow}, лёд {cm_text(self.ice_thickness_m)}"
+        word = "снежура" if self.slush_layer else "снег"
+        if self.ice_thickness_m is None:
+            return f"{word} {snow}, лёд не измерен"
+        return f"{word} {snow}, лёд {cm_text(self.ice_thickness_m)}"
 
     @property
     def effect_text(self) -> str:
@@ -394,7 +425,9 @@ class MeasurementRecord:
         отчёт говорит своими словами. Замер «льда нет» — особый случай возврата
         льда: он не задаёт толщину, а обнуляет её, и снег такого замера лежит в
         воде (снежура, 1.8.E п.9) — об этом сказано словом «обнулён», а не
-        «заведён от измеренной толщины».
+        «заведён от измеренной толщины». Снежура, увиденная на льду (``slush``),
+        названа своим словом: слой заведён не просто по замеру, а пропитанным
+        водой (п.9), и почему — сказано там же.
         """
         if not self.applied:
             return "в расчёт не вошёл: этот час вне часов расчёта (P7)"
@@ -408,7 +441,12 @@ class MeasurementRecord:
                 else "лёд обнулён по замеру: льда нет, снег лёг в воду (1.8.E п.9)"
             )
         if self.snow_reset:
-            parts.append("снег заведён по замеру")
+            if not self.slush_layer:
+                parts.append("снег заведён по замеру")
+            elif self.slush_in_water:
+                parts.append("снежура заведена по замеру")
+            else:
+                parts.append("снежура заведена по замеру: слой пропитан водой (1.8.E п.9)")
         if self.applied_at is not None and self.applied_at != self.moment:
             parts.append(f"в ряду встал с {iso_moment(self.applied_at)}")
         if not parts:

@@ -401,7 +401,7 @@ def test_run_unknown_model_is_usage_error(
 def test_run_target_day_flag_is_gone(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], providers: dict[str, _StubProvider]
 ) -> None:
-    """``--target-day`` убран: целевой день всегда завтрашний, и выбора нет (FR-24)."""
+    """``--target-day`` убран: цель — полдень ближайших суток, и выбора нет (FR-24)."""
     config = _write_config(tmp_path)
     with pytest.raises(SystemExit) as error:
         cli.main(["run", "--config", str(config), "--days", "3", "--target-day", "+1d"])

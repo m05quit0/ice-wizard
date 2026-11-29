@@ -345,7 +345,9 @@ class SnowCover:
             )
         return -self._tau_seconds() * math.log(1.0 - share)
 
-    def column_from_depth(self, h_snow_m: float, *, on_water: bool = False) -> SnowColumn:
+    def column_from_depth(
+        self, h_snow_m: float, *, on_water: bool = False, slush: bool = False
+    ) -> SnowColumn:
         """Слой по наблюдённой толщине: масса и возраст из плотности наблюдения (1.6).
 
         Полевой замер даёт толщину снега, а состояние модели — массу и возраст
@@ -357,6 +359,11 @@ class SnowCover:
         ``on_water`` — замер сделан там, где льда нет (``ice_thickness_m: 0``):
         слой лежит не на льду, а в воде, поэтому он сразу пропитан водой
         (снежура, 1.8.E п.9) — обмеления (критерия :meth:`floods`) не требуется.
+
+        ``slush`` — владелец увидел мокрый снег (``slush: true`` в наблюдении):
+        слой тоже заводится пропитанным (1.8.E п.9), но не потому, что ему не на
+        чём лежать, а потому, что так его увидели. Место слоя называет измеренный
+        лёд: без ``on_water`` это снежура на льду.
         """
         depth = max(0.0, float(h_snow_m))
         if depth <= 0.0:
@@ -370,7 +377,9 @@ class SnowCover:
             m_snow_kg_m2=depth * density,
             age_s=self.age_for_density(density),
         )
-        return self.soaked(column) if on_water else column
+        if on_water or slush:
+            return self.soaked(column)
+        return column
 
     def _packing_density_kg_m3(self, column: SnowColumn) -> float:
         """Плотность сухой упаковки слоя ``ρ_snow``, кг/м³: она задаёт его объём (1.8.E п.2).

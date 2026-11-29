@@ -315,6 +315,29 @@ def test_column_from_water_measurement_comes_soaked() -> None:
     assert cover.column_from_depth(0.0, on_water=True).is_empty  # «льда нет и снега нет»
 
 
+def test_column_from_slush_measurement_comes_soaked() -> None:
+    """Поле ``slush`` заводит наблюдённый слой пропитанным водой — снежурой (1.6, п.9).
+
+    Лёд под слоем есть (замер его не обнулял), но владелец увидел мокрый снег:
+    наблюдение важнее критерия затопления (:meth:`SnowCover.floods`), поэтому слой
+    заводится снежурой, а не сухим снегом. Толщина замера при этом остаётся: воду
+    держат поры, а не место снега (п.9).
+    """
+    cover = SnowCover()
+    dry = cover.column_from_depth(0.03)
+    wet = cover.column_from_depth(0.03, slush=True)
+    assert dry.is_wet is False
+    assert wet.is_wet is True
+    assert wet.m_snow_kg_m2 == pytest.approx(dry.m_snow_kg_m2)  # снега столько же
+    assert cover.h_snow_m(wet) == pytest.approx(0.03)
+    assert (wet.m_snow_kg_m2 + wet.m_water_kg_m2) / cover.h_snow_m(wet) == pytest.approx(
+        DEFAULT_SLUSH_DENSITY_KG_M3
+    )
+    assert cover.r_snow_m2k_w(wet) < cover.r_snow_m2k_w(dry)  # вода в порах проводит лучше
+    # Пропитывать нечего: нулевой слой снежурой не становится (п.9).
+    assert cover.column_from_depth(0.0, slush=True).is_empty
+
+
 def test_accumulate_soaks_snow_that_floods_the_ice() -> None:
     """Час снегопада над тонким льдом пропитывает слой; без сведений о льде — нет (1.8.E п.9)."""
     cover = SnowCover()

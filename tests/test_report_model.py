@@ -809,9 +809,9 @@ def test_report_shows_missing_hours() -> None:
 def test_location_texts() -> None:
     """Строки паспорта локации: целевой момент, данные и стык архива с прогнозом (FR-32)."""
     item = _single().locations[0]
-    # Целевой час — последний час завтрашних от начала прогноза суток (FR-24): прогноз
-    # начинается 04.01 по МСК, значит целевые сутки — 05.01, а 23:00 МСК — это 20:00 UTC.
-    assert item.target_text.startswith("2025-01-05 20:00 UTC")
+    # Целевой час — полдень ближайших суток (FR-24): стык стоит 04.01 в 03:00 МСК, это
+    # ещё ночь, поэтому цель — полдень тех же суток, 04.01 12:00 МСК (09:00 UTC).
+    assert item.target_text.startswith("2025-01-04 09:00 UTC")
     assert item.data_text == "120 ч, покрытие 100%"
     assert item.seam_text.startswith("стык архива и прогноза: 2025-01-04 00:00 UTC")
 
@@ -1029,9 +1029,14 @@ def test_console_report_has_header_table_and_footer() -> None:
     assert row.endswith(status_label(entry))
     assert f"{cm_value(start)} см" in row  # «Лёд сегодня» — последний час архива (FR-27)
     assert f"{cm_text(entry.h_snow_m)}" in row
-    # Толщина к целевому моменту — отдельная величина: она стоит в столбце суток.
+    # Столбцы суток несут толщину на их конец, а цель — полдень: величины цели в
+    # строке нет, и это не пропуск в таблице, а её правило (FR-24, FR-27). Число,
+    # по которому расставлены места, называет карточка `md` (там же момент).
     assert cm_value(entry.h_ice_m) != cm_value(start)
-    assert cm_value(entry.h_ice_m) in row
+    assert cm_value(entry.h_ice_m) not in row
+    for day in days:
+        value = entry.ice_on(day)
+        assert value is not None and cm_value(value) in row
 
     assert "ИСКЛЮЧЕНЫ:" not in text
     assert "Предупреждения:" not in text
@@ -1102,7 +1107,7 @@ def test_markdown_carries_details_and_sources() -> None:
     assert text.endswith("\n")
     assert text.startswith("# ice-wizard — отчёт о толщине льда (2025-01-04)\n")
     assert f"- **Модель:** {report.model}, шаг 1 ч" in text
-    assert "- **Целевой день:**" not in text  # цель всегда завтра: называть нечего (FR-24)
+    assert "- **Целевой день:**" not in text  # цель — полдень: день называть нечего (FR-24)
     assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text
     assert f"- **Начальное состояние:** {INITIAL}" in text
     assert "- **Параметры модели:** h_bulk_w_m2k = 2" in text
@@ -1132,25 +1137,27 @@ def test_markdown_carries_details_and_sources() -> None:
     assert DISCLAIMER in text
 
 
-def test_markdown_card_carries_coordinates_and_depth() -> None:
-    """Карточка ``md``: координаты и глубина водоёма вместо момента расчёта (ICE-106, FR-02, FR-32).
+def test_markdown_card_carries_coordinates_depth_and_the_target_moment() -> None:
+    """Карточка ``md``: координаты и глубина водоёма, а с полуднем цели — и её величина.
 
-    Владелец попросил убрать из инфо-блока локации «Целевой момент» и «Лёд в
-    целевой момент»: вход расчёта дублировался — момент стоит в разбивке по
-    суткам ниже своей карточки, — а сам водоём не был назван нигде. Координаты и
-    средняя глубина (FR-02) стоят пунктами карточки: по ним видно, где водоём и
-    по какой глубине считалось остывание воды, тогда как точка данных (``point``)
-    говорит только, откуда взят ряд (FR-03, FR-37). Числа к целевому моменту
-    карточка не повторяет — они сутками окна ниже.
+    Координаты и средняя глубина (FR-02) стоят пунктами карточки: по ним видно, где
+    водоём и по какой глубине считалось остывание воды, тогда как точка данных
+    (``point``) говорит только, откуда взят ряд (FR-03, FR-37). Момент цели и толщина
+    в нём вернулись в карточку (ICE-106 их убирал, и они были задвоены разбивкой):
+    цель — полдень, а разбивка по суткам показывает конец суток, поэтому её величина
+    там больше не читается (FR-24, P1).
     """
     report = _single()
     item = report.locations[0]
+    entry = item.entry
     text = render_markdown(report)
     assert f"- **Координаты:** {LAT:.5f}, {LON:.5f}" in text
     assert f"- **Глубина:** {DEPTH_M:g} м" in text
-    assert "- **Целевой момент:**" not in text
-    assert "- **Лёд в целевой момент:**" not in text
-    assert item.target_text not in text  # момент расчёта в карточке не назван
+    assert f"- **Целевой момент:** {item.target_text}" in text
+    assert f"- **Лёд в целевом моменте:** {cm_text(entry.h_ice_m)}" in text
+    # Сутки в разбивке — свои, и величина цели с их концом не совпадает.
+    day = next(row for row in item.daily if row.day == entry.target_day)
+    assert cm_text(day.h_ice_m) != cm_text(entry.h_ice_m)
 
 
 def test_markdown_card_is_silent_about_missing_coordinates_and_depth() -> None:
@@ -1257,7 +1264,7 @@ def test_csv_has_columns_and_si_values() -> None:
     assert good["location_id"] == "senezh" and good["name"] == "Озеро Сенеж"
     assert good["rank"] == "1" and good["status"] == "OK"
     assert good["timezone"] == MOSCOW and good["point"] == "станция ВМО 27612"
-    assert good["target_time_utc"] == "2025-01-05T20:00:00+00:00"
+    assert good["target_time_utc"] == "2025-01-04T09:00:00+00:00"
     assert good["forecast_from_utc"] == "2025-01-04T00:00:00+00:00"
     assert good["h_ice_start_m"] == number_text(start)
     assert good["h_ice_m"] == number_text(entry.h_ice_m)
@@ -1316,7 +1323,7 @@ def test_json_carries_structure_and_nulls() -> None:
     payload = json.loads(text)
     assert payload["model"] == "energy"
     assert payload["step_hours"] == pytest.approx(1.0)
-    assert "target_day" not in payload  # целевой день не называется: цель всегда завтра (FR-24)
+    assert "target_day" not in payload  # целевой день не называется: назван момент (FR-24)
     assert payload["thresholds"] == {
         "min_ice_m": pytest.approx(0.07),
         "comfortable_ice_m": pytest.approx(0.10),
@@ -1369,9 +1376,11 @@ def test_json_carries_structure_and_nulls() -> None:
     assert days["2025-01-05"]["temp_max_c"] == pytest.approx(-10.0)
     assert days["2025-01-05"]["wind_ms"] == pytest.approx(3.0)
     assert days["2025-01-05"]["cloud_fraction"] == pytest.approx(0.5)
-    # Толщина целевого часа стоит в целевых сутках (05.01 по МСК), а не в крайних сутках
-    # окна: окно кончается позже цели, и сутки за ним целевыми не становятся (FR-24, P1).
-    assert days["2025-01-05"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
+    # Сутки цели — сутки её полудня (04.01 по МСК), а не крайние сутки окна: окно
+    # кончается позже цели, и сутки за ней целевыми не становятся (FR-24, P1). Толщина
+    # суток в разбивке — их конец, поэтому с величиной полудня она не совпадает.
+    assert item.entry.target_day == date(2025, 1, 4)
+    assert days["2025-01-04"]["h_ice_m"] != pytest.approx(item.entry.h_ice_m)
 
     assert blank["rank"] is None and blank["is_ranked"] is False
     assert blank["status"] == "EXCLUDED"
@@ -1545,6 +1554,7 @@ def _record(
     moment: datetime = START,
     snow_depth_m: float = 0.03,
     ice_thickness_m: float | None = 0.11,
+    slush: bool = False,
     applied_at: datetime | None = None,
     starts: bool = False,
     ice_reset: bool = False,
@@ -1555,6 +1565,7 @@ def _record(
         moment=moment,
         snow_depth_m=snow_depth_m,
         ice_thickness_m=ice_thickness_m,
+        slush=slush,
         applied_at=applied_at,
         starts=starts,
         ice_reset=ice_reset,
@@ -1612,6 +1623,38 @@ def test_measurement_without_ice_names_the_slush() -> None:
     assert starter.effect_text == "от него заведён расчёт (начало ряда)"
 
 
+def test_measurement_slush_names_the_wet_layer() -> None:
+    """``slush`` в замере: слой пропитан водой — снежура, а место называет лёд (1.6, п.9).
+
+    Владелец видит мокрый снег своими глазами, поэтому отчёт говорит «снежура» и там,
+    где лёд под слоем есть: по слову видно состояние слоя, по льду — его место (лёд
+    есть — снежура на льду, «льда нет» — в воде). След в расчёте тоже не молчит: слой
+    заведён пропитанным, и в этом причина (P7).
+    """
+    on_ice = _record(slush=True, applied_at=START, snow_reset=True)
+    assert on_ice.values_text == "снежура 3.0 см, лёд 11.0 см"
+    assert on_ice.slush_layer is True
+    assert on_ice.slush_in_water is False
+    assert "снежура заведена по замеру: слой пропитан водой (1.8.E п.9)" in on_ice.effect_text
+
+    unmeasured = _record(slush=True, snow_depth_m=0.04, ice_thickness_m=None)
+    assert unmeasured.values_text == "снежура 4.0 см, лёд не измерен"
+
+    # «Льда нет» — та же снежура, но без поля: место слоя называет вода (P7).
+    in_water = _record(
+        slush=True, ice_thickness_m=0.0, applied_at=START, ice_reset=True, snow_reset=True
+    )
+    assert in_water.values_text == "льда нет, снежура 3.0 см"
+    assert in_water.slush_in_water is True
+    assert in_water.effect_text.endswith("снежура заведена по замеру")
+
+    # Пустой слой снежурой не бывает: пропитывать нечего (п.9).
+    empty = _record(slush=True, snow_depth_m=0.0, applied_at=START, snow_reset=True)
+    assert empty.values_text == "снег 0.0 см, лёд 11.0 см"
+    assert empty.slush_layer is False
+    assert empty.effect_text.endswith("снег заведён по замеру")
+
+
 def test_measurements_appear_in_every_format() -> None:
     """Хроника замеров выгружается всеми каналами: пунктом, строкой, столбцом, полями (1.6).
 
@@ -1620,7 +1663,9 @@ def test_measurements_appear_in_every_format() -> None:
     её своим способом, но одними и теми же словами модели (FR-30, P2).
     """
     starter = _record(applied_at=START, starts=True)
-    skipped = _record(moment=START + timedelta(days=2), snow_depth_m=0.05, ice_thickness_m=None)
+    skipped = _record(
+        moment=START + timedelta(days=2), snow_depth_m=0.05, ice_thickness_m=None, slush=True
+    )
     report = _report([_Case(measurements=(starter, skipped))])
     item = report.locations[0]
     assert item.measurements == (starter, skipped)
@@ -1651,6 +1696,9 @@ def test_measurements_appear_in_every_format() -> None:
     assert payload["measurements"][1]["ice_thickness_m"] is None
     assert payload["measurements"][1]["applied"] is False
     assert "в расчёт не вошёл" in payload["measurements"][1]["effect"]
+    # Снежура едет и полем: машине она нужна так же, как человеку слово (1.8.E п.9).
+    assert payload["measurements"][0]["slush"] is False
+    assert payload["measurements"][1]["slush"] is True
 
     # Замеров нет — нет и раздела, и столбца: пустая строка сказала бы «не было» (P7).
     clean = _single()

@@ -5,10 +5,15 @@
 параметрами разделов ``ranking``, ``data`` и ``snow``. Порядок работы задан
 FR-24…FR-26:
 
-1. **Целевой момент** (FR-24): последний час **завтрашних** суток в поясе
-   локации — «сегодня» отсчитывается от суток начала прогноза (завтра это
-   следующие за ними сутки, :data:`TARGET_DAY_OFFSET_DAYS`); толщина берётся в
-   найденный час.
+1. **Целевой момент** (FR-24): **полдень** ближайших суток по часам локации
+   (:data:`TARGET_NOON_HOUR`) — время, к которому владелец выезжает на лёд. Сутки
+   цели отсчитываются от момента прогона (:attr:`RankingInput.now`): отчёт,
+   собранный ночью (до :data:`TARGET_NIGHT_HOURS` часов), целится в сегодняшний
+   полдень — поехать ещё успевают сегодня, — а собранный днём и вечером в
+   завтрашний. Отсчёт идёт от момента прогона, а не от начала прогноза: стык
+   архива и прогноза бывает раньше (ряд собран из нескольких источников), и цель,
+   отсчитанная от стыка, попадала бы в сутки, которых прогноз не касается. Толщина
+   берётся в найденный час.
 2. **Жёсткие фильтры** (FR-25): лёд ниже порога, ``snow_blocked`` (FR-23),
    недостаточное покрытие данными, активное таяние за последние сутки, оттепель в
    целевом окне. Локация не попадает в рейтинг, но остаётся в отчёте вместе с
@@ -54,7 +59,8 @@ __all__ = [
     "EXCLUSION_THAWING_NOW",
     "EXCLUSION_THAW_IN_FORECAST",
     "SNOW_BLOCKED",
-    "TARGET_DAY_OFFSET_DAYS",
+    "TARGET_NIGHT_HOURS",
+    "TARGET_NOON_HOUR",
     "THAWING_WINDOW_HOURS",
     "WARNING_ICE_BELOW_COMFORTABLE",
     "WARNING_MELT_24H",
@@ -75,10 +81,14 @@ __all__ = [
 
 # --- Значения по умолчанию (разделы ``ranking``/``safety``/``data`` конфига, 1.6) --
 
-#: Целевые сутки: сколько суток от суток начала прогноза (FR-24). Целевой момент —
-#: последний час этих суток, то есть завтрашние сутки: владелец выбирает водоём по
-#: тому, каким лёд будет завтра, и отдельной настройки для этого не нужно.
-TARGET_DAY_OFFSET_DAYS = 1
+#: Час цели по часам локации (FR-24): полдень — время, к которому владелец
+#: выезжает на лёд, поэтому отчёт и отвечает на вопрос «каким лёд будет к полудню».
+TARGET_NOON_HOUR = 12
+
+#: Длина ночи по часам локации (FR-24), ч. Отчёт, собранный ночью (до этого часа),
+#: целится в **сегодняшний** полдень: поехать ещё успевают сегодня. Собранный днём
+#: и вечером — в завтрашний: сегодняшний полдень уже прошёл или проходит.
+TARGET_NIGHT_HOURS = 4
 
 #: Длина окна «активное таяние в последние 24 ч» (FR-25), ч.
 THAWING_WINDOW_HOURS = 24
@@ -186,8 +196,8 @@ class RankingParams:
     (:class:`RankingThresholds`, наследование — ``config.Thresholds``, ICE-34), а
     здесь только то, что одинаково для всего прогона.
 
-    Целевого дня среди параметров нет: целевой момент всегда завтрашний
-    (:data:`TARGET_DAY_OFFSET_DAYS`, FR-24), и выбирать его в конфиге нечего.
+    Целевого дня среди параметров нет: целевой момент — полдень ближайших суток от
+    момента прогона (:data:`TARGET_NOON_HOUR`, FR-24), и выбирать его в конфиге нечего.
     """
 
     exclude_thawing: bool = False
@@ -249,6 +259,15 @@ class RankingInput:
 
     forecast_from: datetime | None = None
     """Первый час прогноза, UTC; ``None`` — начало прогноза неизвестно (весь ряд — окно)."""
+
+    now: datetime | None = None
+    """Момент прогона, UTC (``RunSettings.now``): от него отсчитываются сутки цели.
+
+    ``None`` — момента прогона нет, и отсчёт идёт от ``forecast_from``, а без него —
+    от первого часа ряда (FR-24). Момент прогона, а не стык архива и прогноза: стык
+    бывает раньше, и цель, отсчитанная от него, попадала бы в сутки, которых прогноз
+    не касается.
+    """
 
     timezone: str = "UTC"
     """Пояс локации (``locations[].timezone``): в нём считаются сутки разбивки.
@@ -433,31 +452,41 @@ class Ranking:
 def target_index(
     hours: Sequence[HourlyPoint],
     *,
+    now: datetime | None = None,
     forecast_from: datetime | None = None,
     timezone: str | None = None,
 ) -> int:
-    """Индекс целевого часа ряда — последний час завтрашних суток (FR-24).
+    """Индекс целевого часа ряда — полдень ближайших суток от момента прогона (FR-24).
 
-    Целевые сутки — календарные в поясе локации (:func:`local_zone`), те же, что
-    несут суточная разбивка отчёта и столбцы ``+N``: считай их по UTC, и у
-    водоёма с поясом, отличным от UTC, момент уехал бы в чужие сутки.
+    Цель — **полдень** (:data:`TARGET_NOON_HOUR`): к нему владелец и выезжает на лёд,
+    поэтому отчёт отвечает не о конце суток, а о том часе, в который на лёд встают.
+    Сутки цели — ближайшие от момента прогона: отчёт, собранный ночью (по часам
+    локации — до :data:`TARGET_NIGHT_HOURS` часов), целится в **сегодняшний** полдень
+    (поехать ещё успевают сегодня), а собранный днём и вечером — в **завтрашний**.
 
-    ``forecast_from`` — начало прогноза: от его суток и отсчитывается «завтра»
-    (:data:`TARGET_DAY_OFFSET_DAYS`); без него отсчёт идёт от первого часа ряда.
-    Ряд короче завтрашних суток — берётся последний час ряда: отчёт называет
-    фактический момент, поэтому подмена не остаётся незамеченной.
+    Часы локации, а не UTC (:func:`local_zone`): полдень у водоёма местный — тот же
+    пояс, в котором отчёт считает сутки разбивки (ICE-73). Отсчёт идёт от момента
+    прогона, а не от начала прогноза: стык архива и прогноза бывает раньше (ряд
+    собран из нескольких источников), и цель, отсчитанная от стыка, попадала бы в
+    сутки, которых прогноз не касается.
+
+    ``now`` — момент прогона; без него отсчёт идёт от ``forecast_from``, а без него —
+    от первого часа ряда. Цели в ряду нет — берётся ближайший к ней час: последний,
+    если ряд кончился раньше цели, и первый, если ряд начинается позже неё. Отчёт
+    называет фактический момент, поэтому подмена не остаётся незамеченной.
     """
     if not hours:
         raise RankingError("ряд пуст: целевой момент не определить")
     zone = local_zone(timezone)
-    start = hour_key(forecast_from) if forecast_from is not None else hours[0].time_utc
-    target_day = start.astimezone(zone).date() + timedelta(days=TARGET_DAY_OFFSET_DAYS)
-    matching = [
-        index
-        for index, hour in enumerate(hours)
-        if hour.time_utc.astimezone(zone).date() == target_day
-    ]
-    return matching[-1] if matching else len(hours) - 1
+    anchor = now if now is not None else forecast_from
+    if anchor is None:
+        anchor = hours[0].time_utc
+    local = anchor.astimezone(zone)
+    #: Ночью цель — сегодняшний полдень, днём и вечером — завтрашний (FR-24).
+    day = local.date() + timedelta(days=1 if local.hour >= TARGET_NIGHT_HOURS else 0)
+    moment = datetime(day.year, day.month, day.day, TARGET_NOON_HOUR, tzinfo=zone)
+    earlier = [index for index, hour in enumerate(hours) if hour.time_utc <= moment]
+    return earlier[-1] if earlier else 0
 
 
 def sort_key(entry: RankingEntry) -> tuple[float, float, float, int, int, str]:
@@ -606,7 +635,9 @@ def _evaluate(item: RankingInput, params: RankingParams) -> RankingEntry:
             exclusions=(RankingNote(EXCLUSION_NO_DATA, _TEXT_NO_DATA),),
         )
     points = item.states.points
-    index = target_index(hours, forecast_from=item.forecast_from, timezone=item.timezone)
+    index = target_index(
+        hours, now=item.now, forecast_from=item.forecast_from, timezone=item.timezone
+    )
     point = points[index]
     window_from = _window_start(hours, item.forecast_from)
     filter_from = min(window_from, index)

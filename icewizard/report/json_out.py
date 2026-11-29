@@ -135,7 +135,9 @@ def _measurement(record: MeasurementRecord) -> dict[str, Any]:
     """Полевой замер: момент, что измерено и что из этого взял расчёт (1.6, 1.10).
 
     Величины выгружаются как измерены: ``ice_thickness_m = null`` — «толщина льда
-    не измерена», а не ноль (P7). ``applied_at_utc = null`` — замер остался вне
+    не измерена», а не ноль (P7). ``slush = true`` — владелец увидел пропитанный
+    водой снег: место слоя называет лёд (есть — снежура на льду, ноль — в воде,
+    1.8.E п.9). ``applied_at_utc = null`` — замер остался вне
     часов расчёта, и почему именно — сказано в ``effect`` теми же словами, что в
     ``md`` (FR-30): машинному читателю причина нужна так же, как человеку, а
     выводить её из флагов значило бы переписать словарь отчёта в другом модуле.
@@ -144,6 +146,7 @@ def _measurement(record: MeasurementRecord) -> dict[str, Any]:
         "moment_utc": iso_moment(record.moment),
         "snow_depth_m": record.snow_depth_m,
         "ice_thickness_m": record.ice_thickness_m,
+        "slush": record.slush,
         "applied_at_utc": None if record.applied_at is None else iso_moment(record.applied_at),
         "applied": record.applied,
         "starts": record.starts,

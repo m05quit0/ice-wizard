@@ -2,9 +2,10 @@
 
 Консольный отчёт показывает главное — рейтинг и причины; ``md`` добавляет то, без
 чего прогон нельзя проверить: параметры модели, происхождение начального
-состояния, координаты и среднюю глубину водоёма, хроники полевых замеров,
-разбивку по суткам (толщина, снег, температура, ATDD) и качество ряда
-(1.10, FR-32). Источники данных названы в подвале, и там же один раз
+состояния, координаты и среднюю глубину водоёма, целевой момент с толщиной льда в
+нём (в консольной таблице виден конец суток, а цель — полдень, FR-24), хроники
+полевых замеров, разбивку по суткам (толщина, снег, температура, ATDD) и качество
+ряда (1.10, FR-32). Источники данных названы в подвале, и там же один раз
 (FR-37, ICE-91): в карточке локации стоит её точка данных, а лицензия
 источника — в сводке. Файл пишется в UTF-8 (NFR-5) — это забота доставки
 (ICE-44), здесь только текст.
@@ -116,7 +117,7 @@ def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) 
 def _title(report: Report) -> str:
     """Шапка отчёта: что посчитано, чем и по каким порогам (FR-32, FR-39).
 
-    Целевого дня здесь нет: он всегда завтрашний (FR-24) и назван быть не должен.
+    Целевого дня здесь нет: цель — полдень ближайших суток (FR-24), и день называть нечего.
     """
     tz_name = report.common_timezone()
     lines = [
@@ -218,7 +219,12 @@ def _location_facts(item: LocationReport) -> list[str]:
         lines.append(_bullet("Глубина", f"{meta.depth_m:g} м"))
     if entry.h_ice_start_m is not None:
         lines.append(_bullet("Лёд сегодня", cm_text(entry.h_ice_start_m)))
-    if entry.target_time is not None:
+    if entry.target_time is None:
+        lines.append(_bullet("Целевой момент", f"нет данных ({DASH})"))
+    else:
+        lines.append(_bullet("Целевой момент", item.target_text))
+        ice = f"{cm_text(entry.h_ice_m)} ({_delta_text(entry.dh_24h_m)})"
+        lines.append(_bullet("Лёд в целевом моменте", ice))
         snow = f"{cm_text(entry.h_snow_m)}, масса {entry.m_snow_kg_m2:.2f} кг/м²"
         lines.append(_bullet("Снег", snow))
         corridor = item.corridor_text
@@ -251,6 +257,14 @@ def _location_facts(item: LocationReport) -> list[str]:
     for note in entry.warnings:
         lines.append(_bullet("Предупреждение", f"{note.text} (`{note.code}`)"))
     return lines
+
+
+def _delta_text(delta_m: float | None) -> str:
+    """Прирост льда за сутки: ``+0.7 см`` / ``-0.3 см``; ``None`` — ряда не хватило."""
+    if delta_m is None:
+        return f"прирост за сутки {DASH}"
+    sign = "+" if delta_m >= 0 else "−"
+    return f"прирост за сутки {sign}{cm_text(abs(delta_m))}"
 
 
 def _pad(cell: str, width: int, right: bool) -> str:

@@ -22,7 +22,12 @@
   иначе прогон по расписанию тянул бы архив за годы.
 * **Целевое окно ранжирования** (FR-23, FR-24): в ``run`` — стык архива и
   прогноза, в ``history`` — начало запрошенного периода. Окно расчёта при этом
-  может начинаться раньше: состояние на начало окна надо чем-то завести.
+  может начинаться раньше: состояние на начало окна надо чем-то завести. Целевой
+  час рейтинга отсчитывается не от стыка, а от момента прогона
+  (``RunSettings.now``): стык бывает раньше — ряд собирается из нескольких
+  источников, — и цель уехала бы в сутки, которых прогноз не касается. Сутки цели —
+  ближайшие, а час цели — полдень по часам локации (``ranking.TARGET_NOON_HOUR``,
+  FR-24): ночью целится сегодняшний полдень, днём и вечером — завтрашний.
 * **Коридор неопределённости** (ICE-50, решение Q7): тот же ряд считается ещё и
   эмпирическими пресетами (``stefan``/``ashton``/``ajne``) — отчёт показывает
   по ним разброс толщины и тем самым меру осторожности, а не один ответ.
@@ -704,7 +709,8 @@ def _prepare(
             f"{seed.start.isoformat()}…{archive_end.isoformat()}"
         )
     coverage_limited = seed.clamped or first_utc > seed.start
-    state_start = max(seed.start, first_utc)
+    requested_start = max(seed.start, first_utc)
+    state_start = requested_start
     state = seed.state
     onset_note = ""
     if seed.find_onset:
@@ -716,20 +722,33 @@ def _prepare(
             step_seconds=settings.step_seconds,
         )
         if onset.found and onset.onset_at is not None:
-            # Ледостав найден: лёд образуется с этого часа, до него считать нечего.
-            state_start = hour_key(onset.onset_at)
-            state = IceState()
-            onset_note = f"ледостав {state_start.date().isoformat()}"
+            # Ледостав найден — и назван, но ряд им не заводится (ICE-111): до него
+            # идут посчитанные часы, а укорачивание ряда до ледостава оставляло левее
+            # его пустую бумагу на графике и пустые клетки в таблице рейтинга — у
+            # локации без замера суток до ледостава не было вовсе. Лёд в этих часах
+            # выходит таким, каким его посчитает ядро: рост идёт по морозу и воду не
+            # спрашивает, поэтому в мороз лёд успевает нарасти ещё до ледостава — это
+            # дефект физики (таяния льда тёплой водой снизу нет), отдельная задача
+            # ICE-112, и числа здесь от него зависят.
+            onset_note = f"ледостав {hour_key(onset.onset_at).date().isoformat()}"
         else:
             onset_note = "ледостав не найден: расчёт с начала доступного архива"
-    # Замер важнее расчёта (1.8.A): ряд, заведённый раньше наблюдения, не начинается
-    # позже его часа. Иначе наблюдение сползло бы в чужой час, а на картинке не
-    # осталось бы ни расчёта до него, ни излома — того, ради чего ряд и заводится.
+    # Замер важнее расчёта (1.8.A): со своего часа лёд и снег идут от измеренных
+    # величин, но часов левее метки замер не отменяет — там расчёт идёт своим ходом
+    # (лёд в них такой, каким его посчитает модель), и на графике остаются и погода,
+    # и расчёт, и излом с расчётного на фактический. Прежнее укорачивание ряда до
+    # часа замера выбрасывало левую часть окна целиком: на графике левее зелёной
+    # метки стояла пустая бумага (ICE-110).
+    # Ряд начинается самим замером только тогда, когда раньше заводить нечем: начало
+    # периода (сезон при ``auto`` или запись ``initial_state``) позже его часа —
+    # иначе наблюдение осталось бы вне ряда. Замера, который сам раньше первого часа
+    # архива, правило не касается: он и так вне ряда, и об этом говорит хроника
+    # отчёта, а не строка начального состояния (P7).
     measured = _measured_hour(seed, location)
-    if measured is not None and state_start > measured >= first_utc:
+    if measured is not None and measured >= first_utc and state_start > measured:
         state_start = measured
         state = IceState()
-        tail = "расчёт начат с замера: ледостав найден позже наблюдения"
+        tail = "ряд заведён замером: раньше наблюдения расчёт начать нечем"
         onset_note = f"{onset_note}; {tail}" if onset_note else tail
     warmup = archive.window(state_start, archive_end)
     forecast, forecast_note, forecast_missing = _forecast(
@@ -815,6 +834,7 @@ def _prepare(
             thresholds=location.thresholds.ranking(),
             hazards=location.hazards,
             forecast_from=forecast_from,
+            now=settings.now,
             timezone=location.timezone,
         ),
         state_start=state_start,
@@ -883,12 +903,12 @@ def _seed_state(config: Config, location: LocationConfig, settings: RunSettings)
     Наблюдение (§1.6) задаёт **снег** всегда: слой снега встаёт на час наблюдения
     (``_Seed.snow``). Лёд наблюдение задаёт тогда, когда толщина в нём измерена, —
     но не обязательно стартом ряда: если расчёт заводится и без наблюдения раньше
-    его часа (``initial_state`` или найденный ледостав), ряд начинается там, и замер
-    возвращает лёд к измеренному своим часом внутри ряда (``_Seed.history``) — до
-    него идёт **расчёт**, с него счёт идёт от измеренного, и на графике это видно
+    его часа (``initial_state`` или авто-старт от начала сезона), ряд начинается там,
+    и замер возвращает лёд к измеренному своим часом внутри ряда (``_Seed.history``) —
+    до него идёт **расчёт**, с него счёт идёт от измеренного, и на графике это видно
     изломом дорожек. Стартом замер остаётся тогда, когда заводить расчёт раньше не
-    с чего, — ни ``initial_state``, ни ледостава, — либо когда ``initial_state``
-    сам позже наблюдения. Час замера — это час, записанный в конфиге по поясу
+    с чего, — начало периода позже его часа, — либо когда ``initial_state`` сам позже
+    наблюдения. Час замера — это час, записанный в конфиге по поясу
     водоёма (``locations[].timezone``, 1.6): сутки в отчёте календарные и местные,
     и полночь UTC сдвигала бы замер на чужой час. Без толщины льда старт не
     сдвигается: лёд приходит оттуда, где он вообще известен (``initial_state`` или
@@ -1016,9 +1036,12 @@ def _measured_hour(seed: _Seed, location: LocationConfig) -> datetime | None:
 
     Нужен ряду, заведённому раньше наблюдения (``_Seed.history``): найденный ледостав
     может оказаться позже выхода на лёд, и тогда расчёт уехал бы за замер. Замер важнее
-    расчёта (1.8.A), поэтому наблюдение, оставшееся за началом ряда, сдвинуло бы его в
-    чужой час (P7) — а на картинке не осталось бы ни расчёта до него, ни излома. ``None``
-    — замер ряд не поправляет: либо его нет, либо он сам его заводит.
+    расчёта (1.8.A), поэтому ряд не начинается позже наблюдения, но и не начинается им,
+    когда есть чем завести раньше: он идёт от начала периода (до метки — посчитанные
+    часы, модель видит лёд по-своему, ICE-111), а самим замером начинается только если
+    начало периода позже его часа. Замер, который сам раньше первого часа архива, ряд
+    не двигает — он вне ряда (P7). ``None`` — замер ряд не поправляет: либо его нет,
+    либо он сам его заводит.
     """
     if not seed.history or seed.measurement is None or seed.measurement.ice_thickness_m is None:
         return None
@@ -1034,9 +1057,11 @@ def _observed_snow(
     перевод делает :meth:`~icewizard.snow.SnowCover.column_from_depth` по плотности
     ``snow.observed_density_kg_m3``. Замер с ``ice_thickness_m: 0`` («льда нет»)
     заводит не снег на льду, а **снежуру** — снег в воде (1.8.E п.9): слой сразу
-    пропитан, ведь обмеления под ним нет. При ``snow.enabled: false`` слоя нет
-    вовсе: это не ошибка наблюдения, но и не повод считать снег, которого модель
-    не ведёт.
+    пропитан, ведь обмеления под ним нет. Поле ``slush`` говорит то же самое про
+    слой на льду: владелец увидел пропитанный водой снег, и это наблюдение важнее
+    критерия затопления — по массе такой слой лёд не топит (п.9). При
+    ``snow.enabled: false`` слоя нет вовсе: это не ошибка наблюдения, но и не повод
+    считать снег, которого модель не ведёт.
     """
     params = config.snow_params(location)
     if not params.enabled:
@@ -1047,7 +1072,9 @@ def _observed_snow(
         _SnowObservation(
             moment=measurement.moment(location.timezone),
             h_snow_m=measurement.snow_depth_m,
-            column=cover.column_from_depth(measurement.snow_depth_m, on_water=on_water),
+            column=cover.column_from_depth(
+                measurement.snow_depth_m, on_water=on_water, slush=measurement.slush
+            ),
         ),
         "",
     )
@@ -1061,24 +1088,27 @@ def _measurement_note(
     Толщина снега берётся из самой записи, а не из слоя модели: слой не заводится
     при ``snow.enabled: false``, а измеренная величина в отчёте остаётся (P7). Лёд
     в строке есть тогда, когда он измерен: «не измерена» — не ноль (P7), а «льда
-    нет» (``ice_thickness_m: 0``) читается как снежура на воде (1.8.E п.9).
+    нет» (``ice_thickness_m: 0``) читается как снежура на воде (1.8.E п.9). Слой
+    назван тем, чем замер его заводит: снежурой — если владелец увидел мокрый снег
+    (``slush``) или если льда под ним нет, иначе снегом.
     """
     moment = measurement.moment(zone)
+    layer = "снежура" if measurement.slush and measurement.snow_depth_m > 0.0 else "снег"
     if measurement.ice_thickness_m is None:
         return (
-            f"замер {moment_text(moment, zone)}: снег {cm_text(measurement.snow_depth_m)}, "
+            f"замер {moment_text(moment, zone)}: {layer} {cm_text(measurement.snow_depth_m)}, "
             "толщина льда не измерена"
         )
     if measurement.ice_thickness_m <= 0.0:
-        layer = (
+        observed = (
             f"снежура {cm_text(measurement.snow_depth_m)}"
             if measurement.snow_depth_m > 0.0
             else "снега нет"
         )
-        return f"замер {moment_text(moment, zone)} (льда нет, {layer})"
+        return f"замер {moment_text(moment, zone)} (льда нет, {observed})"
     parts = [f"лёд {cm_text(measurement.ice_thickness_m)}"]
     if snow is not None:
-        parts.append(f"снег {cm_text(snow.h_snow_m)}")
+        parts.append(f"{layer} {cm_text(snow.h_snow_m)}")
     return f"замер {moment_text(moment, zone)} ({', '.join(parts)})"
 
 
@@ -1156,6 +1186,7 @@ def _measurement_plan(
                 moment=measurement.moment(zone),
                 snow_depth_m=measurement.snow_depth_m,
                 ice_thickness_m=measurement.ice_thickness_m,
+                slush=measurement.slush,
                 applied_at=None if index is None else series.points[index].time_utc,
                 starts=starts,
                 ice_reset=(
