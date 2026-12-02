@@ -297,9 +297,15 @@ class _Flow:
             self._put(line, size, shade, MARGIN_LEFT + indent + (hang if index else 0.0))
             self._y -= step
 
-    def bullet(self, text: str) -> None:
-        """Пункт списка: маркер в первой строке, продолжение — под текстом пункта."""
-        self.paragraph(f"- {text}", BODY_SIZE, indent=BULLET_INDENT, hang=BULLET_HANG)
+    def bullet(self, text: str, *, nested: bool = False) -> None:
+        """Пункт списка: маркер в первой строке, продолжение — под текстом пункта.
+
+        ``nested`` — подпункт: ``md`` отступает вложенный список, и вёрстка держит
+        тот же отступ (``SUB_INDENT``), иначе список замеров в карточке водоёма
+        читался бы как строки фактов одного уровня (1.10).
+        """
+        indent = BULLET_INDENT + (SUB_INDENT if nested else 0.0)
+        self.paragraph(f"- {text}", BODY_SIZE, indent=indent, hang=BULLET_HANG)
 
     def caption(self, text: str) -> None:
         """Подпись к тому, что нарисовать нечем: имя вместо пустого места (P7)."""
@@ -481,7 +487,8 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
 
     Разбор идёт строка за строкой: второго рендера отчёта нет (P2), поэтому разметка
     и читается здесь так же просто, как выглядит — заголовки кеглём, таблицы по ``|``,
-    графики по ссылке. Строка ``###`` заодно задаёт водоём для колонтитула.
+    графики по ссылке, а вложенный пункт списка — отступом строки. Строка ``###``
+    заодно задаёт водоём для колонтитула.
     """
     table: list[tuple[str, ...]] = []
     for raw in text.splitlines():
@@ -511,7 +518,9 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
         elif line.startswith("# "):
             flow.heading(line[2:], TITLE_SIZE)
         elif line.startswith("- "):
-            flow.bullet(line[2:])
+            # Вложенный пункт ``md`` отступает пробелами, поэтому отступ читается у
+            # строки как она есть: разбор снимает его вместе с разметкой (``_plain``).
+            flow.bullet(line[2:], nested=raw[:1].isspace())
         else:
             flow.paragraph(line)
     if table:

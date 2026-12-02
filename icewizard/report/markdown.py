@@ -208,8 +208,9 @@ def _location_facts(item: LocationReport) -> list[str]:
     стоят в сводке подвала, а не в карточке каждого водоёма (ICE-91). Причина
     отсутствия прогноза — не атрибуция, а факт локации (FR-16), и она остаётся
     здесь: без неё читатель карточки не знает, почему окно кончилось архивом.
-    Замеры идут пунктом на каждый замер (1.6, 1.10): их у локации бывает
-    несколько, и каждый сделал с расчётом своё.
+    Замеры идут одним пунктом «Замеры» со списком (1.6, 1.10): их у локации бывает
+    несколько, и каждый сделал с расчётом своё, а слово «Замер» на каждой записи
+    повторяло бы само себя.
     """
     meta, entry = item.meta, item.entry
     lines = [_bullet("Место", "вне рейтинга" if entry.rank is None else str(entry.rank))]
@@ -241,11 +242,14 @@ def _location_facts(item: LocationReport) -> list[str]:
         lines.append(_bullet("Прогноз", meta.forecast_attribution))
     if meta.initial_state:
         lines.append(_bullet("Начальное состояние", meta.initial_state))
-    for record in item.measurements:
-        # Хроника замеров — пункт на каждый замер (1.6, 1.10): по ней видно, чем
-        # ряд подтверждён и чего в нём не хватает, а не только то, что сказал
-        # замер, задавший старт (P7). Момент показан по часам локации.
-        lines.append(_bullet("Замер", record.text(meta.timezone)))
+    if item.measurements:
+        # Хроника замеров — один пункт «Замеры» со списком наблюдений (1.6, 1.10):
+        # по ней видно, чем ряд подтверждён и чего в нём не хватает, а не только
+        # то, что сказал замер, задавший старт (P7). Замеров у локации бывает
+        # несколько, и слово «Замер» на каждой записи повторяло бы само себя,
+        # поэтому подпись здесь одна, а моменты показаны по часам локации.
+        lines.append(_group("Замеры"))
+        lines.extend(f"  - {record.text(meta.timezone)}" for record in item.measurements)
     lines.append(_bullet("Данные", item.data_text))
     if item.seam_text:
         seam = item.seam_text.split(": ", 1)[1] + " — стык архива и прогноза"
@@ -280,6 +284,11 @@ def _cell(value: str) -> str:
 def _bullet(label: str, value: str) -> str:
     """Список подробностей локации: пункт только с непустым значением."""
     return f"- **{label}:** {value}"
+
+
+def _group(label: str) -> str:
+    """Пункт карточки без значения: значения несут его подпункты (1.10)."""
+    return f"- **{label}:**"
 
 
 def day_table(days: Sequence[DailyBreakdown]) -> str:

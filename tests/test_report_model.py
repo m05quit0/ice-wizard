@@ -1678,8 +1678,12 @@ def test_measurements_appear_in_every_format() -> None:
     assert f"  - Озеро Сенеж: {item.measurements_text}" in console
 
     markdown = render_markdown(report)
+    # Хроника — один пункт «Замеры» со списком подпунктов (1.6, 1.10): у локации
+    # замеров бывает несколько, и слово «Замер» на каждой записи повторяло бы себя.
+    assert markdown.count("- **Замер") == 1
+    assert "- **Замеры:**\n" in markdown
     for record in (starter, skipped):
-        assert f"- **Замер:** {record.text(item.meta.timezone)}" in markdown
+        assert f"  - {record.text(item.meta.timezone)}" in markdown
 
     csv_rows = list(csv.reader(io.StringIO(render_csv(report))))
     cells = dict(zip(columns(report), csv_rows[1], strict=True))

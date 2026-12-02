@@ -45,7 +45,19 @@ from icewizard.report import (
     render_markdown,
     render_pdf,
 )
-from icewizard.report.pdf import PDF_HEADER, _charts, _images, page_count, stream_text
+from icewizard.report.pdf import (
+    BULLET_INDENT,
+    MARGIN_LEFT,
+    PDF_HEADER,
+    SUB_INDENT,
+    _charts,
+    _fill,
+    _Flow,
+    _images,
+    _plain,
+    page_count,
+    stream_text,
+)
 from icewizard.report.ranking_chart import (
     RANKING_IMAGE_KEY,
     RANKING_IMAGE_NAME,
@@ -400,6 +412,34 @@ def test_table_separator_is_not_printed_as_data() -> None:
     # заборов нет, а вот строка разметки в тексте отчёта выглядела бы именно так.
     assert not re.search(r"-{3,}", text)
     assert not re.search(r"[-:]{4,}", text)
+
+
+def test_nested_bullet_keeps_its_indent() -> None:
+    """Подпункт списка вёрстки — с отступом: замеры карточки не сливаются с фактами (1.10).
+
+    ``md`` отступает вложенный список пробелами (хроника замеров — один пункт
+    «Замеры» со списком), и разбор читает этот отступ, а не снимает его вместе с
+    разметкой: иначе подпункты встали бы на один уровень с фактами карточки, и
+    список замеров читался бы как ещё несколько фактов водоёма.
+    """
+    markdown = (
+        "- **Замеры:**\n"
+        "  - 2026-11-24 09:00 MSK — снег 2.0 см, лёд 6.0 см\n"
+        "- **Данные:** 168 ч, покрытие 100%\n"
+    )
+    # Шрифт собирается под тот же текст без разметки: вёрстка кодирует знаки из
+    # подмножества, и знака, которого в нём нет, она не выдумывает (Q17).
+    font = subset(load_font(_system_font()), " ".join(_plain(markdown).split()))
+    flow = _Flow(font)
+    _fill(flow, markdown, {})
+    group, measurement, fact = flow.pages[0].lines
+    assert group.text == "- Замеры:"
+    assert group.x == MARGIN_LEFT + BULLET_INDENT
+    assert measurement.text == "- 2026-11-24 09:00 MSK — снег 2.0 см, лёд 6.0 см"
+    assert measurement.x == group.x + SUB_INDENT
+    # Факт карточки стоит на уровне пункта: отступ получил подпункт, а не всё после него.
+    assert fact.text == "- Данные: 168 ч, покрытие 100%"
+    assert fact.x == group.x
 
 
 def test_charts_are_drawn_as_vectors() -> None:
