@@ -68,8 +68,8 @@ def line_colors(count: int) -> tuple[Color, ...]:
     """Первые ``count`` цветов палитры — цвета строк сверху вниз (ICE-85).
 
     Цвет строки — её место в списке: первая строка берёт первый цвет палитры,
-    вторая — второй. ``count == 0`` — строк нет, и цветов тоже нет (пустая
-    картинка не рисуется: см. :func:`icewizard.report.ranking_chart.ranking_png`).
+    вторая — второй. ``count == 0`` — строк нет, и цветов тоже нет (таблица без
+    строк не рисуется: см. :func:`icewizard.report.ranking_chart.ranking_tables`).
     """
     if count < 0:
         raise ValueError(f"строк не бывает меньше нуля, получено {count}")

@@ -43,7 +43,7 @@ from icewizard.report import (
     CORRIDOR_NOTE,
     Report,
     build_chart,
-    build_ranking_chart,
+    ranking_tables,
     render,
 )
 from icewizard.report.csv_out import all_days
@@ -387,10 +387,11 @@ def test_report_horizon_shows_archive_before_the_window() -> None:
     # смотрит на 11.01 по МСК (её полдень — 11.01 09:00 UTC), хотя на графике справа
     # видно и 12.01.
     assert run.entry.target_time == datetime(2025, 1, 11, 9, tzinfo=UTC)
-    # На графике мест те же сутки: подписи слева названы первой колонкой окна,
+    # На таблице мест те же сутки: подписи слева названы первой колонкой окна,
     # список справа — последней (ICE-100).
-    chart = build_ranking_chart(_report(outcome))
-    assert chart is not None
+    tables = ranking_tables(_report(outcome))
+    assert len(tables) == 1  # у локации прогона группа глубины одна
+    chart = tables[0].chart
     assert chart.days[0] == date(2025, 1, 7)
     assert chart.days[chart.start_index] == date(2025, 1, 7)
     assert chart.days[chart.end_index] == chart.days[-1]
@@ -429,9 +430,9 @@ def test_chart_axis_covers_the_report_window() -> None:
     assert chart is not None
     assert chart.days == row.axis_days()
     assert all_days(_report(outcome)) == row.axis_days()
-    ranking = build_ranking_chart(_report(outcome))
-    assert ranking is not None
-    assert ranking.days[0] == date(2025, 1, 10)
+    tables = ranking_tables(_report(outcome))
+    assert len(tables) == 1  # сутки окна у локации прогона есть — таблица одна
+    assert tables[0].chart.days[0] == date(2025, 1, 10)
 
 
 def test_history_run_keeps_the_period_the_human_chose() -> None:

@@ -6,6 +6,23 @@
 половине, лёд в нижней — в природе снег лежит на льду (решения Q19, ICE-81), — и
 каждое число отцентровано в своей половине.
 
+Таблиц в отчёте не одна, а три — по группам средней глубины водоёма (FR-02, ICE-119):
+неглубокие (до 5 м), средней глубины (более 5 до 15 м) и глубокие (более 15 м).
+Глубина — та, по которой считается остывание воды (``locations[].depth_m``), и водоёмы
+одной группы сравниваются между собой честнее: мелкий водоём наращивает лёд не так,
+как глубокий, и в общей таблице мелкие держались бы внизу только из-за глубины. Места
+считаются внутри группы — ``1``…``n``: место в таблице и есть место среди похожих
+водоёмов. Сквозной порядок прогона (FR-26) от этого не меняется: он остаётся у таблицы
+1.10, карточек водоёмов и выгрузок, поэтому место карточки и место строки таблицы могут
+не совпадать: про места внутри группы говорит заголовок картинки — в нём стоит имя группы
+(ICE-119), — а сквозного рейтинга прогона картинка не показывает вовсе. Группы без суток
+таблицы не получают: без суток она сказала бы «мест нет» вместо «данных нет» (P7).
+
+Подписей под таблицей у картинки нет (ICE-121): владелец назвал картинку прогноза слишком
+высокой, и объяснения строк, клеток и ломаной из неё ушли. Что осталось на листе — заголовок
+с именем группы, подзаголовок (окно, модель, момент расчёта, число локаций) и сама таблица;
+оговорку и источники печатает отчёт (FR-37, FR-38) и подвал графика водоёма.
+
 Строка — место, а не локация: в клетке строки стоят величины той локации, которая
 заняла это место в эти сутки, и место считается по величинам этих же суток
 (FR-26, ICE-99). Поэтому каждый столбец читается сверху вниз как рейтинг своих
@@ -16,6 +33,14 @@
 таблицы и выровнены на неё: левый — по правому краю, правый — по левому, так что
 имена читаются как продолжение таблицы, а не как поля листа. Два списка и говорят,
 с чего окно началось и чем кончилось, а кто где был между ними — ломаная.
+
+Ширина листа у всех таблиц одна (ICE-120): её считают по самому длинному имени всего
+отчёта, а не своей группы, и таблица вместе с колонками имён занимает 80% ширины листа —
+по десятой части ширины остаётся полем с каждой стороны, и там же начинаются заголовок
+и подзаголовок. Своя ширина у каждой таблицы делала бы их разного роста при одном
+шрифте: в ``md`` картинки ложатся рядом, а в ``pdf`` сцена вписывается в лист по ширине,
+и столбцы одной таблицы не встали бы над столбцами другой (ICE-94: таблицы одного прогона
+читают вместе, столбец в столбец).
 
 Клетка залита по пригодности своих суток для катания (ICE-104): голубая — кататься
 можно, розовая — нельзя, а пригодность считается по порогам той локации, чьи числа
@@ -48,8 +73,9 @@
 
 Сутки без данных ломаной не рвут и клетку не оставляют пустой: величина считается
 сохранённой с предыдущего дня (решение Q19). Это не нули вместо пропусков (P7), а
-уговор картинки: перенос применён и к величинам, и к месту, и о нём сказано
-подвалом картинки.
+уговор картинки: перенос применён и к величинам, и к месту, и величина переноса
+нарисована серым числом. Расшифровки серого числа на листе нет (ICE-121): подвал
+снят ради высоты картинки, и о переносе говорит этот уговор, а не подпись.
 
 Вёрстка ничего не считает (P2): величины берутся из суток отчёта
 (:class:`~icewizard.report.model.DailyBreakdown`), а место — порядок локаций по
@@ -79,24 +105,73 @@ from .chart import (
 from .model import LocationReport, Report, cm_value, day_columns, moment_pair
 from .palette import line_color
 from .raster import WHITE, Color, Line, Point, Primitive, Rect, Text, paint
-from .texts import CHART_NOTE
 
 __all__ = [
-    "RANKING_IMAGE_KEY",
-    "RANKING_IMAGE_NAME",
+    "DEEP_KEY",
+    "DEPTH_GROUP_TITLES",
+    "MEDIUM_KEY",
+    "MEDIUM_MAX_M",
+    "RANKING_IMAGE_PREFIX",
+    "SHALLOW_KEY",
+    "SHALLOW_MAX_M",
+    "UNKNOWN_KEY",
     "RankingChart",
     "RankingRow",
-    "build_ranking_chart",
+    "RankingTable",
+    "depth_group",
     "ranking_png",
+    "ranking_tables",
 ]
 
-#: Имя файла картинки мест: лежит рядом с отчётом среди картинок локаций (FR-30).
-#: Имя постоянное, в отличие от ``<location_id>.png``: картинка одна на отчёт.
-RANKING_IMAGE_NAME = "ranking.png"
+#: Префикс имени файла и ключа ссылки таблиц мест: ``ranking-shallow.png`` (ICE-119).
+#: Своего ``location_id`` у таблицы нет, поэтому адрес собирается из ключа группы
+#: (:attr:`RankingTable.key`), а префикс удерживает его от совпадения с именем локации.
+RANKING_IMAGE_PREFIX = "ranking"
 
-#: Ключ картинки мест в ссылках ``md``: у неё нет ``location_id``, поэтому ссылка
-#: адресуется зарезервированным ключом (ICE-79).
-RANKING_IMAGE_KEY = "ranking"
+#: Границы групп по средней глубине водоёма (FR-02, ICE-119), м. Обе включительные:
+#: «до 5 м» — это и ровно 5, «до 15» — и ровно 15, поэтому группы покрывают весь ряд
+#: глубин без дыр и наложений.
+SHALLOW_MAX_M = 5.0
+MEDIUM_MAX_M = 15.0
+
+#: Ключи групп: хвост имени файла и ключа ссылки (``ranking-shallow``). Порядок здесь —
+#: порядок таблиц в отчёте: от неглубоких водоёмов к глубоким.
+SHALLOW_KEY = "shallow"
+MEDIUM_KEY = "medium"
+DEEP_KEY = "deep"
+
+#: Ключ группы для паспорта без средней глубины (``LocationMeta.depth_m is None``):
+#: в прогоне такого не бывает — ``locations[].depth_m`` обязателен (1.6), — но отчёт
+#: собирают и без конфига (картинки, тесты), а промолчать о локации таблица не вправе
+#: (P7): группа называет её честно, а не ставит в чужую.
+UNKNOWN_KEY = "unknown"
+
+#: Подписи групп: имя подраздела раздела «Рейтинг» (``md``/``pdf``) и — прописными —
+#: название самой картинки (:data:`TITLE`). Картинку отчуждают от отчёта, поэтому свою
+#: группу она называет сама (P1).
+DEPTH_GROUP_TITLES: Mapping[str, str] = {
+    SHALLOW_KEY: "Неглубокие (до 5 м)",
+    MEDIUM_KEY: "Средней глубины (более 5 до 15 м)",
+    DEEP_KEY: "Глубокие (более 15 м)",
+    UNKNOWN_KEY: "Глубина не задана",
+}
+
+
+def depth_group(depth_m: float | None) -> str:
+    """Ключ группы водоёма по средней глубине (FR-02, ICE-119).
+
+    Границы включительные, как их и называют: «до 5 м» — это и ровно 5 м, а «более 5
+    до 15 м» — и ровно 15. Глубины нет (``None``) — :data:`UNKNOWN_KEY`: паспорт без
+    записи конфига группу не выдумывает, но и не теряет свою строку (P7).
+    """
+    if depth_m is None:
+        return UNKNOWN_KEY
+    if depth_m <= SHALLOW_MAX_M:
+        return SHALLOW_KEY
+    if depth_m <= MEDIUM_MAX_M:
+        return MEDIUM_KEY
+    return DEEP_KEY
+
 
 #: Ширина столбца суток: ``10.6`` и подпись ``ДД.ММ`` занимают 27 и 34 пикселя.
 DAY_WIDTH = 38.0
@@ -117,18 +192,40 @@ CELL_HEIGHT = 2 * HALF_HEIGHT
 HEADER_HEIGHT = font.LINE + 6
 #: Ширина левой колонки: место и имя локации; длиннее не бывает — имя обрезается.
 LABEL_WIDTH_MAX = 300.0
-#: Поля картинки: слева воздух и колонка подписей, справа — список имён и воздух,
-#: снизу — подвал.
-MARGIN_LEFT = 12.0
-MARGIN_RIGHT = 24.0
+#: Доля ширины листа, которую занимает таблица вместе с колонками имён: клетки, колонка
+#: имён слева и список имён справа (ICE-120). Остальное — поля листа, по
+#: :data:`SHEET_MARGIN_SHARE` с каждой стороны. Доля, а не пиксели: лист растёт от самого
+#: длинного имени (ICE-100), и пиксельные поля «поехали» бы вместе с ним. Мера общая у всех
+#: таблиц отчёта: таблицы одного прогона читают рядом, столбец в столбец (ICE-94), а своя
+#: ширина у каждой делала бы их разного роста при одном и том же шрифте.
+TABLE_WIDTH_SHARE = 0.8
+#: Поля листа слева и справа от таблицы: по десятой части ширины (остаток от 80%).
+#: Часть приблизительная ровно настолько, насколько ширина листа округляется до целого
+#: пикселя: таблица занимает ровно :data:`TABLE_WIDTH_SHARE` ширины листа, а остаток
+#: делится полями поровну. По этому же полю стоят заголовок и подзаголовок картинки:
+#: подпись листа начинается там же, где и таблица, и не читается полем листа.
+SHEET_MARGIN_SHARE = (1.0 - TABLE_WIDTH_SHARE) / 2
 LABEL_GAP = 10.0
+#: Кегль заголовка картинки и высота его строки: заголовок вдвое выше прочих подписей
+#: (сетка шрифта — :mod:`icewizard.report.font`), и на строку его уходит вдвое больше
+#: места. Имя картинки вместе с группой глубины (ICE-119) в одну строку блока не влезает,
+#: поэтому группа встаёт своей (:func:`_title_lines`), а подзаголовок отступает за каждой
+#: лишней строкой заголовка (:data:`TITLE_LINE`).
+TITLE_SIZE = 2
+TITLE_LINE = font.LINE * TITLE_SIZE
 TITLE_Y = 8.0
 SUBTITLE_Y = 34.0
 TABLE_GAP = 12.0
-FOOTER_GAP = 14.0
+#: Поле под таблицей: подвал картинки снят (ICE-121), и лист кончается у её последней
+#: строки — отступ оставлен ровно настолько, чтобы рамка не липла к краю картинки.
+BOTTOM_PAD = 8.0
 
 #: Заголовок картинки: её отчуждают от отчёта, поэтому она называет себя сама.
 TITLE = "МЕСТА ЛОКАЦИЙ ПО СУТКАМ"
+#: Разделитель имени картинки и группы глубины в заголовке: «МЕСТА ЛОКАЦИЙ ПО СУТКАМ —
+#: НЕГЛУБОКИЕ (ДО 5 М)». Тот же, каким группа названа в подзаголовке отчёта, и по нему
+#: заголовок разбирается на строки, когда в одну не влезает (:func:`_title_lines`).
+TITLE_GROUP_SEPARATOR = " — "
 
 
 @dataclass(frozen=True)
@@ -347,13 +444,16 @@ def _places(
 
 
 def _rows(
-    report: Report,
+    items: Sequence[LocationReport],
     axis: Sequence[date],
     carried: Mapping[str, _Carried],
     places: Mapping[str, tuple[int | None, ...]],
     start_index: int,
 ) -> tuple[RankingRow, ...]:
-    """Строки картинки: по месту в первой колонке, все локации отчёта (Q19, ICE-85, ICE-100).
+    """Строки таблицы: по месту в первой колонке, все локации группы (Q19, ICE-85, ICE-100).
+
+    Локации приходят из своей группы (:func:`ranking_tables`): таблица и есть её рейтинг,
+    поэтому места считаются только по этим локациям, а чужая группа в неё не попадает.
 
     Порядок строк — по месту в первой колонке таблицы (ICE-100), а не по месту
     отчёта: подписи слева — это её рейтинг, поэтому место в списке совпадает с
@@ -386,7 +486,7 @@ def _rows(
         return (place is None, place or 0)
 
     rows: list[RankingRow] = []
-    for index, item in enumerate(sorted(report.locations, key=start_place)):
+    for index, item in enumerate(sorted(items, key=start_place)):
         values = carried.get(item.location_id, blanks)
         rows.append(
             RankingRow(
@@ -433,11 +533,22 @@ class RankingChart:
     Ломаная места идёт по центрам клеток (:meth:`place_line`): центр клетки
     свободен от чисел, поэтому линия не режет подписи. Вершина есть только там,
     где место известно (P7), — поэтому ломаная честно начинается и кончается.
+
+    ``margin`` — поля листа слева и справа от таблицы, и они же мера листа: таблица
+    вместе с колонками имён занимает :data:`TABLE_WIDTH_SHARE` ширины (ICE-120), а
+    ширина листа у всех таблиц отчёта одна — её считают по самому длинному имени всего
+    отчёта (:func:`_layout`). Отсюда ``margin``: `width - 2 * margin` — таблица,
+    `margin` — поле, и по нему же стоят заголовок и подзаголовок. Под таблицей у
+    картинки ничего нет (ICE-121): лист кончается полем :data:`BOTTOM_PAD` ниже её
+    последней строки. ``title`` — имя картинки одной строкой, как её называют, а
+    ``title_lines`` — то, что нарисовано: кегль :data:`TITLE_SIZE` и имя группы
+    (ICE-119) в одну строку блока не влезают, и группа стоит своей строкой
+    (:func:`_title_lines`).
     """
 
     title: str
+    title_lines: tuple[str, ...]
     subtitle: tuple[str, ...]
-    footer: tuple[str, ...]
     days: tuple[date, ...]
     day_width: float
     x_left: float
@@ -452,7 +563,18 @@ class RankingChart:
     primitives: tuple[Primitive, ...]
     width: int
     height: int
+    margin: float
+    """Поля листа слева и справа: по :data:`SHEET_MARGIN_SHARE` ширины (ICE-120)."""
     background: Color = WHITE
+
+    @property
+    def table_width(self) -> float:
+        """Ширина таблицы с колонками имён — :data:`TABLE_WIDTH_SHARE` ширины листа (ICE-120).
+
+        По ней переносится текст подписи: подзаголовок стоит тем же блоком, что и
+        таблица, и строк длиннее этого блока лист не знает.
+        """
+        return self.width - 2 * self.margin
 
     @property
     def cell_height(self) -> float:
@@ -466,7 +588,7 @@ class RankingChart:
 
     @property
     def rows_bottom(self) -> float:
-        """Низ последней строки: под ним подвал."""
+        """Низ последней строки: ниже лист кончается — под таблицей ничего не стоит (ICE-121)."""
         return self.rows_top + self.cell_height * len(self.rows)
 
     def x_of(self, index: int) -> float:
@@ -533,33 +655,234 @@ class RankingChart:
         """Все подписи картинки — по ним проверяется, что шрифт их покрывает."""
         return tuple(prim.text for prim in self.primitives if isinstance(prim, Text))
 
+
+@dataclass(frozen=True)
+class RankingTable:
+    """Таблица мест отчёта: группа глубины, её подпись и готовая сцена (FR-02, ICE-119).
+
+    Таблиц в отчёте столько, сколько групп с сутками, и строки каждой группы лежат в
+    своей таблице: место в ней — место внутри группы. ``heading`` — имя таблицы: им
+    назван подраздел раздела «Рейтинг» в ``md``/``pdf``, и оно же (прописными) стоит в
+    заголовке картинки — картинку отчуждают от отчёта, и свою группу она называет сама
+    (P1). ``key`` и ``file_name`` — адрес картинки: ключом её находят ссылки ``md``, а
+    именем файла она лежит рядом с отчётом; ни того, ни другого у локации нет, поэтому
+    оба собраны из ключа группы.
+    """
+
+    group: str
+    """Ключ группы (:data:`DEPTH_GROUP_TITLES`): он же хвост ключа ссылки и имени файла."""
+
+    heading: str
+    """Подпись группы: «Неглубокие (до 5 м)» — подраздел отчёта и заголовок картинки."""
+
+    chart: RankingChart
+    """Сцена таблицы: строки — места внутри группы, столбцы — сутки окна отчёта."""
+
     @property
-    def sources(self) -> tuple[str, ...]:
-        """Атрибуции источников в подвале (FR-37): по ним свериться с отчётом."""
-        return tuple(line for line in self.footer if line.startswith("ИСТОЧНИК:"))
+    def key(self) -> str:
+        """Ключ картинки в ссылках ``md``: ``ranking-shallow`` — по нему её и находят."""
+        return f"{RANKING_IMAGE_PREFIX}-{self.group}"
+
+    @property
+    def file_name(self) -> str:
+        """Имя файла картинки: ``ranking-shallow.png`` — латиница без пробелов (ICE-73)."""
+        return f"{self.key}.png"
 
 
 # --- Дальше: сборка сцены и файла ---
 
 
-def ranking_png(report: Report) -> bytes | None:
-    """Картинка мест готовым ``png``; ``None`` — суток нет ни у одной локации.
+def ranking_tables(report: Report) -> tuple[RankingTable, ...]:
+    """Собрать таблицы мест отчёта — по одной на группу средней глубины (FR-02, ICE-119).
 
-    Пустая таблица не рисуется: без суток на ней были бы одни подписи, и она
-    сказала бы «мест нет» вместо «данных нет» — это уже сказано в отчёте (P7).
+    Порядок таблиц — от неглубоких водоёмов к глубоким, как группы и перечислены
+    (:data:`DEPTH_GROUP_TITLES`). Непустой группы только и рисуется: у группы без суток
+    таблица сказала бы «мест нет» вместо «данных нет» (P7). Ось суток у всех таблиц
+    одна — окно отчёта: столбцы, сдвинутые вместе с началом ряда своей группы, не дали
+    бы положить таблицы рядом и сравнить их по горизонтали (ICE-94).
+
+    Мера у всех таблиц тоже одна (:func:`_layout`): лист посчитан по самому длинному имени
+    всего отчёта, а не своей группы. Своя ширина у каждой таблицы делала бы их разного
+    роста при одном шрифте, а читают их рядом (ICE-120).
     """
-    chart = build_ranking_chart(report)
-    if chart is None:
-        return None
+    frame = _frame(report)
+    if frame is None:
+        return ()
+    drafts: list[_Draft] = []
+    for group, heading in DEPTH_GROUP_TITLES.items():
+        items = tuple(item for item in report.locations if depth_group(item.meta.depth_m) == group)
+        if not any(item.daily for item in items):
+            continue  # суток нет ни у одной локации группы: рисовать нечего (P7)
+        drafts.append(_draft(items, group, heading, frame))
+    layout = _layout(drafts, frame)
+    return tuple(
+        RankingTable(
+            group=draft.group,
+            heading=draft.heading,
+            chart=_table_chart(report, draft, frame, layout),
+        )
+        for draft in drafts
+    )
+
+
+def ranking_png(table: RankingTable) -> bytes:
+    """Картинка таблицы готовым ``png`` — она и уходит рядом с отчётом (FR-30).
+
+    Пустой таблицы не бывает: :func:`ranking_tables` отдаёт только группы с сутками
+    (P7), поэтому ``None`` здесь и не возвращается — рисовать всегда есть что.
+    """
+    chart = table.chart
     return paint(chart, source=f"ice-wizard {chart.width}×{chart.height}")
 
 
-def build_ranking_chart(report: Report) -> RankingChart | None:
-    """Собрать сцену картинки мест по готовому отчёту (ICE-79).
+@dataclass(frozen=True)
+class _Frame:
+    """Общее у всех таблиц отчёта: окно, столбцы оси и сутки расчёта (ICE-119).
 
-    Вёрстка ничего не пересчитывает: величины берутся из суток отчёта
-    (``item.daily``), а места — из этих же величин по правилу FR-26 (P2). Суток
-    нет ни у одной локации — картинки нет (P7).
+    Ось суток одна на таблицы: столбцы считаются по окну отчёта, а не по суткам своей
+    группы, — иначе таблицы одного прогона встали бы в разные столбцы (ICE-94).
+    ``days`` — все сутки окна, ``axis`` — показанные столбцы (длинное окно прорежено,
+    FR-27), а ``today_index`` — сутки расчёта на оси; ``None`` — их в окне нет.
+    """
+
+    days: tuple[date, ...]
+    axis: tuple[date, ...]
+    today_index: int | None
+
+
+def _frame(report: Report) -> _Frame | None:
+    """Рамка таблиц: окно отчёта и его столбцы; ``None`` — суток в отчёте нет вовсе.
+
+    Сутки берутся у всех локаций отчёта, а не у одной группы: окно у них общее
+    (ICE-94), и таблицы обязаны стоять в одних столбцах. Локация без суток вовсе
+    (пустая разбивка и не названное окно) оси не задаёт — назвать её сутки нечем (P7).
+    """
+    items = tuple(item for item in report.locations if item.axis_days())
+    if not items:
+        return None
+    days = _axis_days(items)
+    zone_name = report.common_timezone()
+    today = report.generated_at.astimezone(local_zone(zone_name or "UTC")).date()
+    axis = _axis(days, today)
+    return _Frame(days=days, axis=axis, today_index=axis.index(today) if today in axis else None)
+
+
+@dataclass(frozen=True)
+class _Draft:
+    """Заготовка таблицы: строки группы и её подписи — до вёрстки (ICE-119, ICE-120).
+
+    ``items`` — локации группы, ``rows`` — их места по суткам оси, ``start_index`` и
+    ``end_index`` — колонки, чьими местами названы списки имён, ``labels`` и
+    ``right_labels`` — сами имена, обрезанные по :data:`LABEL_WIDTH_MAX`. Данные от
+    вёрстки отделены не для красоты: ширину листа считают по всем таблицам отчёта сразу
+    (:func:`_layout`), и колонку имён каждой таблицы меряют по самому длинному имени всего
+    отчёта (ICE-120).
+    """
+
+    group: str
+    heading: str
+    items: tuple[LocationReport, ...]
+    rows: tuple[RankingRow, ...]
+    start_index: int
+    end_index: int
+    labels: tuple[str, ...]
+    right_labels: tuple[str, ...]
+
+
+def _draft(items: Sequence[LocationReport], group: str, heading: str, frame: _Frame) -> _Draft:
+    """Данные одной таблицы: места группы по суткам оси и её подписи (ICE-119).
+
+    Места считаются по локациям своей группы (FR-26): таблица и есть рейтинг похожих
+    водоёмов, и место в ней — место среди них. Колонки списков называет та же
+    :func:`_label_index`, что и прежде: слева — первая колонка с местами, справа —
+    последняя (ICE-100), а списки обрезаются по :data:`LABEL_WIDTH_MAX`: длинное имя не
+    растягивает лист, а многоточие говорит, что имя длиннее (P7).
+    """
+    axis = frame.axis
+    values = _series(items, axis)
+    places = _places(axis, values, [item.location_id for item in items])
+    start_index = _label_index(places, len(axis))
+    end_index = _label_index(places, len(axis), last=True)
+    rows = _rows(items, axis, values, places, start_index)
+    return _Draft(
+        group=group,
+        heading=heading,
+        items=tuple(items),
+        rows=rows,
+        start_index=start_index,
+        end_index=end_index,
+        labels=tuple(_fit(row.label(start_index), LABEL_WIDTH_MAX) for row in rows),
+        right_labels=tuple(
+            _fit(text, LABEL_WIDTH_MAX) for text in _column_labels(rows, end_index)
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _Layout:
+    """Мера всех таблиц отчёта: одна ширина, одни столбцы и одни поля (ICE-120).
+
+    ``label_width`` и ``right_width`` — колонка имён слева и список имён справа: обе
+    посчитаны по самому длинному имени всего отчёта, а не своей группы: мера у таблиц
+    одна. ``day_width`` — ширина столбца суток, тоже общая: ось у таблиц одна (ICE-94).
+    ``width`` и ``margin`` — лист и его поля: таблица вместе с колонками имён занимает
+    :data:`TABLE_WIDTH_SHARE` ширины листа, а остальное делится полями поровну, поэтому
+    узкая группа стоит тем же листом, что и широкая, — просто её имена короче.
+    """
+
+    day_width: float
+    label_width: float
+    right_width: float
+    width: int
+    margin: float
+
+    @property
+    def table_width(self) -> float:
+        """Ширина таблицы с колонками имён: 80% листа (ICE-120)."""
+        return self.width - 2 * self.margin
+
+
+def _layout(drafts: Sequence[_Draft], frame: _Frame) -> _Layout:
+    """Посчитать меру таблиц: лист по самому длинному имени отчёта, таблица — 80% листа.
+
+    Таблица — это колонка имён слева, просвет, столбцы суток, просвет и список имён
+    справа; она и занимает :data:`TABLE_WIDTH_SHARE` ширины листа, а по
+    :data:`SHEET_MARGIN_SHARE` остаётся полем с каждой стороны. Мера одна на отчёт: своя
+    ширина у каждой таблицы делала бы их разного роста при одном шрифте, а читают их
+    рядом, столбец в столбец (ICE-94, ICE-120). Просвет перед списком имён входит в меру
+    и тогда, когда списка нет: у всех таблиц отчёта геометрия одна.
+    """
+    days = len(frame.axis)
+    day_width = _day_width(days)
+    label_width = max(
+        (font.text_width(text) for draft in drafts for text in draft.labels), default=0.0
+    )
+    right_width = max(
+        (font.text_width(text) for draft in drafts for text in draft.right_labels), default=0.0
+    )
+    table_width = label_width + LABEL_GAP + day_width * days + LABEL_GAP + right_width
+    width = int(round(table_width / TABLE_WIDTH_SHARE))
+    return _Layout(
+        day_width=day_width,
+        label_width=label_width,
+        right_width=right_width,
+        width=width,
+        margin=(width - table_width) / 2,
+    )
+
+
+def _table_chart(report: Report, draft: _Draft, frame: _Frame, layout: _Layout) -> RankingChart:
+    """Собрать сцену одной таблицы: места внутри группы по суткам оси (ICE-119, ICE-120).
+
+    Вёрстка ничего не пересчитывает: величины берутся из суток отчёта (``item.daily``),
+    а места — из этих же величин по правилу FR-26 (P2), но только по локациям группы:
+    таблица и есть рейтинг своей группы, и место в ней — место среди похожих водоёмов.
+    Правила вёрстки прежние (ICE-79…ICE-105): строка — место этих суток, клетка — место
+    своей локации, ломаная идёт по центрам клеток, заливка отвечает за пригодность суток.
+    Название группы стоит в заголовке картинки (:data:`TITLE` + подпись группы): картинку
+    отчуждают от отчёта, и свою таблицу она называет сама (P1). В строку блока заголовок
+    не входит — имя и группа стоят двумя строками (:func:`_title_lines`, ICE-120), — и
+    подзаголовок отступает за лишние строки заголовка.
 
     Строки идут сверху вниз по местам первой колонки, столбцы — сутки оси: так
     ломаная места читается как «кто где был», а не как порядок конфига, и список
@@ -575,52 +898,45 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     той локации, чьи числа стоят в клетке, а день недели берётся у самих суток этого
     столбца. Заливка лежит под решёткой, ломаной и числами: тон виден, а нарисованное
     на нём читается.
+
+    Геометрию диктует :class:`_Layout` — мера всех таблиц отчёта (ICE-120): колонка имён,
+    столбцы суток и поля у таблиц общие, поэтому таблицы одного прогона стоят друг под
+    другом столбец в столбец, а лист у них одной ширины. Заголовок и подзаголовок стоят
+    по тому же полю, что и таблица, и переносятся по её ширине, а под таблицей на листе
+    ничего нет (ICE-121): высота картинки — это её таблица и подпись над ней.
     """
-    items = tuple(item for item in report.locations if item.daily)
-    if not items:
-        return None
+    axis = frame.axis
     zone_name = report.common_timezone()
-    days = _axis_days(items)
-    today = report.generated_at.astimezone(local_zone(zone_name or "UTC")).date()
-    axis = _axis(days, today)
-    today_index = axis.index(today) if today in axis else None
-    values = _series(report, items, axis)
-    places = _places(axis, values, [item.location_id for item in report.locations])
-    start_index = _label_index(places, len(axis))
-    end_index = _label_index(places, len(axis), last=True)
-    rows = _rows(report, axis, values, places, start_index)
-    # Список справа обрезается по той же мере, что подписи слева: длинное имя не
-    # растягивает лист, а многоточие говорит, что имя длиннее (P7).
-    right_labels = tuple(_fit(text, LABEL_WIDTH_MAX) for text in _column_labels(rows, end_index))
-    day_width = _day_width(len(axis))
-    labels = tuple(_fit(row.label(start_index), LABEL_WIDTH_MAX) for row in rows)
-    label_width = max((font.text_width(text) for text in labels), default=float(MARGIN_LEFT))
-    x_left = MARGIN_LEFT + label_width + LABEL_GAP
+    rows = draft.rows
+    start_index = draft.start_index
+    end_index = draft.end_index
+    labels = draft.labels
+    right_labels = draft.right_labels
+    # Группа названа и в заголовке картинки: её отчуждают от отчёта, и по одному лишь
+    # названию «места локаций» читатель не знал бы, чьи это места (P1).
+    title = f"{TITLE}{TITLE_GROUP_SEPARATOR}{draft.heading.upper()}"
+    title_lines = _title_lines(title, layout.table_width)
+    day_width = layout.day_width
+    x_left = layout.margin + layout.label_width + LABEL_GAP
     x_right = x_left + day_width * len(axis)
-    right_width = max((font.text_width(text) for text in right_labels), default=0.0)
-    right_gap = LABEL_GAP if right_labels else 0.0
-    width = int(round(x_right + right_gap + right_width + MARGIN_RIGHT))
+    width = layout.width
     subtitle = _subtitle_lines(
         report,
-        days,
+        frame.days,
         axis,
         zone_name,
-        width,
+        layout.table_width,
         start=axis[start_index],
         end=axis[end_index],
         locations=len(rows),
     )
-    footer = _footer_lines(
-        report,
-        shown=len(axis),
-        total=len(days),
-        missing=any(row.place[start_index] is None for row in rows),
-        width=width,
-    )
-    header_top = SUBTITLE_Y + len(subtitle) * font.LINE + TABLE_GAP
+    # Заголовок занимает столько строк, сколько их уложилось в блок (ICE-120), и каждая
+    # лишняя строка отодвигает подзаголовок: иначе кегль 2 налез бы на строку под ним.
+    subtitle_y = SUBTITLE_Y + (len(title_lines) - 1) * TITLE_LINE
+    header_top = subtitle_y + len(subtitle) * font.LINE + TABLE_GAP
     rows_top = header_top + HEADER_HEIGHT
     plot_bottom = rows_top + CELL_HEIGHT * len(rows)
-    height = int(round(plot_bottom + FOOTER_GAP + len(footer) * font.LINE + 6))
+    height = int(round(plot_bottom + BOTTOM_PAD))
 
     def day_center(index: int) -> float:
         """Середина столбца суток: по ней центрируются дата шапки и числа клеток."""
@@ -643,9 +959,12 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     left_x = x_left - LABEL_GAP
     right_x = x_right + LABEL_GAP
 
-    parts: list[Primitive] = [Text(MARGIN_LEFT, TITLE_Y, TITLE, INK, size=2)]
+    parts: list[Primitive] = [
+        Text(layout.margin, TITLE_Y + index * TITLE_LINE, line, INK, size=TITLE_SIZE)
+        for index, line in enumerate(title_lines)
+    ]
     parts.extend(
-        Text(MARGIN_LEFT, SUBTITLE_Y + index * font.LINE, line, MUTED)
+        Text(layout.margin, subtitle_y + index * font.LINE, line, MUTED)
         for index, line in enumerate(subtitle)
     )
     # Клетка залита по пригодности своих суток (ICE-104): голубая — кататься можно,
@@ -680,8 +999,8 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
     for index in range(len(rows) + 1):
         y = rows_top + index * CELL_HEIGHT  # низ шапки и низ каждой строки
         parts.append(Line(x_left, y, x_right, y, TABLE_GRID))
-    if today_index is not None:
-        today_x = x_left + today_index * day_width
+    if frame.today_index is not None:
+        today_x = x_left + frame.today_index * day_width
         # Пунктир суток расчёта идёт вдвое толще линий сетки: по нему окно делится
         # на архив и прогноз, и на печати дата составления обязана быть видна (FR-30).
         parts.append(Line(today_x, header_top, today_x, plot_bottom, SEAM, width=2, dash=5))
@@ -703,7 +1022,7 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
         for x, y in points:
             parts.append(Rect(x - 1.5, y - 1.5, x + 1.5, y + 1.5, row.color))
     for index, day in enumerate(axis):
-        color = INK if index == today_index else MUTED
+        color = INK if index == frame.today_index else MUTED
         parts.append(Text(day_center(index), header_top + 3, _day_text(day), color, align="center"))
     for row in rows:
         for index in range(len(axis)):
@@ -735,12 +1054,10 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
         # рейтинг последней колонки (ICE-100), а выровнен он по левому краю — к
         # таблице, — и от неё уходит вправо, к полю листа.
         parts.append(Text(right_x, place_center(place), text, INK, valign="middle"))
-    for index, line in enumerate(footer):
-        parts.append(Text(MARGIN_LEFT, plot_bottom + FOOTER_GAP + index * font.LINE, line, MUTED))
     return RankingChart(
-        title=TITLE,
+        title=title,
+        title_lines=title_lines,
         subtitle=subtitle,
-        footer=footer,
         days=axis,
         day_width=day_width,
         x_left=x_left,
@@ -749,12 +1066,13 @@ def build_ranking_chart(report: Report) -> RankingChart | None:
         half_height=float(HALF_HEIGHT),
         start_index=start_index,
         end_index=end_index,
-        today_index=today_index,
+        today_index=frame.today_index,
         rows=rows,
         right_labels=right_labels,
         primitives=tuple(parts),
         width=width,
         height=height,
+        margin=layout.margin,
     )
 
 
@@ -776,20 +1094,32 @@ def _cell_fill(suitable: bool, day: date) -> Color:
     return WEEKEND_UNSUITABLE_CELL if weekend else UNSUITABLE_CELL
 
 
-def _series(
-    report: Report, items: Sequence[LocationReport], axis: Sequence[date]
-) -> dict[str, _Carried]:
-    """Величины всех локаций отчёта по столбцам оси (Q19).
+def _series(items: Sequence[LocationReport], axis: Sequence[date]) -> dict[str, _Carried]:
+    """Величины локаций таблицы по столбцам оси (Q19).
 
     Локация без суток с данными остаётся в таблице — её видно, — но клетки у неё
-    пустые: подставлять нечего (P7). Ключ — ``location_id``: картинка и отчёт
-    обязаны называть локации одинаково (FR-02).
+    пустые: подставлять нечего (P7). Ключ — ``location_id``: таблица и отчёт обязаны
+    называть локации одинаково (FR-02).
     """
-    values = {item.location_id: _carry(item, axis) for item in items}
-    blanks = _Carried.empty(len(axis))
-    for item in report.locations:
-        values.setdefault(item.location_id, blanks)
-    return values
+    return {item.location_id: _carry(item, axis) for item in items}
+
+
+def _title_lines(title: str, text_width: float) -> tuple[str, ...]:
+    """Строки заголовка: имя картинки, а если в блок не влезает — имя и группа (ICE-120).
+
+    Заголовок нарисован кеглем :data:`TITLE_SIZE`, и имя группы (ICE-119) удлинило его
+    вдвое: «МЕСТА ЛОКАЦИЙ ПО СУТКАМ — СРЕДНЕЙ ГЛУБИНЫ (БОЛЕЕ 5 ДО 15 М)» в строку блока не
+    входит, — а до ICE-120 он ещё и обрезался краем листа, потому что лист считался по
+    именам, а не по заголовку. Теперь группа встаёт своей строкой за именем картинки: обе
+    читаются целиком (P7 — картинка отчуждена и называет себя сама, а обрезанное имя группы
+    не назвало бы ничего). Группа длиннее строки и сама переносится по словам.
+    """
+    if font.text_width(title, TITLE_SIZE) <= text_width:
+        return (title,)
+    name, separator, group = title.partition(TITLE_GROUP_SEPARATOR)
+    if not separator or not group:
+        return _wrap(title, text_width, size=TITLE_SIZE)
+    return (name, *_wrap(group, text_width, size=TITLE_SIZE))
 
 
 def _subtitle_lines(
@@ -797,7 +1127,7 @@ def _subtitle_lines(
     days: Sequence[date],
     axis: Sequence[date],
     zone_name: str | None,
-    width: int,
+    text_width: float,
     *,
     start: date,
     end: date,
@@ -814,11 +1144,14 @@ def _subtitle_lines(
     списки совпадают, и стороны в подписи не называются: две даты читались бы как
     два разных списка.
 
-    Состав строк назван числом локаций, а не «в рейтинге / исключено» (ICE-85):
-    исключение FR-25 относится к целевому моменту, а столбцы картинки — ко всему
-    окну, и в остальные сутки место у локации есть. Сколько строк нарисовано,
-    столько и названо: деления, которого на картинке нет, в подписи быть не может
-    (P7).
+    Состав строк назван числом локаций своей группы, а не «в рейтинге / исключено»
+    (ICE-85, ICE-119): исключение FR-25 относится к целевому моменту, а столбцы
+    картинки — ко всему окну, и в остальные сутки место у локации есть. Сколько
+    строк нарисовано, столько и названо: деления, которого на картинке нет, в
+    подписи быть не может (P7).
+
+    ``text_width`` — ширина таблицы с колонками имён (ICE-120): подпись стоит тем же
+    блоком, что и таблица, и строка длиннее её не читалась бы.
     """
     window = f"ОКНО: {days[0]:%d.%m.%Y}…{days[-1]:%d.%m.%Y} · СУТОК: {len(days)}"
     if len(axis) != len(days):
@@ -836,62 +1169,7 @@ def _subtitle_lines(
     ]
     wrapped: list[str] = []
     for line in lines:
-        wrapped.extend(_wrap(line, width - 2 * MARGIN_LEFT))
-    return tuple(wrapped)
-
-
-def _footer_lines(
-    report: Report, *, shown: int, total: int, missing: bool, width: int
-) -> tuple[str, ...]:
-    """Подвал: что значит строка, клетка и ломаная, источники и оговорка (FR-37, FR-38).
-
-    Оговорка обязана быть на картинке: её пересылают отдельно от отчёта, а без неё
-    перенесённое число читалось бы как замер этих суток, а расчёт — как измерение
-    безымянного источника. Строка названа местом этих суток (ICE-99): подписи
-    называют места крайних колонок, а не строку, и без этой строки числа строки
-    читались бы как числа её имени — а в клетке стоит та локация, которая это место
-    и заняла. Прочерк объясняется только тогда, когда он на картинке есть: молчать о
-    нарисованном нельзя (P7), а объяснять знак, которого нет, — тем более.
-    Заливка клетки названа по своему правилу (ICE-104): цвет клетки читают как
-    пригодность суток, и без расшифровки он говорил бы «голубое / розовое» вместо
-    «можно / нельзя» — а по одному тону правила не угадать. Ступень выходного названа там
-    же (ICE-105): глубина того же тона — третий видимый ответ клетки, и без слова её
-    читали бы как «почти нельзя» вместо субботы с воскресеньем. Про подсветку прогноза
-    подвал молчит: её на картинке больше нет (решение владельца), а о прогнозе
-    говорит пунктир, о котором сказано рядом.
-    Источники идут сводкой отчёта (ICE-91): одна подпись на источник с точками
-    данных всех его локаций — у картинки места стоят сразу все водоёмы, и лицензия,
-    повторённая у каждого, заняла бы подвал целиком.
-    """
-    marks = (
-        "ЛОМАНАЯ — МЕСТО ЛОКАЦИИ ПО СУТКАМ; ПУНКТИР — СУТКИ СОСТАВЛЕНИЯ ПРОГНОЗА;"
-        " ЗАЛИВКА КЛЕТКИ — ПРИГОДНОСТЬ ЭТИХ СУТОК: ГОЛУБАЯ — ЛЁД НЕ ТОНЬШЕ ПОРОГА"
-        " ЛОКАЦИИ И СНЕГ НЕ ГЛУБЖЕ ЕЁ ОТСЕЧКИ, РОЗОВАЯ — ИНАЧЕ; В СУББОТУ И ВОСКРЕСЕНЬЕ"
-        " ТОТ ЖЕ ТОН ГЛУБЖЕ — ПО ГЛУБИНЕ ЧИТАЮТ СТОЛБЕЦ ВЫХОДНОГО"
-    )
-    lines = [
-        "СТРОКА — МЕСТО ЭТИХ СУТОК: В КЛЕТКЕ ВЕЛИЧИНЫ ЛОКАЦИИ, ЗАНЯВШЕЙ ЭТО МЕСТО;"
-        " ИМЕНА СЛЕВА И СПРАВА — РЕЙТИНГИ ПЕРВОЙ И ПОСЛЕДНЕЙ КОЛОНОК (Q19)",
-        "КЛЕТКА: СВЕРХУ — СНЕГ, СМ; СНИЗУ — ЛЁД, СМ; СЕРОЕ ЧИСЛО — ДАННЫХ ЗА СУТКИ НЕТ,"
-        " ВЕЛИЧИНА ПЕРЕНЕСЕНА С ПРЕДЫДУЩИХ СУТОК (Q19)",
-        marks,
-    ]
-    if missing:
-        lines.insert(1, "ПРОЧЕРК ПЕРЕД ИМЕНЕМ — МЕСТА В ПЕРВОЙ КОЛОНКЕ НЕТ: ДАННЫХ НЕ БЫЛО")
-    if shown < total:
-        lines.append(
-            f"ОКНО ДЛИННЕЕ {MAX_DAYS} СУТОК: ПОКАЗАНО {shown} СТОЛБЦОВ ИЗ {total} — НЕ ПОДРЯД;"
-            " ПОЛНЫЙ РЯД СУТОК ЕСТЬ В ОТЧЁТЕ"
-        )
-    sources = "; ".join(report.source_summary)
-    if not sources:
-        sources = "; ".join(item.meta.point for item in report.locations if item.meta.point)
-    if sources:
-        lines.append(f"ИСТОЧНИК: {sources}")
-    lines.append(CHART_NOTE)
-    wrapped: list[str] = []
-    for line in lines:
-        wrapped.extend(_wrap(line, width - 2 * MARGIN_LEFT))
+        wrapped.extend(_wrap(line, text_width))
     return tuple(wrapped)
 
 
@@ -917,8 +1195,9 @@ def _axis(days: Sequence[date], today: date) -> tuple[date, ...]:
 
     Весь сезон в картинке-таблице не читается: столбцы пришлось бы сжать ниже
     числа. Поэтому длинное окно показывает сутки не подряд — ``max_days`` штук с
-    ровным шагом, а сегодняшние сутки в наборе всегда; что ряд полный, сказано в
-    подвале картинки, а полные сутки есть в отчёте.
+    ровным шагом, а сегодняшние сутки в наборе всегда; что суток в окне больше, чем
+    столбцов, сказано подзаголовком картинки (``ПОКАЗАНО СТОЛБЦОВ``, ICE-121), а
+    полные сутки есть в отчёте.
     """
     if len(days) <= MAX_DAYS:
         return tuple(days)
@@ -986,13 +1265,15 @@ def _fit(text: str, width: float) -> str:
     return f"{text[:limit]}…"
 
 
-def _wrap(text: str, width_px: float) -> tuple[str, ...]:
+def _wrap(text: str, width_px: float, size: int = 1) -> tuple[str, ...]:
     """Разбить текст на строки по словам: подпись не уезжает за край листа.
 
     Слово длиннее строки остаётся как есть: разрезать его посередине хуже, чем
-    показать целиком — читатель поймёт, а обрывок названия источника нет.
+    показать целиком — читатель поймёт, а обрывок названия источника нет. ``size`` —
+    кегль строки: шаг буквы растёт с ним, и в строку входит во столько же раз меньше
+    знаков (заголовок картинки набран кеглем :data:`TITLE_SIZE`, :func:`_title_lines`).
     """
-    limit = max(8, int(width_px // font.ADVANCE))
+    limit = max(8, int(width_px // (font.ADVANCE * size)))
     lines: list[str] = []
     current = ""
     for word in text.split():

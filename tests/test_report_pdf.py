@@ -60,14 +60,11 @@ from icewizard.report.pdf import (
     _Flow,
     _images,
     _plain,
+    _table_scales,
     page_count,
     stream_text,
 )
-from icewizard.report.ranking_chart import (
-    RANKING_IMAGE_KEY,
-    RANKING_IMAGE_NAME,
-    build_ranking_chart,
-)
+from icewizard.report.ranking_chart import ranking_tables
 from icewizard.report.truetype import SUBSTITUTES, FontError, load_font, subset
 from icewizard.snow import SnowParams
 from icewizard.state import StateSeries, integrate
@@ -135,6 +132,9 @@ class _Case:
     #: Порог комфорта локации: он даёт строке пометку ``ice_below_comfortable``
     #: (FR-39) — без неё проверке раздела «Предупреждения» нечего было бы искать.
     comfortable_ice_m: float = DEFAULT_COMFORTABLE_ICE_M
+    #: Средняя глубина водоёма (FR-02): по ней таблица мест попадает в свою группу
+    #: (ICE-119); у всех локаций проверки она одна, поэтому таблица в отчёте одна.
+    depth_m: float | None = 6.5
 
     def series(self) -> HourlySeries:
         """Часовой ряд от :data:`START`: ровный мороз, стык архива с прогнозом на 48 ч."""
@@ -176,7 +176,7 @@ class _Case:
         )
 
     def meta(self) -> LocationMeta:
-        """Паспорт локации: источник, точка, сводка источника и старт сезона (FR-32, FR-37)."""
+        """Паспорт локации: источник, точка, глубина, сводка, старт сезона (FR-32, FR-37)."""
         return LocationMeta(
             location_id=self.location_id,
             name=self.name,
@@ -184,6 +184,7 @@ class _Case:
             provider_id="rp5",
             provider_type="rp5",
             point=POINT,
+            depth_m=self.depth_m,
             archive_attribution=ATTRIBUTION,
             forecast_attribution=FORECAST_ATTRIBUTION,
             source_summary=SOURCE_SUMMARY,
@@ -211,6 +212,7 @@ def _report(
     corridor: bool = True,
     dropped: Sequence[DroppedLocation] = (),
     comfortable_ice_m: float = DEFAULT_COMFORTABLE_ICE_M,
+    depths: Sequence[float | None] | None = None,
 ) -> Report:
     """Отчёт по нескольким локациям — так же, как его собирает конвейер (шаги 6 и 7).
 
@@ -219,6 +221,9 @@ def _report(
     ``dropped`` — локации, по которым прогон не состоялся (ICE-83): строки у них нет.
     ``comfortable_ice_m`` — порог комфорта: тем же числом живут и строки, и шапка
     отчёта, поэтому поднятый порог даёт пометку и не расходится с «Порогами».
+    ``depths`` — средние глубины локаций по порядку (:data:`PLACES`): по ним отчёт
+    делится на таблицы мест (ICE-119), и разными глубинами проверяется, что мера
+    таблиц одна (ICE-120).
     """
     cases: list[_Case] = []
     for index, (location_id, name) in enumerate(PLACES[:places]):
@@ -229,6 +234,7 @@ def _report(
                 h_ice_m=0.10 - 0.01 * index,
                 temp_c=-8.0 - index,
                 comfortable_ice_m=comfortable_ice_m,
+                depth_m=6.5 if depths is None else depths[index],
             )
         )
     inputs = [case.rank_input() for case in cases]
@@ -521,20 +527,22 @@ def test_chart_labels_are_not_printed_dashed() -> None:
 
 
 def test_rating_image_is_drawn_where_markdown_links_it() -> None:
-    """Рейтинг приходит в PDF картинкой мест, разделом «Рейтинг» (ICE-80, FR-30).
+    """Рейтинг приходит в PDF картинками мест, разделом «Рейтинг» (ICE-80, FR-30).
 
-    ``md`` ставит ссылку на ``ranking.png`` в разделе «Рейтинг», а писатель рисует
-    на месте ссылки ту же сцену, что уходит в ``png``: картинок в PDF нет (P2).
-    Сцен ровно столько, сколько ссылок — по одной на водоём и одна на рейтинг; для
-    готового графика подписи-заглушки не бывает, иначе читатель видел бы имя файла
-    вместо таблицы. Таблицы мест в PDF нет: рейтинг печатается один раз.
+    ``md`` ставит ссылку на ``ranking-<группа>.png`` в разделе «Рейтинг», а писатель
+    рисует на месте ссылки ту же сцену, что уходит в ``png``: картинок в PDF нет (P2).
+    Сцен ровно столько, сколько ссылок — по одной на водоём и по одной на таблицу мест;
+    для готового графика подписи-заглушки не бывает, иначе читатель видел бы имя файла
+    вместо таблицы. Таблиц мест в PDF нет: рейтинг печатается один раз.
     """
     report = _report(places=2)
-    assert build_ranking_chart(report) is not None
+    tables = ranking_tables(report)
+    assert tables  # у локаций проверки есть группа и сутки
     data = render_pdf(report)
     body = b"\n".join(_unpacked(data))
-    assert RANKING_IMAGE_NAME.encode("ascii") not in body  # ссылка стала графикой
-    assert len(_SCENE.findall(body)) == len(report.locations) + 1  # водоёмы и рейтинг
+    for table in tables:
+        assert table.file_name.encode("ascii") not in body  # ссылка стала графикой
+    assert len(_SCENE.findall(body)) == len(report.locations) + len(tables)  # водоёмы и рейтинг
     text = stream_text(data)
     assert "Рейтинг" in text  # заголовок раздела ``md`` напечатан
     assert "Рейтинг: места водоёмов по суткам" not in text  # а подписи вместо графика нет
@@ -542,21 +550,56 @@ def test_rating_image_is_drawn_where_markdown_links_it() -> None:
 
 
 def test_ranking_scene_is_the_one_the_png_gets() -> None:
-    """Сцена мест в PDF — та же, что уходит в ``png``, и ссылка ведёт на неё (ICE-79, P2).
+    """Сцены мест в PDF — те же, что уходят в ``png``, и ссылки ведут на них (ICE-79, P2).
 
-    Вёрстка одна на оба вывода: PDF рисует ровно ту сцену, что собрал
-    :func:`build_ranking_chart`, и достаёт её из ``_charts`` по имени файла.
-    Ссылка ``md`` адресуется зарезервированным ключом ``ranking``, а не
-    ``location_id``: иначе картинка мест искала бы локацию с таким именем.
+    Вёрстка одна на оба вывода: PDF рисует ровно те сцены, что собрал
+    :func:`ranking_tables`, и достаёт их из ``_charts`` по именам файлов. Ссылка ``md``
+    адресуется ключом группы (``ranking-medium``), а не ``location_id``: иначе картинка
+    мест искала бы локацию с таким именем.
     """
     report = _report(places=2)
     scenes = _charts(report)
-    ranking = build_ranking_chart(report)
-    assert ranking is not None
-    assert scenes[RANKING_IMAGE_NAME] == ranking
+    tables = ranking_tables(report)
+    assert tables
+    for table in tables:
+        assert scenes[table.file_name] == table.chart
     images = _images(report, scenes)
-    assert images[RANKING_IMAGE_KEY] == RANKING_IMAGE_NAME
+    for table in tables:
+        assert images[table.key] == table.file_name
     assert set(images.values()) == set(scenes)  # у каждой сцены есть своя ссылка
+
+
+def test_ranking_tables_are_drawn_with_one_scale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Таблицы мест в PDF вписаны одним масштабом: мера у них одна (ICE-120).
+
+    Сцена вписывается в лист по меньшей из сторон, а таблицы одного отчёта одной ширины и
+    разной высоты — строк в группах разное число. Своим масштабом высокая сжалась бы
+    сильнее, и рядом с низкой читалась бы мельче, хотя мера у листов одна. Подписей под
+    таблицей у картинки нет (ICE-121), и лист её стал коротким: на настоящем пределе
+    высоты (:data:`~icewizard.report.pdf.CHART_HEIGHT`) таблицы держит ширина, и своим
+    масштабом они вписались бы точно так же. Поэтому предел здесь уронен — тогда высоту
+    высокой таблицы лист не вмещает, и её собственный масштаб меньше. Общий масштаб виден
+    и по сценам (:func:`_table_scales`), и по готовому файлу.
+    """
+    report = _report(places=5, depths=(4.0, 4.0, 4.0, 4.0, 40.0))
+    tables = ranking_tables(report)
+    assert len(tables) > 1  # глубины разошлись по группам: таблиц в отчёте две
+    scenes = _charts(report)
+    flow = _Flow(subset(load_font(_system_font()), "таблица мест рейтинг группа"))
+    # Предел высоты — ниже высокой таблицы (316 пикселей), но выше низкой (196).
+    monkeypatch.setattr("icewizard.report.pdf.CHART_HEIGHT", 150.0)
+    fits = {table.file_name: flow.fit(table.chart) for table in tables}
+    assert len(set(fits.values())) > 1  # своим масштабом таблицы вписались бы по-разному
+    scales = _table_scales(flow, scenes)
+    shared = min(fits.values())
+    assert set(scales) == set(fits)  # масштаб выдан каждой таблице отчёта
+    assert set(scales.values()) == {shared}  # и он у них один — самый тесный из их
+    # И в готовом файле: блоков с этим масштабом ровно столько, сколько таблиц. Масштаб
+    # написан в потоке с двумя знаками (``_num``), поэтому сверка идёт по этой записи.
+    body = b"\n".join(_unpacked(render_pdf(report)))
+    written = round(shared, 2)
+    drawn = [float(match["scale"]) for match in _SCENE.finditer(body)]
+    assert sum(1 for scale in drawn if abs(scale - written) < 1e-9) == len(tables)
 
 
 def test_streams_are_deflated_and_numbers_are_plain() -> None:

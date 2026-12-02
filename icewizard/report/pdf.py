@@ -18,6 +18,11 @@
   операторами PDF. Подписи графика остаются штриховым шрифтом
   (:mod:`icewizard.report.font`) — картинка в PDF выглядит как ``png``, но её
   можно увеличивать без потери чёткости;
+* **таблицы мест одного отчёта — в одном масштабе** (ICE-120): у них одна ширина и
+  разные высоты (строк в группах разное число), а сцена вписывается в лист по меньшей
+  из сторон. Своим масштабом высокая сжалась бы сильнее, и рядом с низкой читалась бы
+  мельче, хотя мера у листов одна, поэтому масштаб у таблиц общий — самый тесный из их
+  (:func:`_table_scales`);
 * **колонтитул на каждой странице** (ICE-74): момент расчёта, водоём и номер
   страницы, а в подвале — дисклеймер FR-38 и атрибуция источников FR-37: отчёт
   печатают и пересылают постранично, и оговорка должна быть на каждой странице, а
@@ -41,7 +46,7 @@ from . import font as stroke_font
 from .chart import build_chart, chart_name
 from .markdown import render_markdown
 from .model import Report, moment_pair
-from .ranking_chart import RANKING_IMAGE_KEY, RANKING_IMAGE_NAME, build_ranking_chart
+from .ranking_chart import RANKING_IMAGE_PREFIX, ranking_tables
 from .raster import Band, Color, Line, Polygon, Primitive, Rect, Scene, Text
 from .texts import CORRIDOR_NOTE, DISCLAIMER
 from .truetype import EmbeddedFont, load_font, subset
@@ -93,6 +98,7 @@ SUB_INDENT = 6.0
 #: живой картинки (около 1276 × 974) его держит именно высота, поэтому вместе с ростом
 #: инфо-полосы льда растёт и предел: иначе дорожка отняла бы свои пиксели у всех остальных
 #: (ICE-102). 300 пунктов при выросшей на 75 пикселей сцене оставляют тот же масштаб.
+#: Таблицы мест держит он же, но масштаб у них общий (:func:`_table_scales`, ICE-120).
 CHART_HEIGHT = 300.0
 
 #: Знаки колонтитула и подвала: их нет в ``md``, но они есть на странице.
@@ -361,9 +367,19 @@ class _Flow:
         self._page.shapes.append(_rule_ops(self._y, MARGIN_LEFT + width, shade="0.7 G"))
         self._y -= 2.0
 
-    def chart(self, scene: Scene) -> None:
-        """График векторно: та же сцена, что уходит в ``png``, операторами PDF."""
-        scale = min(self._limit() / scene.width, CHART_HEIGHT / scene.height)
+    def fit(self, scene: Scene) -> float:
+        """Масштаб сцены на странице: из ширины набора и предела высоты берётся меньший."""
+        return min(self._limit() / scene.width, CHART_HEIGHT / scene.height)
+
+    def chart(self, scene: Scene, *, scale: float | None = None) -> None:
+        """График векторно: та же сцена, что уходит в ``png``, операторами PDF.
+
+        ``scale`` — готовый масштаб сцены: им вписываются таблицы мест одного отчёта,
+        у которых мера одна (:func:`_table_scales`, ICE-120); ``None`` — сцена
+        вписывается сама (:meth:`fit`), как график водоёма (FR-30).
+        """
+        if scale is None:
+            scale = self.fit(scene)
         height = scene.height * scale
         self.space(CHART_GAP)
         self._need(height)
@@ -450,36 +466,65 @@ def _needed(text: str) -> str:
 
 
 def _images(report: Report, scenes: Mapping[str, Scene]) -> dict[str, str]:
-    """Ссылки на картинки для ``md``: ``location_id`` → имя файла (ICE-73, ICE-79).
+    """Ссылки на картинки для ``md``: ключ → имя файла (ICE-73, ICE-79, ICE-119).
 
     Ссылка ставится только там, где картинка есть: у локации без суток с данными
     пустой оси не рисуют, и ``md`` молчит о графике (P7) — PDF повторяет это как
-    есть. Картинка мест одна на отчёт, поэтому её ссылка адресуется зарезервированным
-    ключом (``ranking``), а не ``location_id``. Имена нужны ещё и затем, чтобы
-    узнать место картинки: картинок в PDF нет, сцена рисуется векторно там, где
-    ``md`` дал ссылку.
+    есть. У таблиц мест своего ``location_id`` нет, поэтому их ссылки адресуются
+    ключами групп (:attr:`~icewizard.report.ranking_chart.RankingTable.key`), а групп
+    столько, сколько таблиц в отчёте. Имена нужны ещё и затем, чтобы узнать место
+    картинки: картинок в PDF нет, сцена рисуется векторно там, где ``md`` дал ссылку.
     """
     images: dict[str, str] = {}
     for item in report.locations:
         name = chart_name(item)
         if name in scenes:
             images[item.location_id] = name
-    if RANKING_IMAGE_NAME in scenes:
-        images[RANKING_IMAGE_KEY] = RANKING_IMAGE_NAME
+    for table in ranking_tables(report):
+        if table.file_name in scenes:
+            images[table.key] = table.file_name
     return images
 
 
 def _charts(report: Report) -> dict[str, Scene]:
-    """Сцены картинок по имени файла: локации без данных и пустая таблица мест — мимо."""
+    """Сцены картинок по имени файла: локации без данных и пустые таблицы мест — мимо.
+
+    Таблиц мест столько, сколько групп с сутками (ICE-119): у каждой своё имя файла и
+    своя сцена, а рисуется она там, где ``md`` дал ссылку на это имя (P2: вёрстка одна
+    на оба вывода — и ``png``, и PDF получают одну и ту же сцену).
+    """
     scenes: dict[str, Scene] = {}
     for item in report.locations:
         chart = build_chart(item, model=report.model)
         if chart is not None:
             scenes[chart_name(item)] = chart
-    ranking = build_ranking_chart(report)
-    if ranking is not None:
-        scenes[RANKING_IMAGE_NAME] = ranking
+    for table in ranking_tables(report):
+        scenes[table.file_name] = table.chart
     return scenes
+
+
+def _table_scales(flow: _Flow, scenes: Mapping[str, Scene]) -> dict[str, float]:
+    """Масштаб таблиц мест: один на все таблицы отчёта, по имени файла каждой (ICE-120).
+
+    Сцена вписывается в лист по меньшей из сторон, а таблицы одного отчёта одной ширины и
+    разной высоты — строк в группах разное число. Своим масштабом каждая сжалась бы
+    по-своему: высокая сильнее, и рядом с ней низкая читалась бы крупнее, хотя лист у них
+    один (ICE-120: мера таблиц общая, и они читаются столбец в столбец). Поэтому масштаб у
+    таблиц один — самый тесный из их. Графики водоёмов вписываются каждый сам: сцены у них
+    разные, и одной меры у них нет (FR-30).
+
+    Имена таблиц узнаются по префиксу (``ranking-<группа>.png``): своего ``location_id`` у
+    таблицы нет, и с именем локации её ключ не совпадает именно из-за префикса (ICE-119).
+    """
+    tables = {
+        name: scene
+        for name, scene in scenes.items()
+        if name.startswith(f"{RANKING_IMAGE_PREFIX}-")
+    }
+    if not tables:
+        return {}
+    shared = min(flow.fit(scene) for scene in tables.values())
+    return dict.fromkeys(tables, shared)
 
 
 def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
@@ -489,7 +534,11 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
     и читается здесь так же просто, как выглядит — заголовки кеглём, таблицы по ``|``,
     графики по ссылке, а вложенный пункт списка — отступом строки. Строка ``###``
     заодно задаёт водоём для колонтитула.
+
+    Масштаб таблиц мест считается до вёрстки (:func:`_table_scales`): он общий у всех
+    таблиц отчёта, и узнать его можно только по всем сценам сразу (ICE-120).
     """
+    scales = _table_scales(flow, scenes)
     table: list[tuple[str, ...]] = []
     for raw in text.splitlines():
         if raw.startswith(_CELL_SEP):
@@ -503,7 +552,7 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
         line = _plain(raw)
         image = _IMAGE.match(line)
         if image:
-            _place_chart(flow, scenes, image["alt"], image["path"])
+            _place_chart(flow, scenes, image["alt"], image["path"], scales)
         elif not line:
             flow.space(BODY_SIZE * 0.5)
         elif line == "---":
@@ -527,18 +576,23 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
         flow.table(table)
 
 
-def _place_chart(flow: _Flow, scenes: Mapping[str, Scene], alt: str, path: str) -> None:
+def _place_chart(
+    flow: _Flow, scenes: Mapping[str, Scene], alt: str, path: str, scales: Mapping[str, float]
+) -> None:
     """График на месте ссылки; сцены нет — остаётся подпись, а не пустое место (P7).
 
     Ссылки приходят из :func:`_images`, а он ставит их только на готовые графики,
     поэтому промах здесь возможен лишь у текста, собранного не нами. Терять в этом
-    случае строку нельзя: подпись честно говорит, что график был обещан.
+    случае строку нельзя: подпись честно говорит, что график был обещан. ``scales`` —
+    готовые масштабы таблиц мест: у них мера одна, и вписываются они одним масштабом
+    (:func:`_table_scales`, ICE-120), а график водоёма — сам (FR-30).
     """
-    scene = scenes.get(Path(path).name)
+    name = Path(path).name
+    scene = scenes.get(name)
     if scene is None:
         flow.caption(alt)
     else:
-        flow.chart(scene)
+        flow.chart(scene, scale=scales.get(name))
 
 
 def _cells(line: str) -> tuple[str, ...]:

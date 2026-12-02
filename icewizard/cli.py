@@ -19,7 +19,8 @@
   консоль Windows (cp866/cp1251) не знает «→», «≥» и «…», и печать отчёта падала бы
   ``UnicodeEncodeError`` вместо вывода (FR-33). У ``md`` рядом с отчётом кладутся
   картинки (ICE-73, ICE-79): графики водоёмов ``img/<имя отчёта>/<location_id>.png``
-  и таблица мест ``img/<имя отчёта>/ranking.png``, ссылки в отчёте
+  и таблицы мест по группам глубины ``img/<имя отчёта>/ranking-<группа>.png`` (ICE-119),
+  ссылки в отчёте
   относительные — отчёт с картинками пересылают одним каталогом.
 * **Коды возврата** (FR-35) — ``0`` успех, ``1`` внутренняя ошибка, ``2`` ошибка
   настроек (конфиг, ключи, невозможный по настройкам прогон), ``3`` данных нет,
@@ -58,12 +59,11 @@ from .providers.base import ProviderError, SeriesError
 from .ranking import local_zone
 from .report import (
     FILE_FORMATS,
-    RANKING_IMAGE_KEY,
-    RANKING_IMAGE_NAME,
     Report,
     chart_name,
     chart_png,
     ranking_png,
+    ranking_tables,
     render,
 )
 from .selfcheck import run_selfcheck
@@ -541,9 +541,10 @@ def _write_images(report: Report, path: Path) -> tuple[str, dict[str, str]]:
     каталогом, а ссылки в ``md`` остаются относительными — они не сломаются у
     чужого читателя (это и есть «легко отчуждаемые» картинки).
     Имя файла — ``<location_id>.png``: латиница без пробелов, чтобы файл
-    открывался где угодно. Картинка мест одна на отчёт и называется постоянным
-    ``ranking.png``; её ссылка адресуется ключом ``ranking``, а не
-    ``location_id``: у неё своего идентификатора нет (ICE-79).
+    открывался где угодно. Таблиц мест столько, сколько групп по средней глубине
+    (ICE-119): каждая называется ``ranking-<группа>.png`` и адресуется ключом группы
+    (:attr:`~icewizard.report.ranking_chart.RankingTable.key`), а не
+    ``location_id`` — своего идентификатора у таблицы нет (ICE-79).
     """
     drawn: list[tuple[str, str, bytes]] = []
     for item in report.locations:
@@ -551,9 +552,8 @@ def _write_images(report: Report, path: Path) -> tuple[str, dict[str, str]]:
         if data is None:
             continue  # у локации нет суток с данными: пустой график не рисуем (P7)
         drawn.append((item.location_id, chart_name(item), data))
-    ranking = ranking_png(report)
-    if ranking is not None:
-        drawn.append((RANKING_IMAGE_KEY, RANKING_IMAGE_NAME, ranking))
+    for table in ranking_tables(report):
+        drawn.append((table.key, table.file_name, ranking_png(table)))
     if not drawn:
         return "", {}
     folder = path.parent / IMAGES_DIR / path.stem

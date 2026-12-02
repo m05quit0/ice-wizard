@@ -66,6 +66,7 @@ __all__ = [
     "moment_pair",
     "moment_text",
     "number_text",
+    "sources_summary",
     "thresholds_line",
 ]
 
@@ -729,28 +730,10 @@ class Report:
     def source_summary(self) -> tuple[str, ...]:
         """Сводка источников прогона (FR-37, ICE-91): одна строка на источник.
 
-        Строка — «имя источника — лицензия и условия» со скобкой точек данных:
-        точку выбирает локация (:attr:`LocationMeta.point`, FR-03), поэтому она
-        идёт списком в конце, а не встаёт в саму подпись источника — иначе имя и
-        лицензию отчёт повторял бы столько раз, сколько водоёмов в прогоне.
-        Порядок — порядок отчёта: рейтинг, затем исключённые (устойчиво, NFR-8).
-
-        Источник без короткой подписи (сторонний провайдер знает только полную
-        атрибуцию) попадает сюда полной: отчёт не молчит об источнике (FR-37).
+        Собирает её :func:`sources_summary` — тем же правилом живёт подвал таблицы мест,
+        но по локациям своей группы (ICE-119): у отчуждённой картинки свои источники.
         """
-        grouped: dict[str, list[str]] = {}
-        for item in self.locations:
-            meta = item.meta
-            text = meta.source_summary or _source_text(meta)
-            if not text:
-                continue
-            points = grouped.setdefault(text, [])
-            if meta.point and meta.point not in points:
-                points.append(meta.point)
-        return tuple(
-            f"{text} (точки данных: {'; '.join(points)})" if points else text
-            for text, points in grouped.items()
-        )
+        return sources_summary(self.locations)
 
     def common_timezone(self) -> str | None:
         """Пояс, общий для всех локаций (FR-32); ``None`` — пояса разные."""
@@ -771,6 +754,36 @@ class Report:
             return None
         days = (end.date() - start.date()).days + 1
         return f"{moment_pair(start)} … {moment_pair(end)} ({days} сут)"
+
+
+def sources_summary(locations: Iterable[LocationReport]) -> tuple[str, ...]:
+    """Сводка источников по локациям: одна строка на источник (FR-37, ICE-91).
+
+    Строка — «имя источника — лицензия и условия» со скобкой точек данных: точку
+    выбирает локация (:attr:`LocationMeta.point`, FR-03), и она идёт списком в конце, а
+    не встаёт в саму подпись источника, — иначе имя и лицензию отчёт повторял бы столько
+    раз, сколько водоёмов в прогоне. Порядок — порядок локаций (устойчиво, NFR-8): у
+    отчёта это порядок отчёта, а у таблицы мест — порядок её группы (ICE-119).
+
+    Источник без короткой подписи (сторонний провайдер знает только полную атрибуцию)
+    попадает сюда полной: о своём источнике молчит только тот, у кого его нет (FR-37).
+    Зовёт функцию не только отчёт, но и таблица мест — каждая со своими локациями
+    (ICE-119): картинку отчуждают отдельно, и чужие источники в её подвале читались бы
+    как её собственные.
+    """
+    grouped: dict[str, list[str]] = {}
+    for item in locations:
+        meta = item.meta
+        text = meta.source_summary or _source_text(meta)
+        if not text:
+            continue
+        points = grouped.setdefault(text, [])
+        if meta.point and meta.point not in points:
+            points.append(meta.point)
+    return tuple(
+        f"{text} (точки данных: {'; '.join(points)})" if points else text
+        for text, points in grouped.items()
+    )
 
 
 # --- Форматирование величин (P1: внутри СИ, см — только в строке) --------------

@@ -74,7 +74,7 @@ from icewizard.report import (
 from icewizard.report.console import day_days, day_labels
 from icewizard.report.csv_out import all_days, columns
 from icewizard.report.markdown import day_table
-from icewizard.report.ranking_chart import RANKING_IMAGE_KEY
+from icewizard.report.ranking_chart import ranking_tables
 from icewizard.snow import SnowParams
 from icewizard.state import StateSeries, integrate
 from icewizard.units import m_to_cm
@@ -1224,22 +1224,27 @@ def test_markdown_links_chart_images() -> None:
 
 
 def test_markdown_rating_is_the_image_of_places() -> None:
-    """«Рейтинг» в ``md`` — картинка мест по суткам, а не таблица (ICE-80, FR-27).
+    """«Рейтинг» в ``md`` — картинки мест по группам глубины, а не таблица (ICE-80, ICE-119).
 
-    Рейтинг в файле печатается один раз — картинкой; таблицы мест рядом с ней нет
-    (её величины остались в карточке локации и у текстовых каналов). Картинка
-    адресуется зарезервированным ключом ``ranking`` (ICE-79): своего
-    ``location_id`` у неё нет, а имя файла постоянное. Картинки нет — раздела нет:
-    пустая таблица сказала бы «мест нет» вместо «данных нет» (P7).
+    Рейтинг в файле печатается один раз — картинками; таблицы мест рядом с ними нет
+    (её величины остались в карточке локации и у текстовых каналов). Таблиц столько,
+    сколько групп по средней глубине: у каждой свой подраздел с именем группы, и
+    ссылка адресуется ключом группы (``ranking-medium``, ICE-79) — у таблицы своего
+    ``location_id`` нет. Картинки нет — нет и подраздела: пустая таблица сказала бы
+    «мест нет» вместо «данных нет» (P7).
     """
     report = _single()
+    tables = ranking_tables(report)
+    assert len(tables) == 1  # у одной локации группа одна
+    table = tables[0]
     stem = f"img/ice-wizard-{report.generated_at.date().isoformat()}"
-    link = f"{stem}/ranking.png"
-    text = render_markdown(report, images={RANKING_IMAGE_KEY: link})
+    link = f"{stem}/{table.file_name}"
+    text = render_markdown(report, images={table.key: link})
     assert "## Рейтинг" in text
-    assert f"![Рейтинг: места водоёмов по суткам]({link})" in text
+    assert f"### {table.heading}" in text
+    assert f"![Рейтинг: места водоёмов по суткам — {table.heading.lower()}]({link})" in text
     assert "Лёд сегодня, см" not in text  # таблицы мест в `md` больше нет
-    # Ключ локации раздел не открывает: у картинки мест свой ключ, а не ``location_id``.
+    # Ключ локации раздел не открывает: у картинки мест ключ группы, а не ``location_id``.
     own = render_markdown(report, images={"senezh": f"{stem}/senezh.png"})
     assert "## Рейтинг" not in own
     assert "## Рейтинг" not in render_markdown(report)

@@ -430,8 +430,10 @@ def test_run_writes_chart_images_next_to_markdown(
 
     Картинки лежат рядом с отчётом подкаталогом, а ссылки в отчёте относительные:
     отчёт с графиками пересылают одним каталогом, и у чужого читателя они
-    открываются (FR-30). Картинок две: график водоёма и таблица мест по суткам —
-    у последней имя постоянное, ``ranking.png`` (своего ``location_id`` у неё нет).
+    открываются (FR-30). Картинок две: график водоёма и таблица мест по суткам — у
+    таблицы имя по её группе глубины (ICE-119): у озера Сенеж из примера конфига
+    глубина 6.5 м, то есть средняя группа, и файл зовётся ``ranking-medium.png``.
+    ``location_id`` у таблицы нет, поэтому её адрес собран из ключа группы (ICE-79).
     """
     config = _write_config(tmp_path)
     target = tmp_path / "reports" / "ice-{date}.md"
@@ -440,14 +442,21 @@ def test_run_writes_chart_images_next_to_markdown(
     folder = written.parent / "img" / written.stem
     assert code == cli.EXIT_OK
     assert written.exists()
-    assert sorted(path.name for path in folder.glob("*.png")) == ["ranking.png", "senezh.png"]
+    assert sorted(path.name for path in folder.glob("*.png")) == [
+        "ranking-medium.png",
+        "senezh.png",
+    ]
     image = folder / "senezh.png"
     assert image.read_bytes().startswith(PNG_SIGNATURE)
     text = written.read_text(encoding="utf-8")
     assert f"![График: Озеро Сенеж](img/{written.stem}/senezh.png)" in text
-    # Рейтинг в `md` — картинка мест: отдельной таблицы рядом с ней нет (ICE-80).
+    # Рейтинг в `md` — картинки мест по группам: отдельной таблицы рядом с ними нет (ICE-80).
     assert "## Рейтинг" in text and "Лёд сегодня, см" not in text
-    assert f"![Рейтинг: места водоёмов по суткам](img/{written.stem}/ranking.png)" in text
+    assert "### Средней глубины (более 5 до 15 м)" in text
+    assert (
+        "![Рейтинг: места водоёмов по суткам — средней глубины (более 5 до 15 м)]"
+        f"(img/{written.stem}/ranking-medium.png)"
+    ) in text
     assert f"картинки: {folder} (2)" in capsys.readouterr().err
 
 

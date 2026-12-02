@@ -1,7 +1,7 @@
-"""Проверки картинки мест: PNG, строки, клетки, ломаная и перенос величин (ICE-79, Q19).
+"""Проверки картинок мест: PNG, строки, клетки, ломаная и перенос величин (ICE-79, Q19).
 
-Картинка мест отвечает на вопрос, которого нет в тексте отчёта: как локации
-меняются местами со временем. Проверяется она теми же двумя способами, что график
+Картинки мест отвечают на вопрос, которого нет в тексте отчёта: как локации
+меняются местами со временем. Проверяются они теми же двумя способами, что график
 водоёма: формат — числами (настоящий ``png``, ``IHDR`` и CRC, повторный рендер байт
 в байт — NFR-8), а вёрстка — сценой примитивов. Вёрстку здесь и можно проверять
 числами: она ничего не считает (P2), а берёт сутки отчёта и порядок локаций.
@@ -14,7 +14,14 @@
 списка имён — рейтинги первой и последней колонок
 (ICE-100). Данные — подставленные: ряд, состояния, ранжирование и
 отчёт собираются теми же функциями, что в конвейере, поэтому картинка получается
-из того же отчёта, что и в прогоне.
+из того же отчёта, что и в прогоне. Подписей под таблицей у картинки нет (ICE-121):
+лист несёт заголовок, подзаголовок и саму таблицу, а высота его кончается полем
+:data:`~icewizard.report.ranking_chart.BOTTOM_PAD`.
+
+Таблиц в отчёте три (ICE-119) — по группам средней глубины водоёма, — поэтому
+проверки берут таблицу своей группы (:func:`_table`), а набор по умолчанию держит все
+локации в одной группе: правила вёрстки проверяются на тех же числах, что и до ICE-119,
+а разбивка и её группы — отдельными проверками.
 """
 
 from __future__ import annotations
@@ -65,18 +72,29 @@ from icewizard.report.palette import (
 )
 from icewizard.report.png import PNG_SIGNATURE, read_png
 from icewizard.report.ranking_chart import (
+    BOTTOM_PAD,
+    DEEP_KEY,
+    DEPTH_GROUP_TITLES,
     HALF_HEIGHT,
     LABEL_GAP,
-    MARGIN_LEFT,
-    MARGIN_RIGHT,
     MAX_DAYS,
-    RANKING_IMAGE_KEY,
-    RANKING_IMAGE_NAME,
+    MEDIUM_KEY,
+    MEDIUM_MAX_M,
+    RANKING_IMAGE_PREFIX,
+    SHALLOW_KEY,
+    SHALLOW_MAX_M,
+    SHEET_MARGIN_SHARE,
+    TABLE_WIDTH_SHARE,
     TITLE,
+    TITLE_GROUP_SEPARATOR,
+    TITLE_SIZE,
+    UNKNOWN_KEY,
     RankingChart,
     RankingRow,
-    build_ranking_chart,
+    RankingTable,
+    depth_group,
     ranking_png,
+    ranking_tables,
 )
 from icewizard.report.raster import WHITE, Line, Rect, Text
 from icewizard.report.texts import CHART_NOTE
@@ -108,6 +126,9 @@ POINT = "станция ВМО 27612"
 SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погоды»"
 #: Сводка источников локации так, как её собирает конвейер: архив и прогноз (ICE-91).
 SOURCE_SUMMARY = f"{SOURCE_SHORT}; {FORECAST_ATTRIBUTION}"
+#: Средняя глубина локаций набора, м (FR-02): все они одной группы, поэтому таблица в
+#: наборе одна, а правила вёрстки проверяются теми же числами, что и до ICE-119.
+DEPTH_M = 6.5
 
 
 @dataclass(frozen=True)
@@ -129,6 +150,11 @@ class _Case:
     hours: int = HOURS
     snow: bool = False
     forecast: bool = True
+    depth_m: float | None = DEPTH_M
+    """Средняя глубина водоёма, м (FR-02): по ней локация попадает в свою таблицу (ICE-119)."""
+
+    point: str = POINT
+    """Точка данных локации (FR-03): подвал таблицы называет точки данных своих локаций."""
 
 
 def _point(index: int, case: _Case) -> HourlyPoint:
@@ -179,15 +205,20 @@ def _location(case: _Case) -> RankingInput:
     )
 
 
-def _meta(item: RankingInput) -> LocationMeta:
-    """Паспорт локации: картинке нужны имя и пояс, отчёту — ещё и сводка источника (FR-32)."""
+def _meta(item: RankingInput, case: _Case) -> LocationMeta:
+    """Паспорт локации: имя, пояс и средняя глубина (FR-02), сводка источника (FR-32).
+
+    Одни и те же поля читают и таблицы мест, и карточка локации: глубина решает, в чью группу
+    попадёт водоём (ICE-119), а сводку источника печатает подвал отчёта.
+    """
     return LocationMeta(
         location_id=item.location_id,
         name=item.name,
         timezone=item.timezone,
         provider_id="rp5",
         provider_type="rp5",
-        point=POINT,
+        point=case.point,
+        depth_m=case.depth_m,
         archive_attribution=ATTRIBUTION,
         forecast_attribution=FORECAST_ATTRIBUTION,
         source_summary=SOURCE_SUMMARY,
@@ -213,9 +244,10 @@ def _report(
     inputs = [_location(case) for case in cases]
     ranking = rank_locations(inputs, params=RankingParams(min_coverage=0.5))
     by_id = {item.location_id: item for item in inputs}
+    cases_by_id = {case.location_id: case for case in cases}
     details = {
         entry.location_id: build_location_report(
-            _meta(by_id[entry.location_id]),
+            _meta(by_id[entry.location_id], cases_by_id[entry.location_id]),
             series=by_id[entry.location_id].series,
             states=by_id[entry.location_id].states,
             entry=entry,
@@ -253,11 +285,19 @@ def _cases() -> tuple[_Case, ...]:
     )
 
 
+def _table(report: Report | None = None) -> RankingTable:
+    """Таблица мест отчёта: её отсутствие — уже ошибка, а не случай проверки (P7).
+
+    У набора по умолчанию таблица одна: все его локации — одной группы глубины.
+    """
+    tables = ranking_tables(_report(_cases()) if report is None else report)
+    assert len(tables) == 1
+    return tables[0]
+
+
 def _chart(report: Report | None = None) -> RankingChart:
-    """Сцена картинки мест: её отсутствие — уже ошибка, а не случай проверки (P7)."""
-    chart = build_ranking_chart(_report(_cases()) if report is None else report)
-    assert chart is not None
-    return chart
+    """Сцена таблицы мест: сцену отдаёт таблица группы, вёрстку она не меняет (ICE-119)."""
+    return _table(report).chart
 
 
 def _row(chart: RankingChart, location_id: str) -> RankingRow:
@@ -311,8 +351,7 @@ def _chunks(data: bytes) -> tuple[bytes, ...]:
 def test_ranking_png_is_real_png() -> None:
     """Картинка — настоящий ``png``: подпись, ``IHDR`` с размером сцены и живые пиксели."""
     chart = _chart()
-    data = ranking_png(_report(_cases()))
-    assert data is not None
+    data = ranking_png(_table())
     assert data.startswith(PNG_SIGNATURE)
     assert _chunks(data)[0] == b"IHDR" and _chunks(data)[-1] == b"IEND"
     assert set(_chunks(data)) <= {b"IHDR", b"tEXt", b"IDAT", b"IEND"}
@@ -326,13 +365,13 @@ def test_ranking_png_is_real_png() -> None:
 
 
 def test_ranking_png_is_deterministic() -> None:
-    """Один вход — один выход: тот же отчёт даёт байт в байт ту же картинку (NFR-8)."""
-    report = _report(_cases())
-    assert ranking_png(report) == ranking_png(report)
+    """Один вход — один выход: та же таблица даёт байт в байт ту же картинку (NFR-8)."""
+    table = _table()
+    assert ranking_png(table) == ranking_png(table)
 
 
-def test_report_without_days_has_no_ranking_png() -> None:
-    """Отчёт без суток картинки не получает: без суток таблица сказала бы «мест нет» (P7)."""
+def test_report_without_days_has_no_ranking_tables() -> None:
+    """Отчёт без суток таблиц не получает: без суток таблица сказала бы «мест нет» (P7)."""
     empty = Report(
         generated_at=GENERATED,
         model="energy",
@@ -340,21 +379,295 @@ def test_report_without_days_has_no_ranking_png() -> None:
         thresholds=RankingThresholds(),
         locations=(),
     )
-    assert build_ranking_chart(empty) is None
-    assert ranking_png(empty) is None
+    assert ranking_tables(empty) == ()
     blank = _report([_Case("senezh", "Озеро Сенеж", hours=0)])
     assert blank.locations and blank.locations[0].daily == ()
-    assert build_ranking_chart(blank) is None
-    assert ranking_png(blank) is None
+    assert ranking_tables(blank) == ()
 
 
-def test_ranking_image_name_and_key_are_reserved() -> None:
-    """Имя файла и ключ ссылки постоянны: картинка одна на отчёт, а не на локацию (ICE-79)."""
-    assert RANKING_IMAGE_NAME == "ranking.png"
-    assert RANKING_IMAGE_KEY == "ranking"
+def test_table_addresses_are_built_from_its_group() -> None:
+    """Имя файла и ключ ссылки собраны из группы: своего ``location_id`` у таблицы нет (ICE-79)."""
+    table = _table()
+    assert table.group == MEDIUM_KEY
+    assert table.key == f"{RANKING_IMAGE_PREFIX}-{MEDIUM_KEY}" == "ranking-medium"
+    assert table.file_name == "ranking-medium.png"
     # Ключ не может совпасть с ``location_id``: тогда ссылка ``md`` увела бы не туда.
-    assert RANKING_IMAGE_KEY == RANKING_IMAGE_NAME.removesuffix(".png")
+    assert table.key == table.file_name.removesuffix(".png")
 
+
+
+# --- Разбивка на таблицы по средней глубине (ICE-119) --------------------------
+
+
+def _groups(report: Report) -> dict[str, RankingTable]:
+    """Таблицы отчёта по ключам групп: по ним видно, кто в какой таблице оказался."""
+    return {table.group: table for table in ranking_tables(report)}
+
+
+def _places_of(table: RankingTable, index: int) -> list[int]:
+    """Места строк таблицы в столбце ``index``: прочерк («места нет») в список не идёт (P7)."""
+    places = (row.place[index] for row in table.chart.rows)
+    return [place for place in places if place is not None]
+
+
+def _mixed_depth_report() -> Report:
+    """Отчёт из четырёх водоёмов: по одному мелкому и глубокому, два средних (ICE-119)."""
+    return _report(
+        (
+            _Case("melkoe", "Озеро Мелкое", temp_c=-8.0, h_ice_m=0.14, depth_m=4.0),
+            _Case("srednee", "Озеро Среднее", temp_c=-15.0, h_ice_m=0.10, depth_m=6.0),
+            _Case("krupnoe", "Озеро Крупное", temp_c=-9.0, h_ice_m=0.11, depth_m=15.0),
+            _Case("glubokoe", "Озеро Глубокое", temp_c=-7.0, h_ice_m=0.13, depth_m=40.0),
+        )
+    )
+
+
+def test_depth_group_boundaries_are_five_and_fifteen() -> None:
+    """Границы групп — 5 и 15 м: 5 м ещё неглубокое, а 15 м ещё среднее (ICE-119).
+
+    Водоём без глубины в паспорте не угадывается в чужую группу: у него своя, и она честно
+    названа (P7) — в прогоне такого не бывает (`locations[].depth_m` обязателен, 1.6).
+    """
+    assert depth_group(0.0) == depth_group(SHALLOW_MAX_M) == SHALLOW_KEY
+    assert depth_group(SHALLOW_MAX_M + 0.1) == depth_group(MEDIUM_MAX_M) == MEDIUM_KEY
+    assert depth_group(MEDIUM_MAX_M + 0.1) == DEEP_KEY
+    assert depth_group(None) == UNKNOWN_KEY
+    assert set(DEPTH_GROUP_TITLES) == {SHALLOW_KEY, MEDIUM_KEY, DEEP_KEY, UNKNOWN_KEY}
+
+
+def test_tables_are_split_by_mean_depth() -> None:
+    """Таблица мест рисуется на каждую группу глубины, и место в ней своё (ICE-119).
+
+    Место в клетке считается по величинам этих суток, а величины — у локаций своей
+    группы: таблица из двух строк знает места 1 и 2, а не 2 и 3. Порядок таблиц — от
+    мелких к глубоким: так их и читают, от мели к глубине.
+    """
+    report = _mixed_depth_report()
+    assert [table.group for table in ranking_tables(report)] == [SHALLOW_KEY, MEDIUM_KEY, DEEP_KEY]
+    groups = _groups(report)
+    assert [row.name for row in groups[SHALLOW_KEY].chart.rows] == ["Озеро Мелкое"]
+    assert {row.name for row in groups[MEDIUM_KEY].chart.rows} == {
+        "Озеро Среднее",
+        "Озеро Крупное",
+    }
+    assert [row.name for row in groups[DEEP_KEY].chart.rows] == ["Озеро Глубокое"]
+    medium = groups[MEDIUM_KEY]
+    assert sorted(_places_of(medium, medium.chart.start_index)) == [1, 2]
+    for group in (SHALLOW_KEY, DEEP_KEY):
+        assert _places_of(groups[group], groups[group].chart.start_index) == [1]
+
+
+
+
+def test_tables_share_the_same_day_axis_and_sheet() -> None:
+    """Ось суток и мера листа у всех таблиц одни: столбцы стоят столбец в столбец (ICE-94, ICE-120).
+
+    Колонка имён, столбцы суток и поля у таблиц общие: мера листа одна на отчёт
+    (:func:`_layout`), иначе таблицы одного прогона вышли бы разного роста при одном
+    шрифте — в ``md`` рядом, а в ``pdf`` с разным масштабом вписывания в лист.
+    """
+    charts = [table.chart for table in ranking_tables(_mixed_depth_report())]
+    assert len(charts) > 1
+    first = charts[0]
+    for chart in charts:
+        assert chart.days == first.days
+        assert chart.x_right - chart.x_left == first.x_right - first.x_left
+        assert chart.width == first.width
+        assert chart.day_width == first.day_width
+        assert chart.x_left == first.x_left
+        assert chart.margin == pytest.approx(first.margin)
+
+
+def test_table_takes_eighty_percent_of_the_sheet() -> None:
+    """Таблица с колонками имён занимает 80% ширины листа, поля — по десятой части (ICE-120).
+
+    Считается по одной таблице отчёта: у набора по умолчанию она одна, поэтому имена
+    таблицы и есть самые длинные имена отчёта — оба края блока доходят до своих полей.
+    """
+    chart = _chart()
+    # Лист — целые пиксели, поэтому 80% и поле сходятся с долями ширины в пределах
+    # полупикселя: таблица занимает ровно 80%, а остаток делится полями поровну.
+    assert chart.table_width == pytest.approx(chart.width * TABLE_WIDTH_SHARE, abs=0.5)
+    assert chart.margin == pytest.approx(chart.width * SHEET_MARGIN_SHARE, abs=0.5)
+    assert chart.width - chart.table_width == pytest.approx(2 * chart.margin)
+    right_width = max(font.text_width(text) for text in chart.right_labels)
+    left_width = max(
+        font.text_width(prim.text)
+        for prim in chart.primitives
+        if isinstance(prim, Text) and prim.align == "right"
+    )
+    # Блок начинается колонкой имён и кончается списком имён: левое имя — у левого поля,
+    # правое — у правого, а столбцы суток стоят между ними.
+    assert chart.x_left - LABEL_GAP - left_width == pytest.approx(chart.margin)
+    assert chart.right_labels_x + right_width == pytest.approx(chart.width - chart.margin)
+
+
+def test_sheet_is_measured_by_the_longest_name_of_the_report() -> None:
+    """Лист у таблиц один и меряется по самому длинному имени всего отчёта (ICE-120).
+
+    Своя колонка имён у каждой таблицы сдвинула бы её столбцы суток: таблицы одного
+    прогона читают столбец в столбец (ICE-94), поэтому колонка у них общая — по самому
+    длинному имени отчёта, а короткие имена группы просто не доходят до её края.
+    """
+    report = _report(
+        (
+            _Case("melkoe", "Озеро Мелкое", depth_m=4.0),
+            _Case("glubokoe", "Озеро Очень Длинное Название Глубокое", depth_m=40.0),
+        )
+    )
+    tables = ranking_tables(report)
+    assert [table.group for table in tables] == [SHALLOW_KEY, DEEP_KEY]
+    short, long = tables  # порядок таблиц — от мелких к глубоким: короткое имя, длинное
+    assert long.chart.width == short.chart.width
+    assert long.chart.x_left == short.chart.x_left
+    assert long.chart.margin == pytest.approx(short.chart.margin)
+
+    def left_width(table: RankingTable) -> float:
+        """Ширина самого длинного имени таблицы: по нему и видно, занят ли край блока."""
+        return max(
+            font.text_width(prim.text)
+            for prim in table.chart.primitives
+            if isinstance(prim, Text) and prim.align == "right"
+        )
+
+    assert left_width(long) > left_width(short)
+    assert long.chart.left_labels_x - left_width(long) == pytest.approx(long.chart.margin)
+    # Короткое имя до края колонки не доходит, но таблица стоит тем же листом: лист
+    # меряется по всему отчёту, а не по своей группе.
+    assert short.chart.left_labels_x - left_width(short) > short.chart.margin
+
+
+def test_signature_lines_fit_the_table_block() -> None:
+    """Подзаголовок стоит блоком таблицы и длиннее его не бывает (ICE-120).
+
+    Подпись листа начинается тем же полем, что и колонка имён, и переносится по ширине
+    таблицы: строка, уехавшая за блок, читалась бы как поле листа, а не как подпись.
+    Строк этих три (окно, модель, списки), и все они — над таблицей: подписей под ней
+    у картинки нет (ICE-121).
+    """
+    chart = _chart()
+    lines = chart.subtitle
+    assert lines
+    assert all(font.text_width(line) <= chart.table_width for line in lines)
+    xs = {
+        prim.x
+        for prim in chart.primitives
+        if isinstance(prim, Text) and prim.text in set(lines)
+    }
+    assert xs
+    for x in xs:
+        assert x == pytest.approx(chart.margin)
+
+
+def test_title_fits_the_table_block() -> None:
+    """Заголовок картинки уложен в блок: имя и группа читаются целиком (ICE-120).
+
+    Заголовок набран кеглем :data:`TITLE_SIZE`, и имя группы (ICE-119) удлинило его вдвое:
+    в одну строку блока он не входит, а до ICE-120 ещё и обрезался краем листа — каждая
+    таблица на своём слове. Теперь группа стоит своей строкой, и обе строки кончаются до
+    правого края блока (P7: картинка называет себя сама, и обрезанное имя не назвало бы).
+    """
+    chart = _chart()
+    assert len(chart.title_lines) > 1  # имя картинки вместе с группой в строку не влезает
+    assert chart.title_lines[0] == TITLE
+    for line in chart.title_lines:
+        assert font.missing_chars(line) == ()
+        assert font.text_width(line, TITLE_SIZE) <= chart.table_width
+    drawn = tuple(
+        prim.text
+        for prim in chart.primitives
+        if isinstance(prim, Text) and prim.size == TITLE_SIZE
+    )
+    assert drawn == chart.title_lines
+    # Строки заголовка стоят друг под другом с шагом кегля, а подзаголовок — ниже них.
+    tops = [
+        prim.y
+        for prim in chart.primitives
+        if isinstance(prim, Text) and prim.size == TITLE_SIZE
+    ]
+    assert tops == sorted(tops)
+    assert len(set(tops)) == len(chart.title_lines)
+
+
+def test_report_cards_keep_places_across_groups() -> None:
+    """Карточки отчёта места не делят: сквозной рейтинг остаётся сквозным (ICE-119).
+
+    Внутригрупповые места — только у картинок. Консоль, карточки локаций, ``csv`` и
+    ``json`` держат рейтинг всего прогона (FR-26): иначе один и тот же водоём носил бы
+    два разных места в одном отчёте, а место в карточке не совпало бы с местом в шапке.
+    """
+    report = _mixed_depth_report()
+    assert [item.rank_text for item in report.locations] == ["1", "2", "3", "4"]
+    places = sorted(
+        place
+        for table in ranking_tables(report)
+        for place in _places_of(table, table.chart.start_index)
+    )
+    assert places == [1, 1, 1, 2]  # первый есть в каждой таблице, второго — только один
+
+
+def test_table_names_its_group_in_heading_and_picture() -> None:
+    """Группа названа и в подписи раздела, и в заголовке картинки: картинку шлют отдельно (P1)."""
+    for table in ranking_tables(_mixed_depth_report()):
+        assert table.heading == DEPTH_GROUP_TITLES[table.group]
+        # Заголовок назван одной строкой и нарисован строками блока (ICE-120): имя картинки
+        # с группой в одну строку не влезает, поэтому группа стоит своей строкой.
+        assert table.chart.title == f"{TITLE}{TITLE_GROUP_SEPARATOR}{table.heading.upper()}"
+        assert table.heading.upper() in " ".join(table.chart.title_lines)
+        assert TITLE in table.chart.title_lines
+
+
+def test_table_without_depth_is_honestly_named() -> None:
+    """Паспорт без средней глубины не угадывается: таблица зовётся «Глубина не задана» (P7)."""
+    report = _report(
+        (
+            _Case("senezh", "Озеро Сенеж", depth_m=None),
+            _Case("melkoe", "Озеро Мелкое", temp_c=-15.0, h_ice_m=0.10, depth_m=4.0),
+        )
+    )
+    groups = _groups(report)
+    assert sorted(groups) == sorted([SHALLOW_KEY, UNKNOWN_KEY])
+    assert [row.name for row in groups[UNKNOWN_KEY].chart.rows] == ["Озеро Сенеж"]
+
+
+def test_group_without_days_has_no_table() -> None:
+    """Группа без суток таблицы не получает: места без величин не рисуют (P7).
+
+    У глубокого водоёма суток нет вовсе, поэтому таблица его группы не рисуется:
+    пустая сказала бы «мест нет», хотя места есть — просто не в этой группе.
+    """
+    report = _report(
+        (
+            _Case("melkoe", "Озеро Мелкое", depth_m=4.0),
+            _Case("glubokoe", "Озеро Глубокое", depth_m=40.0, hours=0),
+        )
+    )
+    assert [table.group for table in ranking_tables(report)] == [SHALLOW_KEY]
+
+
+def test_table_carries_nothing_under_it() -> None:
+    """Под таблицей у картинки ничего нет: пояснения сняты ради высоты листа (ICE-121).
+
+    Владелец: «Убери текстовые пояснения снизу на картинках под таблицами рейтинга.
+    Пояснения не нужны, хочется добиться визуальной компактности прогнозов». До ICE-121
+    под таблицей стоял подвал: что значит строка, клетка и ломаная, расшифровка заливки
+    и ступени выходного, сводка источников своей группы и оговорка :data:`CHART_NOTE`.
+    Теперь лист кончается полем :data:`BOTTOM_PAD` ниже последней строки, а оговорку и
+    источники печатает отчёт (FR-37, FR-38): картинка отвечает за места по суткам, и
+    ничего лишнего на ней не стоит. Что на листе осталось — это заголовок картинки с
+    именем группы, подзаголовок (окно, модель, момент расчёта, число локаций) и таблица.
+    """
+    chart = _chart()
+    under = [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Text) and prim.y > chart.rows_bottom
+    ]
+    assert under == []  # ниже последней строки не нарисовано ни строки текста
+    assert chart.height - chart.rows_bottom == pytest.approx(BOTTOM_PAD)
+    words = " ".join(chart.labels)
+    assert "ИСТОЧНИК" not in words
+    assert CHART_NOTE not in words
 
 
 # --- Вёрстка: строки, клетки, ломаная и перенос (ICE-79, Q19) ------------------
@@ -705,15 +1018,17 @@ def test_header_names_days_and_marks_the_run() -> None:
 
 
 
-# --- Ось, списки имён, подвал и шрифт (FR-27, FR-37, FR-38, NFR-9) -------------
+# --- Ось, списки имён, подписи картинки и шрифт (FR-27, FR-37, FR-38, NFR-9) ---
 
 
-def test_long_window_is_thinned_and_the_footer_says_so() -> None:
-    """Длинное окно показывает не все сутки — и об этом сказано в шапке и подвале (FR-27).
+def test_long_window_is_thinned_and_the_subtitle_says_so() -> None:
+    """Длинное окно показывает не все сутки — и об этом сказано подзаголовком (FR-27).
 
     Лента за сезон не читается: столбцы пришлись бы уже чисел. Поэтому ось
     прорежена, но число суток окна и число показанных столбцов названы оба — иначе
-    читатель решил бы, что суток в окне было меньше (P7).
+    читатель решил бы, что суток в окне было меньше (P7). Говорит об этом один
+    подзаголовок (ICE-121): подвала, где та же оговорка стояла второй раз, у картинки
+    больше нет.
     """
     report = _report(
         [_Case("senezh", "Озеро Сенеж", hours=24 * 45)],
@@ -734,17 +1049,13 @@ def test_long_window_is_thinned_and_the_footer_says_so() -> None:
     subtitle = " ".join(chart.subtitle)
     assert f"СУТОК: {len(whole)}" in subtitle
     assert f"ПОКАЗАНО СТОЛБЦОВ: {len(chart.days)}" in subtitle
-    footer = " ".join(chart.footer)
-    assert "НЕ ПОДРЯД" in footer
-    assert f"ПОКАЗАНО {len(chart.days)} СТОЛБЦОВ ИЗ {len(whole)}" in footer
 
 
 def test_short_window_shows_every_day_without_a_note() -> None:
-    """Короткое окно показывает все сутки: ни о прореживании, ни о столбцах не говорят (P7)."""
+    """Короткое окно показывает все сутки: о прореживании и столбцах молчат (P7)."""
     chart = _chart()
     assert len(chart.days) == len(_item(_report(_cases()), "senezh").daily) == 7
     assert "ПОКАЗАНО СТОЛБЦОВ" not in " ".join(chart.subtitle)
-    assert "НЕ ПОДРЯД" not in " ".join(chart.footer)
 
 
 def test_history_run_has_no_today_column_or_seam() -> None:
@@ -1002,15 +1313,15 @@ def test_forecast_part_of_the_window_is_not_shaded() -> None:
     До ICE-104 прогнозная часть подсвечивалась подложкой :data:`FORECAST_BAND`, и подвал
     объяснял её. Владелец подсветку отменил: цвет клетки отвечает за пригодность суток, и
     второй смысл того же тона читался бы как продолжение — «розовая клетка в прогнозе
-    значит что-то другое». О прогнозе говорит пунктир суток расчёта (FR-30), и подвал о
-    подсветке молчит — тем более в прогоне за прошлое, где объяснять нечего (P7).
+    значит что-то другое». О прогнозе говорит пунктир суток расчёта (FR-30), а подложки
+    :data:`FORECAST_BAND` на листе нет ни в прогнозном прогоне, ни в прогоне за прошлое,
+    где объяснять нечего (P7).
     """
     chart = _chart()
     assert chart.today_index is not None  # прогноз назван — пунктиром, и только им
     assert not _shades(chart)
     history = _chart(_report([_Case("senezh", "Озеро Сенеж", forecast=False)]))
     assert not _shades(history)
-    assert "ПОДСВЕТКА" not in " ".join(history.footer)
 
 
 def test_suitability_needs_both_the_ice_and_the_snow_of_the_day() -> None:
@@ -1042,61 +1353,23 @@ def test_suitability_needs_both_the_ice_and_the_snow_of_the_day() -> None:
 
 
 
-def test_footer_explains_marks_and_names_sources() -> None:
-    """Подвал объясняет строку, клетку и ломаную, источники сводкой и оговорку (FR-37, FR-38).
+def test_title_names_the_table_and_the_group() -> None:
+    """Свою таблицу картинка называет сама: имя и группу читают по листу (P1, ICE-119).
 
-    Картинку пересылают отдельно от отчёта: без подвала перенесённое число читалось
-    бы как замер этих суток, а расчёт — как измерение безымянного источника. Потому
-    оговорка :data:`CHART_NOTE` и сводка источников стоят на самой картинке, а
-    источники называются сводкой отчёта (ICE-91): мест на картинке сразу все, и
-    лицензия, повторённая у каждого водоёма, заняла бы подвал целиком. Чья клетка в
-    строке, подвал тоже называет (ICE-99): подписи называют места крайних колонок, а
-    не строку, и без этой строки числа строки читались бы как числа её имени. Прочерк
-    объяснён: в наборе проверки есть локация без места в первой колонке (ICE-100).
-    Заливка клетки названа по своему правилу (ICE-104): цвет клетки читают как
-    пригодность суток, и без расшифровки он говорил бы «голубое / розовое» вместо
-    «можно / нельзя». Ступень выходного названа там же (ICE-105): глубина того же тона —
-    третий видимый ответ клетки, и без слова её читали бы как «почти нельзя».
+    Подписи под таблицей у картинки нет (ICE-121), поэтому единственное, что говорит о её
+    предмете, — заголовок: он называет и места по суткам, и группу средней глубины, места
+    внутри которой посчитаны. Прочерк, заливка и перенесённое число расшифровки на листе
+    не имеют: владелец снял пояснения ради высоты картинки.
     """
     chart = _chart()
-    footer = " ".join(chart.footer)
-    assert "СТРОКА — МЕСТО ЭТИХ СУТОК" in footer
-    assert "ВЕЛИЧИНЫ ЛОКАЦИИ, ЗАНЯВШЕЙ ЭТО МЕСТО" in footer
-    assert "ИМЕНА СЛЕВА И СПРАВА — РЕЙТИНГИ ПЕРВОЙ И ПОСЛЕДНЕЙ КОЛОНОК" in footer
-    assert "В СУББОТУ И ВОСКРЕСЕНЬЕ ТОТ ЖЕ ТОН ГЛУБЖЕ" in footer
-    assert "ПРОЧЕРК ПЕРЕД ИМЕНЕМ" in footer
-    assert "КЛЕТКА: СВЕРХУ — СНЕГ, СМ; СНИЗУ — ЛЁД, СМ" in footer
-    assert "ПЕРЕНЕСЕНА С ПРЕДЫДУЩИХ СУТОК (Q19)" in footer
-    assert "ЛОМАНАЯ — МЕСТО ЛОКАЦИИ ПО СУТКАМ" in footer
-    assert "ПУНКТИР — СУТКИ СОСТАВЛЕНИЯ ПРОГНОЗА" in footer
-    assert "ЗАЛИВКА КЛЕТКИ — ПРИГОДНОСТЬ ЭТИХ СУТОК" in footer
-    assert "ГОЛУБАЯ — ЛЁД НЕ ТОНЬШЕ ПОРОГА ЛОКАЦИИ И СНЕГ НЕ ГЛУБЖЕ ЕЁ ОТСЕЧКИ" in footer
-    assert "РОЗОВАЯ — ИНАЧЕ" in footer
-    assert FORECAST_ATTRIBUTION in footer  # второй источник окна назван
-    assert f"(точки данных: {POINT})" in footer  # точка данных прогона — при источнике
-    assert ATTRIBUTION not in footer  # полной подписи с точкой внутри подписи нет
-    assert CHART_NOTE in footer
-    assert chart.sources and chart.sources[0].startswith(f"ИСТОЧНИК: {SOURCE_SHORT}")
-    assert chart.title == TITLE
+    assert chart.title == f"{TITLE} — {DEPTH_GROUP_TITLES[MEDIUM_KEY].upper()}"
     assert any("Озеро Сенеж" in label for label in chart.labels)
-
-
-def test_footer_is_silent_about_the_dash_when_there_is_none() -> None:
-    """О прочерке подвал молчит, пока прочерка нет: объяснять небывшее незачем (P7).
-
-    Прочерк стоит у строки, которой в первой колонке места не нашлось (данных за эти
-    сутки не было). В наборе из одной локации с полным рядом прочерка нет, и подвал
-    о нём не говорит: иначе читатель искал бы на картинке знак, которого там нет.
-    """
-    chart = _chart(_report([_Case("senezh", "Озеро Сенеж")]))
-    assert all(row.place[chart.start_index] is not None for row in chart.rows)
-    assert "ПРОЧЕРК" not in " ".join(chart.footer)
 
 
 def test_all_labels_are_covered_by_the_stroke_font() -> None:
     """Все подписи картинки есть в штриховом шрифте: рамки вместо буквы не будет (NFR-9)."""
     chart = _chart()
-    labels = (*chart.labels, *chart.subtitle, *chart.footer, chart.title)
+    labels = (*chart.labels, *chart.subtitle, chart.title)
     names = {row.name for row in chart.rows}
     assert names <= set(chart.labels)  # в подписях стоят имена, а не «N. имя» (ICE-100)
     assert font.missing_chars(" ".join(labels)) == ()
@@ -1118,19 +1391,23 @@ def test_summary_helpers_agree_with_the_scene() -> None:
     # Оба списка прижаты к таблице одним и тем же просветом (ICE-100).
     assert chart.left_labels_x == pytest.approx(chart.x_left - LABEL_GAP)
     assert chart.right_labels_x == pytest.approx(chart.x_right + LABEL_GAP)
-    # Ширина листа — таблица, просвет, самая длинная подпись справа и поле; самое
-    # длинное имя справа кончается ровно у правого поля листа, а самое длинное слева
-    # начинается у левого: колонки посчитаны по ним (ICE-100).
+    # Мера листа — таблица с колонками имён (ICE-120): самое длинное имя справа
+    # кончается ровно у правого поля листа, а самое длинное слева начинается у левого,
+    # и таблица занимает 80% ширины листа.
     right_width = max(font.text_width(text) for text in chart.right_labels)
     assert right_width > 0
-    assert chart.width == int(round(chart.x_right + LABEL_GAP + right_width + MARGIN_RIGHT))
-    assert chart.right_labels_x + right_width == pytest.approx(chart.width - MARGIN_RIGHT)
+    assert chart.right_labels_x + right_width == pytest.approx(chart.width - chart.margin)
     left_width = max(
         font.text_width(prim.text)
         for prim in chart.primitives
         if isinstance(prim, Text) and prim.align == "right"
     )
-    assert chart.left_labels_x - left_width == pytest.approx(MARGIN_LEFT)
+    assert chart.left_labels_x - left_width == pytest.approx(chart.margin)
+    # Лист — целые пиксели: 80% и поле сходятся с долями ширины в пределах полупикселя,
+    # а остаток ширины делится полями поровну.
+    assert chart.table_width == pytest.approx(chart.width * TABLE_WIDTH_SHARE, abs=0.5)
+    assert chart.margin == pytest.approx(chart.width * SHEET_MARGIN_SHARE, abs=0.5)
+    assert chart.width - chart.table_width == pytest.approx(2 * chart.margin)
     assert chart.background == WHITE
     # Строки идут по местам первой колонки: без места — в конец, и таких строк в
     # наборе проверки одна (ICE-100).
