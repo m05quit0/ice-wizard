@@ -51,8 +51,7 @@ snow:
                                  # мёрзнет первой (1.8.E п.9); false — прежнее поведение
   slush_density_kg_m3: 450.0     # [!] плотность пропитанного водой слоя (1.8.E п.9, Q20)
   rain_snow_threshold_c: 0.5     # выше этой температуры осадки без типа считаем дождём (FR-20)
-  max_depth_m: 0.05              # отсечка: снег глубже 5 см даёт snow_blocked (FR-23)
-  cutoff: exclude                # exclude (вне рейтинга) | flag (только пометка)
+  max_depth_m: 0.05              # отсечка: снег глубже 5 см помечается snow_blocked (FR-23)
   storm_fresh_kg_m2: 5.0         # [!] снегопад: сколько свежего снега за окно
                                  # storm_window_h топит тонкий лёд (1.8.E п.9, ICE-103)
   storm_window_h: 24.0           # окно, за которое складывается свежий снег снегопада, ч
@@ -72,11 +71,6 @@ data:
   cache_dir: data/cache
   request_timeout_s: 30
   retries: 3
-
-ranking:
-  # целевого дня здесь нет: ранжирование смотрит на полдень ближайших суток от момента прогона (FR-24)
-  exclude_thawing: false
-  exclude_above_zero: false
 
 safety:
   min_ice_m: 0.07

@@ -68,7 +68,6 @@ __all__ = [
     "DEFAULT_STORM_FRESH_KG_M2",
     "DEFAULT_STORM_WINDOW_H",
     "FLOODING_LOAD_KG_M2_PER_M",
-    "SNOW_CUTOFFS",
     "SNOW_DENSITY_REFERENCE_KG_M3",
     "SNOW_MISMATCH_FACTOR",
     "SNOW_MISMATCH_FLOOR_M",
@@ -93,9 +92,6 @@ DEFAULT_RAIN_SNOW_THRESHOLD_C: float = 0.5
 
 DEFAULT_MAX_DEPTH_M: float = 0.05
 """Отсечка по глубине снега: глубже — ``snow_blocked``, м (FR-23)."""
-
-#: Поведение при снеге глубже отсечки (1.8.E): исключать локацию из рейтинга или только помечать.
-SNOW_CUTOFFS: frozenset[str] = frozenset({"exclude", "flag"})
 
 SNOW_DENSITY_REFERENCE_KG_M3: float = 300.0
 """Плотность, при которой ``k_snow`` равен опорному значению, кг/м³ (1.8.E п.3)."""
@@ -212,7 +208,6 @@ class SnowParams:
     """
 
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
-    cutoff: str = "exclude"
     storm_fresh_kg_m2: float = DEFAULT_STORM_FRESH_KG_M2
     """Порог сильного снегопада: сколько свежего снега за окно топит тонкий лёд, кг/м²."""
 

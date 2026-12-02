@@ -1,9 +1,8 @@
-"""Ранжирование водоёмов по пригодности (1.4.E, FR-24…FR-27).
+"""Ранжирование водоёмов по толщине льда и пометки о пригодности (1.4.E, FR-24…FR-27).
 
 Модуль — шаг конвейера 1.8.F перед отчётом: он не ходит в сеть и не читает файлы
 (P2), а принимает уже посчитанные ряды (часовые данные и состояния льда) вместе с
-параметрами разделов ``ranking``, ``data`` и ``snow``. Порядок работы задан
-FR-24…FR-26:
+параметрами разделов ``data`` и ``snow``. Порядок работы задан FR-24…FR-26:
 
 1. **Целевой момент** (FR-24): **полдень** ближайших суток по часам локации
    (:data:`TARGET_NOON_HOUR`) — время, к которому владелец выезжает на лёд. Сутки
@@ -14,10 +13,12 @@ FR-24…FR-26:
    архива и прогноза бывает раньше (ряд собран из нескольких источников), и цель,
    отсчитанная от стыка, попадала бы в сутки, которых прогноз не касается. Толщина
    берётся в найденный час.
-2. **Жёсткие фильтры** (FR-25): лёд ниже порога, ``snow_blocked`` (FR-23),
-   недостаточное покрытие данными, активное таяние за последние сутки, оттепель в
-   целевом окне. Локация не попадает в рейтинг, но остаётся в отчёте вместе с
-   причиной (:attr:`RankingEntry.exclusions`) — молча она не исчезает.
+2. **Пометки о пригодности** (FR-25, FR-39): лёд ниже порога, ``no_ice`` (льда
+   нет), ``snow_blocked`` (FR-23), активное таяние за последние сутки, оттепель в
+   целевом окне. Пометка не отнимает место: локация остаётся в рейтинге и в
+   отчёте (:attr:`RankingEntry.warnings`). Из рейтинга уводит только то, по чему
+   считать нечего, — ряда нет вовсе или покрытие ниже ``data.min_coverage``
+   (:attr:`RankingEntry.exclusions`, раздел «НЕТ ДАННЫХ» 1.10).
 3. **Сортировка** (FR-26): толщина льда по убыванию, тай-брейкеры — меньше масса
    снега, меньше ATDD в окне, больше морозных часов, меньше риск-флагов
    ``hazards``, затем ``location_id`` (устойчивый порядок при полном равенстве).
@@ -28,6 +29,12 @@ ATDD, морозные и тёплые часы, и на нём же прове�
 целевом окне»). Если начало прогноза не задано, окном считается весь ряд.
 «Последние сутки» для FR-25 — это 24 часа, заканчивающиеся целевым часом
 (:data:`THAWING_WINDOW_HOURS`): при более коротком ряде берётся весь ряд.
+
+**Пригодность к целевому моменту — не приговор водоёму.** Пусть завтра кататься
+нельзя: через несколько дней лёд нарастит толщину, и тот же водоём станет годен, —
+а проект ведёт обзор широкого набора водоёмов, разнесённых в пространстве и во
+времени. Поэтому непригодность читается пометкой, а не пропажей из рейтинга; с
+неё же видно, кому лёд ещё не встал, а кто уже ушёл под воду.
 
 Сутки разбивки (:attr:`RankingEntry.h_ice_daily_m`) и сами целевые сутки —
 календарные в поясе локации (:func:`local_zone`), а не UTC: сутки у водоёма
@@ -43,7 +50,7 @@ from enum import Enum
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .providers.base import HourlyPoint, HourlySeries, hour_key
-from .snow import DEFAULT_MAX_DEPTH_M, SNOW_CUTOFFS
+from .snow import DEFAULT_MAX_DEPTH_M
 from .state import StatePoint, StateSeries
 from .units import SECONDS_PER_HOUR, atdd_k_s, k_s_to_c_day, m_to_cm, m_to_mm
 
@@ -51,19 +58,16 @@ __all__ = [
     "DEFAULT_COMFORTABLE_ICE_M",
     "DEFAULT_MIN_COVERAGE",
     "DEFAULT_MIN_ICE_M",
-    "DEFAULT_SNOW_CUTOFF",
     "EXCLUSION_COVERAGE_LOW",
-    "EXCLUSION_ICE_BELOW_MIN",
     "EXCLUSION_NO_DATA",
-    "EXCLUSION_NO_ICE",
-    "EXCLUSION_THAWING_NOW",
-    "EXCLUSION_THAW_IN_FORECAST",
-    "SNOW_BLOCKED",
     "TARGET_NIGHT_HOURS",
     "TARGET_NOON_HOUR",
     "THAWING_WINDOW_HOURS",
     "WARNING_ICE_BELOW_COMFORTABLE",
+    "WARNING_ICE_BELOW_MIN",
     "WARNING_MELT_24H",
+    "WARNING_NO_ICE",
+    "WARNING_SNOW_BLOCKED",
     "WARNING_THAW_IN_FORECAST",
     "Ranking",
     "RankingEntry",
@@ -102,43 +106,37 @@ DEFAULT_COMFORTABLE_ICE_M = 0.10
 #: Минимальная доля заполненных часов ряда ``data.min_coverage`` (FR-25).
 DEFAULT_MIN_COVERAGE = 0.9
 
-#: Поведение при снеге глубже отсечки ``snow.cutoff`` по умолчанию: вне рейтинга (FR-23).
-DEFAULT_SNOW_CUTOFF = "exclude"
 
-
-# --- Коды причин и предупреждений (FR-25, FR-27, FR-39) -----------------------
+# --- Коды причин и пометок (FR-25, FR-27, FR-39) -------------------------------
 # Коды машинные: отчёт и CLI сопоставляют их с расшифровкой, тесты — с поведением,
 # а текст готовится здесь, чтобы формулировка была одна на весь продукт.
+# Причины (``EXCLUSION_*``) уводят локацию из рейтинга: место по толщине ей не
+# поставить. Пометки (``WARNING_*``) идут рядом с величинами и место не отнимают:
+# непригодность к целевому моменту временна, а обзор ведётся по всему набору.
 
-#: Данных за период нет — считать нечего.
+#: Данных за период нет — считать нечего: ни целевого часа, ни толщины.
 EXCLUSION_NO_DATA = "no_data"
 
-#: Льда к целевому моменту нет: покров растаял.
-EXCLUSION_NO_ICE = "no_ice"
-
-#: Толщина ниже ``safety.min_ice_m`` (FR-25).
-EXCLUSION_ICE_BELOW_MIN = "ice_below_min"
-
-#: Снег глубже ``snow.max_depth_m``: исключение или пометка — по ``snow.cutoff`` (FR-23).
-SNOW_BLOCKED = "snow_blocked"
-
-#: Покрытие ряда ниже ``data.min_coverage`` (FR-25).
+#: Покрытие ряда ниже ``data.min_coverage``: ряду нельзя доверять (FR-25).
 EXCLUSION_COVERAGE_LOW = "coverage_low"
 
-#: Активное таяние за последние сутки, ``ranking.exclude_thawing: true`` (FR-25).
-EXCLUSION_THAWING_NOW = "thawing_now"
+#: Льда к целевому моменту нет: покров растаял (FR-25).
+WARNING_NO_ICE = "no_ice"
 
-#: Оттепель в целевом окне, ``ranking.exclude_above_zero: true`` (FR-25).
-EXCLUSION_THAW_IN_FORECAST = "thaw_in_forecast"
+#: Толщина ниже ``safety.min_ice_m`` (FR-25).
+WARNING_ICE_BELOW_MIN = "ice_below_min"
 
-#: Лёд выше безопасного порога, но ниже комфортного — предупреждение (FR-39, 1.10).
-WARNING_ICE_BELOW_COMFORTABLE = "ice_below_comfortable"
+#: Снег глубже ``snow.max_depth_m`` (FR-23, FR-25).
+WARNING_SNOW_BLOCKED = "snow_blocked"
 
-#: То же таяние, но без исключения из рейтинга (FR-39).
+#: Активное таяние за последние сутки (FR-25, FR-39).
 WARNING_MELT_24H = "melt_24h"
 
-#: Та же оттепель, но без исключения из рейтинга (FR-39).
+#: Оттепель в целевом окне (FR-25, FR-39).
 WARNING_THAW_IN_FORECAST = "thaw_in_forecast"
+
+#: Лёд выше безопасного порога, но ниже комфортного (FR-39, 1.10).
+WARNING_ICE_BELOW_COMFORTABLE = "ice_below_comfortable"
 
 _TEXT_NO_DATA = "данных за период нет: расчёт невозможен"
 _TEXT_NO_ICE = "льда нет: покров растаял к целевому моменту"
@@ -158,7 +156,12 @@ class RankingError(ValueError):
 
 
 class RankingStatus(str, Enum):
-    """Статус локации в отчёте (FR-27)."""
+    """Статус локации в отчёте (FR-27).
+
+    ``EXCLUDED`` — у локации нет места: считать нечего (нет ряда или покрытие
+    ниже порога). Все прочие отличия от ``OK`` — пометки о пригодности к целевому
+    моменту (``WARN``), и место у такой локации остаётся.
+    """
 
     OK = "OK"
     WARN = "WARN"
@@ -190,25 +193,22 @@ def local_zone(name: str | None) -> tzinfo:
 
 @dataclass(frozen=True)
 class RankingParams:
-    """Раздел ``ranking`` плюс покрытие и отсечка снега из других разделов (FR-23…FR-25).
+    """Что одинаково для всего прогона: порог покрытия ряда ``data.min_coverage`` (FR-25).
 
     Пороги толщины сюда не входят: они задаются по локации
     (:class:`RankingThresholds`, наследование — ``config.Thresholds``, ICE-34), а
     здесь только то, что одинаково для всего прогона.
 
+    Настроек пригодности здесь нет (ICE-116): жёстких фильтров, выключающих
+    локацию из рейтинга, больше не существует — непригодность к целевому моменту
+    помечается, а не убирает водоём из обзора. Из рейтинга уводит только то, по
+    чему считать нечего: ряда нет вовсе или покрытие ниже :attr:`min_coverage`.
+
     Целевого дня среди параметров нет: целевой момент — полдень ближайших суток от
     момента прогона (:data:`TARGET_NOON_HOUR`, FR-24), и выбирать его в конфиге нечего.
     """
 
-    exclude_thawing: bool = False
-    exclude_above_zero: bool = False
     min_coverage: float = DEFAULT_MIN_COVERAGE
-    snow_cutoff: str = DEFAULT_SNOW_CUTOFF
-
-    def __post_init__(self) -> None:
-        if self.snow_cutoff not in SNOW_CUTOFFS:
-            known = ", ".join(sorted(SNOW_CUTOFFS))
-            raise RankingError(f"snow.cutoff = {self.snow_cutoff!r}: ожидается {known}")
 
 
 @dataclass(frozen=True)
@@ -226,7 +226,7 @@ class RankingThresholds:
 
 @dataclass(frozen=True)
 class RankingNote:
-    """Причина исключения (FR-25) или предупреждение (FR-39) — с готовым текстом."""
+    """Причина без места (FR-25) или пометка о пригодности (FR-39) — с готовым текстом."""
 
     code: str
     """Машинный код (``ice_below_min``, ``snow_blocked``, …): по нему строится расшифровка."""
@@ -291,7 +291,7 @@ class RankingInput:
 
 @dataclass(frozen=True)
 class RankingEntry:
-    """Строка отчёта: место, толщина, снег, статус и причина исключения (FR-27)."""
+    """Строка отчёта: место, толщина, снег, статус и поводы (FR-27)."""
 
     location_id: str
     name: str
@@ -353,22 +353,32 @@ class RankingEntry:
 
     hazards: tuple[str, ...] = ()
     warnings: tuple[RankingNote, ...] = ()
-    """Предупреждения FR-39: оттепель и таяние без исключения, лёд ниже комфорта, флаг снега."""
+    """Пометки о пригодности к целевому моменту (FR-25, FR-39).
+
+    Место они не отнимают: лёд ниже порога, льда нет, снег глубже отсечки, таяние
+    за сутки, оттепель в окне, лёд ниже комфорта. Непригодность временна — через
+    несколько дней водоём нарастит лёд, — а обзор ведётся по всему набору, поэтому
+    пометка стоит рядом с величинами, а не вместо строки.
+    """
 
     exclusions: tuple[RankingNote, ...] = ()
-    """Причины исключения из рейтинга (FR-25); пусто — локация в рейтинге."""
+    """Причины, по которым места нет вовсе: считать нечего (FR-25).
+
+    Пусто — локация в рейтинге. Непусто — ряда нет или покрытие ниже
+    ``data.min_coverage``; такая строка идёт в раздел «НЕТ ДАННЫХ» (1.10).
+    """
 
     rank: int | None = None
-    """Место в рейтинге с 1; ``None`` у исключённых локаций."""
+    """Место в рейтинге с 1; ``None`` — места нет: данных не хватает."""
 
     @property
     def is_ranked(self) -> bool:
-        """Попала ли локация в рейтинг (причин исключения нет)."""
+        """Попала ли локация в рейтинг (место есть — данных хватило)."""
         return not self.exclusions
 
     @property
     def exclusion(self) -> RankingNote | None:
-        """Первая причина исключения — та, что показывает консольный отчёт (1.10)."""
+        """Первая причина, по которой места нет — её показывает столбец «Статус» (1.10)."""
         return self.exclusions[0] if self.exclusions else None
 
     @property
@@ -416,14 +426,15 @@ class RankingEntry:
 
 @dataclass(frozen=True)
 class Ranking:
-    """Итог ранжирования: места и исключённые локации (FR-24…FR-27)."""
+    """Итог ранжирования: места и локации без данных (FR-24…FR-27)."""
 
     ranked: tuple[RankingEntry, ...] = ()
     excluded: tuple[RankingEntry, ...] = ()
+    """Локации без места — считать нечего (1.10: «НЕТ ДАННЫХ»), в порядке входа."""
 
     @property
     def entries(self) -> tuple[RankingEntry, ...]:
-        """Все локации в порядке отчёта: сначала рейтинг, затем исключённые (1.10)."""
+        """Все локации в порядке отчёта: сначала рейтинг, затем без данных (1.10)."""
         return self.ranked + self.excluded
 
     @property
@@ -433,14 +444,18 @@ class Ranking:
 
     @property
     def warning_lines(self) -> tuple[str, ...]:
-        """Строки «имя: текст» по всем предупреждениям прогона (FR-32, FR-39)."""
+        """Строки «имя: текст» по всем пометкам прогона (FR-32, FR-39).
+
+        Сводка консоли (1.10, ICE-117): у неё нет карточек водоёмов, а в столбце
+        «Статус» стоит лишь первая пометка короткой подписью.
+        """
         return tuple(
             f"{entry.name}: {note.text}" for entry in self.entries for note in entry.warnings
         )
 
     @property
-    def exclusion_lines(self) -> tuple[str, ...]:
-        """Строки «имя — причина» по исключённым локациям — раздел «ИСКЛЮЧЕНЫ» (FR-25, 1.10)."""
+    def no_data_lines(self) -> tuple[str, ...]:
+        """Строки «имя — причина» по локациям без места — раздел «НЕТ ДАННЫХ» (FR-25, 1.10)."""
         return tuple(
             f"{entry.name} — {note.text}" for entry in self.excluded for note in entry.exclusions
         )
@@ -516,12 +531,13 @@ def sort_key(entry: RankingEntry) -> tuple[float, float, float, int, int, str]:
 def rank_locations(
     locations: Iterable[RankingInput], *, params: RankingParams | None = None
 ) -> Ranking:
-    """Отфильтровать и отсортировать локации (FR-24…FR-27).
+    """Ранжировать локации: места, пометки и строки без данных (FR-24…FR-27).
 
-    Каждая локация получает статус (``OK`` / ``WARN`` / ``EXCLUDED``), место в
-    рейтинге или причину исключения. Порядок результата: рейтинг по FR-26, затем
-    исключённые — в порядке входа (порядке конфигурации), как их печатает
-    консольный отчёт 1.10.
+    Каждая локация получает статус (``OK`` / ``WARN`` / ``EXCLUDED``) и либо место,
+    либо причину, по которой места нет. Место получают все, по кому ряд посчитан:
+    непригодность к целевому моменту не уводит водоём из обзора, она помечается
+    (FR-25). Порядок результата: рейтинг по FR-26, затем строки без данных — в
+    порядке входа (порядке конфигурации), как их печатает отчёт 1.10.
     """
     active = params if params is not None else RankingParams()
     entries = [_evaluate(item, active) for item in locations]
@@ -529,8 +545,8 @@ def rank_locations(
     numbered = tuple(
         replace(entry, rank=position) for position, entry in enumerate(ranked, start=1)
     )
-    excluded = tuple(entry for entry in entries if not entry.is_ranked)
-    return Ranking(ranked=numbered, excluded=excluded)
+    without_data = tuple(entry for entry in entries if not entry.is_ranked)
+    return Ranking(ranked=numbered, excluded=without_data)
 
 
 # --- Вспомогательные расчёты окна ----------------------------------------------
@@ -617,7 +633,13 @@ def _cm(value_m: float) -> str:
 
 
 def _evaluate(item: RankingInput, params: RankingParams) -> RankingEntry:
-    """Посчитать целевые величины, применить фильтры и собрать строку отчёта (FR-24…FR-27)."""
+    """Посчитать целевые величины, поставить пометки и собрать строку отчёта (FR-24…FR-27).
+
+    Из рейтинга уводит только то, по чему считать нечего: ряда нет вовсе или
+    покрытие ниже ``data.min_coverage``. Лёд ниже порога, его отсутствие, глубокий
+    снег, таяние и оттепель — пометки: место по толщине остаётся, а обзор водоёма
+    не теряется (FR-25, ICE-116).
+    """
     hours = item.series.points
     thresholds = item.thresholds
     coverage = item.series.coverage
@@ -654,11 +676,11 @@ def _evaluate(item: RankingInput, params: RankingParams) -> RankingEntry:
     exclusions: list[RankingNote] = []
     warnings: list[RankingNote] = []
     if point.h_ice_m <= 0.0:
-        exclusions.append(RankingNote(EXCLUSION_NO_ICE, _TEXT_NO_ICE))
+        warnings.append(RankingNote(WARNING_NO_ICE, _TEXT_NO_ICE))
     elif point.h_ice_m < thresholds.min_ice_m:
-        exclusions.append(
+        warnings.append(
             RankingNote(
-                EXCLUSION_ICE_BELOW_MIN,
+                WARNING_ICE_BELOW_MIN,
                 f"лёд {_cm(point.h_ice_m)} < порога {_cm(thresholds.min_ice_m)}",
             )
         )
@@ -670,24 +692,16 @@ def _evaluate(item: RankingInput, params: RankingParams) -> RankingEntry:
             )
         )
     if metrics.h_snow_max_m > thresholds.snow_max_m:
-        snow_note = RankingNote(
-            SNOW_BLOCKED,
-            f"снег {_cm(metrics.h_snow_max_m)} глубже отсечки {_cm(thresholds.snow_max_m)}",
+        warnings.append(
+            RankingNote(
+                WARNING_SNOW_BLOCKED,
+                f"снег {_cm(metrics.h_snow_max_m)} глубже отсечки {_cm(thresholds.snow_max_m)}",
+            )
         )
-        if params.snow_cutoff == "exclude":
-            exclusions.append(snow_note)
-        else:
-            warnings.append(snow_note)
     if melt_24h:
-        if params.exclude_thawing:
-            exclusions.append(RankingNote(EXCLUSION_THAWING_NOW, _TEXT_THAWING_NOW))
-        else:
-            warnings.append(RankingNote(WARNING_MELT_24H, _TEXT_THAWING_NOW))
+        warnings.append(RankingNote(WARNING_MELT_24H, _TEXT_THAWING_NOW))
     if metrics.thaw_hours:
-        if params.exclude_above_zero:
-            exclusions.append(RankingNote(EXCLUSION_THAW_IN_FORECAST, _TEXT_THAW))
-        else:
-            warnings.append(RankingNote(WARNING_THAW_IN_FORECAST, _TEXT_THAW))
+        warnings.append(RankingNote(WARNING_THAW_IN_FORECAST, _TEXT_THAW))
     if thresholds.min_ice_m <= point.h_ice_m < thresholds.comfortable_ice_m:
         warnings.append(
             RankingNote(

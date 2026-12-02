@@ -56,7 +56,6 @@ from .snow import (
     DEFAULT_SMOTHER_ICE_M,
     DEFAULT_STORM_FRESH_KG_M2,
     DEFAULT_STORM_WINDOW_H,
-    SNOW_CUTOFFS,
     SnowParams,
 )
 from .units import RHO_W_KG_M3, SECONDS_PER_HOUR
@@ -74,7 +73,6 @@ TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "snow",
         "melt",
         "data",
-        "ranking",
         "safety",
         "delivery",
         "providers",
@@ -472,7 +470,6 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "slush_density_kg_m3",
         "rain_snow_threshold_c",
         "max_depth_m",
-        "cutoff",
         "storm_fresh_kg_m2",
         "storm_window_h",
         "smother_ice_m",
@@ -503,7 +500,6 @@ class SnowConfig:
 
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
-    cutoff: str = "exclude"
     storm_fresh_kg_m2: float = DEFAULT_STORM_FRESH_KG_M2
     """Порог сильного снегопада: свежий снег за окно, который топит тонкий лёд (1.8.E п.9)."""
 
@@ -529,7 +525,6 @@ class SnowConfig:
             slush_density_kg_m3=self.slush_density_kg_m3,
             rain_snow_threshold_c=self.rain_snow_threshold_c,
             max_depth_m=self.max_depth_m,
-            cutoff=self.cutoff,
             storm_fresh_kg_m2=self.storm_fresh_kg_m2,
             storm_window_h=self.storm_window_h,
             smother_ice_m=self.smother_ice_m,
@@ -605,7 +600,6 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
         max_depth_m=_number_field(
             section, "max_depth_m", where, DEFAULT_MAX_DEPTH_M, exclusive_min=0.0
         ),
-        cutoff=_str_field(section, "cutoff", where, "exclude", allowed=SNOW_CUTOFFS),
         storm_fresh_kg_m2=_number_field(
             section, "storm_fresh_kg_m2", where, DEFAULT_STORM_FRESH_KG_M2, exclusive_min=0.0
         ),
@@ -701,33 +695,6 @@ def _parse_data(root: Mapping[str, Any]) -> DataConfig:
             section, "request_timeout_s", where, 30.0, exclusive_min=0.0
         ),
         retries=_int_field(section, "retries", where, 3, minimum=0),
-    )
-
-
-_RANKING_KEYS: frozenset[str] = frozenset({"exclude_thawing", "exclude_above_zero"})
-
-
-@dataclass(frozen=True)
-class RankingConfig:
-    """Раздел ``ranking``: жёсткие фильтры рейтинга (1.4.E, FR-25).
-
-    Целевого дня в разделе нет: цель рейтинга — полдень ближайших суток от момента
-    прогона (FR-24, решение владельца — водоём выбирают по тому, каким лёд будет к
-    полудню, и настраивать здесь нечего).
-    """
-
-    exclude_thawing: bool = False
-    exclude_above_zero: bool = False
-
-
-def _parse_ranking(root: Mapping[str, Any]) -> RankingConfig:
-    """Разобрать ``ranking``: отсечки таяния и оттепели (FR-25)."""
-    where = "ranking"
-    section = _section(root, where, "")
-    _check_keys(section, _RANKING_KEYS, where)
-    return RankingConfig(
-        exclude_thawing=_bool_field(section, "exclude_thawing", where, False),
-        exclude_above_zero=_bool_field(section, "exclude_above_zero", where, False),
     )
 
 
@@ -1393,7 +1360,6 @@ class Config:
     snow: SnowConfig
     melt: MeltConfig
     data: DataConfig
-    ranking: RankingConfig
     safety: SafetyConfig
     delivery: DeliveryConfig
     providers: tuple[ProviderConfig, ...]
@@ -1462,18 +1428,15 @@ class Config:
         return self.melt.params()
 
     def ranking_params(self) -> RankingParams:
-        """Параметры ранжирования: ``ranking`` + покрытие + ``snow.cutoff`` (FR-23…FR-25).
+        """Параметры ранжирования: порог покрытия ряда ``data.min_coverage`` (FR-25).
 
         Порогов толщины здесь нет: они задаются по локации
         (:meth:`Thresholds.ranking`, ICE-34), а в этом объекте — только то, что
-        одинаково для всего прогона (1.4.E).
+        одинаково для всего прогона (1.4.E). Настроек пригодности тоже нет
+        (ICE-116): жёстких фильтров рейтинга больше не существует, и настраивать
+        нечего.
         """
-        return RankingParams(
-            exclude_thawing=self.ranking.exclude_thawing,
-            exclude_above_zero=self.ranking.exclude_above_zero,
-            min_coverage=self.data.min_coverage,
-            snow_cutoff=self.snow.cutoff,
-        )
+        return RankingParams(min_coverage=self.data.min_coverage)
 
     def model(self, name: str | None = None, *, with_melt: bool = False) -> IceModel:
         """Собрать модель: ``general.model`` или названную (``models.<имя>``), 1.8.D.
@@ -1644,7 +1607,6 @@ def parse_config(data: object, *, source: str = "конфиг") -> Config:
         snow=snow,
         melt=_parse_melt(root),
         data=_parse_data(root),
-        ranking=_parse_ranking(root),
         safety=safety,
         delivery=_parse_delivery(root),
         providers=providers.items,
@@ -1689,7 +1651,6 @@ __all__ = [
     "OnsetConfig",
     "ProviderConfig",
     "ProviderEndpoint",
-    "RankingConfig",
     "SafetyConfig",
     "SnowConfig",
     "Thresholds",

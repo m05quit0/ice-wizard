@@ -11,14 +11,12 @@ from collections.abc import Mapping
 
 from ..ranking import (
     EXCLUSION_COVERAGE_LOW,
-    EXCLUSION_ICE_BELOW_MIN,
     EXCLUSION_NO_DATA,
-    EXCLUSION_NO_ICE,
-    EXCLUSION_THAW_IN_FORECAST,
-    EXCLUSION_THAWING_NOW,
-    SNOW_BLOCKED,
     WARNING_ICE_BELOW_COMFORTABLE,
+    WARNING_ICE_BELOW_MIN,
     WARNING_MELT_24H,
+    WARNING_NO_ICE,
+    WARNING_SNOW_BLOCKED,
     WARNING_THAW_IN_FORECAST,
     RankingEntry,
     RankingStatus,
@@ -59,29 +57,29 @@ CORRIDOR_NOTE = (
     "грубая оценка неопределённости, а не второй прогноз."
 )
 
-#: Короткие подписи причин для столбца «Статус» (1.10: ``WARN (лёд ниже комфорта)``).
-#: Полные формулировки остаются в разделах «ИСКЛЮЧЕНЫ» и «Предупреждения».
+#: Короткие подписи причин для столбца «Статус» (1.10: ``WARN (лёд ниже порога)``).
+#: Полные формулировки остаются пунктами карточки водоёма (``md``/``pdf``) и в
+#: разделе «Предупреждения» консоли, а причина без места — в «НЕТ ДАННЫХ».
 SHORT_REASONS: Mapping[str, str] = {
     EXCLUSION_NO_DATA: "нет данных",
-    EXCLUSION_NO_ICE: "льда нет",
-    EXCLUSION_ICE_BELOW_MIN: "лёд ниже порога",
-    SNOW_BLOCKED: "снег глубже отсечки",
     EXCLUSION_COVERAGE_LOW: "мало данных",
-    EXCLUSION_THAWING_NOW: "идёт таяние",
-    EXCLUSION_THAW_IN_FORECAST: "оттепель в прогнозе",
-    WARNING_ICE_BELOW_COMFORTABLE: "лёд ниже комфорта",
+    WARNING_NO_ICE: "льда нет",
+    WARNING_ICE_BELOW_MIN: "лёд ниже порога",
+    WARNING_SNOW_BLOCKED: "снег глубже отсечки",
     WARNING_MELT_24H: "таяние за сутки",
     WARNING_THAW_IN_FORECAST: "оттепель в прогнозе",
+    WARNING_ICE_BELOW_COMFORTABLE: "лёд ниже комфорта",
 }
 
 
 def status_label(entry: RankingEntry) -> str:
     """Столбец «Статус» (FR-27): ``OK``, ``WARN (…)`` или ``EXCLUDED (…)``.
 
-    В ячейке — только первая причина и коротко: все причины целиком печатают
-    разделы «ИСКЛЮЧЕНЫ» и «Предупреждения», чтобы таблица осталась читаемой.
-    Неизвестный код (новый фильтр) показывается как есть — отчёт не соврёт
-    выдуманной подписью.
+    В ячейке — только первая причина и коротко: все пометки целиком печатают
+    пункты карточки водоёма в ``md``/``pdf`` и раздел «Предупреждения» консоли
+    (ICE-117), а причину, по которой места нет, — раздел «НЕТ ДАННЫХ», чтобы
+    таблица осталась читаемой. Неизвестный код (новая пометка) показывается как
+    есть — отчёт не соврёт выдуманной подписью.
     """
     note = entry.exclusion or (entry.warnings[0] if entry.warnings else None)
     if note is None:

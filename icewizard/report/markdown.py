@@ -20,6 +20,20 @@
 Раздел «НЕ ВОШЛИ В ОТЧЁТ» называет локации, по которым прогон не состоялся
 (ICE-83): строки у них нет, и без этой секции пропажа водоёма читалась бы как
 «его и не было» (FR-32, FR-35).
+
+Раздел «НЕТ ДАННЫХ» называет то, по чему считать нечего вовсе (нет ряда или
+покрытие ниже ``data.min_coverage``): места по толщине такой локации не поставить,
+и без раздела причина пропала бы. Непригодность к целевому моменту — не этот
+случай: лёд ниже порога, отсутствие льда, глубокий снег, таяние и оттепель стоят
+пометками в карточке водоёма, а место и строка у водоёма остаются (ICE-116).
+
+Раздела «Предупреждения» в ``md`` и ``pdf`` нет — ни сводкой на прогон, ни
+отдельным списком (ICE-117, решение владельца): пометка стоит пунктом карточки
+своего водоёма, рядом с числами, которых она касается, а сводка на прогон
+повторяла бы те же слова второй раз. Отчуждают файл целиком, и на листе с
+карточками повторов было бы ровно столько, сколько водоёмов. Сводный список на
+прогон печатает консоль (1.10): карточек у неё нет, а в столбце «Статус» стоит
+лишь первая пометка короткой подписью.
 """
 
 from __future__ import annotations
@@ -101,15 +115,14 @@ def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) 
     details = _details(report, links)
     if details:
         blocks.append(details)
-    excluded = _section("ИСКЛЮЧЕНЫ", report.exclusion_lines)
-    if excluded:
-        blocks.append(excluded)
+    no_data = _section("НЕТ ДАННЫХ", report.no_data_lines)
+    if no_data:
+        blocks.append(no_data)
     dropped = _section("НЕ ВОШЛИ В ОТЧЁТ", report.dropped_lines)
     if dropped:
         blocks.append(dropped)
-    warnings = _warning_section(report)
-    if warnings:
-        blocks.append(warnings)
+    # Раздела «Предупреждения» здесь нет намеренно (ICE-117): пометки стоят
+    # пунктами карточек выше, а сводный список прогона печатает консоль (1.10).
     blocks.append(_footer(report))
     return "\n\n".join(blocks) + "\n"
 
@@ -187,7 +200,7 @@ def _location(item: LocationReport, image: str) -> str:
     entry = item.entry
     title = f"### {item.rank_text}. {item.name} (`{item.location_id}`)"
     if entry.rank is None:
-        title = f"### {item.name} (`{item.location_id}`) — вне рейтинга"
+        title = f"### {item.name} (`{item.location_id}`) — нет данных"
     lines = [title, "", *_location_facts(item), ""]
     if image:
         lines.extend((f"![График: {item.name}]({image})", ""))
@@ -213,7 +226,7 @@ def _location_facts(item: LocationReport) -> list[str]:
     повторяло бы само себя.
     """
     meta, entry = item.meta, item.entry
-    lines = [_bullet("Место", "вне рейтинга" if entry.rank is None else str(entry.rank))]
+    lines = [_bullet("Место", "нет данных" if entry.rank is None else str(entry.rank))]
     if meta.lat is not None and meta.lon is not None:
         lines.append(_bullet("Координаты", f"{meta.lat:.5f}, {meta.lon:.5f}"))
     if meta.depth_m is not None:
@@ -257,7 +270,7 @@ def _location_facts(item: LocationReport) -> list[str]:
     if entry.hazards:
         lines.append(_bullet("Риск-флаги", ", ".join(entry.hazards)))
     for note in entry.exclusions:
-        lines.append(_bullet("Исключена", f"{note.text} (`{note.code}`)"))
+        lines.append(_bullet("Нет данных", f"{note.text} (`{note.code}`)"))
     for note in entry.warnings:
         lines.append(_bullet("Предупреждение", f"{note.text} (`{note.code}`)"))
     return lines
@@ -335,17 +348,6 @@ def _section(title: str, lines: Iterable[str]) -> str:
     if not items:
         return ""
     return "\n".join((f"## {title}", "", *(f"- {line}" for line in items)))
-
-
-def _warning_section(report: Report) -> str:
-    """Раздел «Предупреждения»: FR-39 и риск-флаги локаций (FR-26)."""
-    lines = list(report.warning_lines)
-    lines.extend(
-        f"{item.name}: отмечены риск-флаги (hazards): {', '.join(item.entry.hazards)}"
-        for item in report.locations
-        if item.entry.hazards
-    )
-    return _section("Предупреждения", lines)
 
 
 def _footer(report: Report) -> str:

@@ -19,6 +19,12 @@
    капля — дождь, снежинка — снег, обе — смешанные осадки (ICE-87);
 6. ветер, м/с — линией.
 
+Шкала каждой дорожки подписана с двух сторон (ICE-118): деления и их числа стоят и у
+левого края области данных, и у правого. У длинного окна правый край далеко от левого, и
+величину читают по ближней к ней шкале, а не через весь лист. Подписей самих величин у
+края нет: числа целевого момента названы в шапке картинки (FR-32), а слово у края дорожки
+повторяло бы то, что видно по линии и заливке, и спорило бы за место с числами шкалы.
+
 Час полевого замера отмечен зелёной вертикалью через все дорожки (1.6, ICE-95): до
 метки дорожки идут расчётом, с неё — от измеренного, и на картинке это видно изломом.
 Подписи у метки нет (владелец, 2026-11-25): вертикаль идёт через все дорожки и спорила
@@ -90,9 +96,12 @@ DAY_WIDTH_MIN = 9
 #: Предел ширины области данных: длинный период сжимает сутки, а не растягивает файл.
 PLOT_WIDTH_MAX = 3600
 
-#: Поля картинки: слева подписи шкал, справа подписи величин, снизу подписи дат.
+#: Поля картинки: слева и справа подписи шкал, снизу подписи дат. Поля равны (ICE-118):
+#: шкала подписана с обеих сторон дорожки, и одинаковые поля держат область данных по
+#: центру листа. Ширины хватает подписи деления: она отступает от края области на 9
+#: пикселей и занимает не больше четырёх знаков («12.5», «-20»).
 MARGIN_LEFT = 50
-MARGIN_RIGHT = 104
+MARGIN_RIGHT = 50
 #: Строка имени водоёма (кегль 2) и строка шапки с фактами расчёта, пиксели.
 HEADER_TITLE_Y = 8
 HEADER_TEXT_Y = 34
@@ -482,7 +491,6 @@ def build_chart(item: LocationReport, *, model: str = "") -> Chart | None:
     _draw_snow(scene, item, snow)
     _draw_precip(scene, precip)
     _draw_wind(scene, wind)
-    _draw_right_labels(scene, item, tracks, target)
     _draw_forecast_line(scene, forecast_x, plot_top, plot_bottom)
     _draw_measure_marks(scene, item, plot_top, plot_bottom)
     _draw_footer(scene, footer, plot_bottom)
@@ -645,27 +653,29 @@ def _draw_days(scene: _Scene, plot_top: float, plot_bottom: float) -> None:
 
 
 def _draw_frames(scene: _Scene, tracks: Sequence[Track]) -> None:
-    """Рамка каждой дорожки: подпись, деления шкалы и линия низа.
+    """Рамка каждой дорожки: подпись, деления шкалы с обеих сторон и линия низа.
 
     Строка подписи несёт только саму подпись: пояснений справа нет (ICE-89) — они
     повторяли то, что видно по картинке (линия, заливка, полоса), а у тесного окна
     всё равно пропадали, оставляя пустое место справа от подписи дорожки.
+
+    Шкала подписана у обоих краёв области данных (ICE-118, просьба владельца): деление
+    и его число стоят и слева, и справа, поэтому величину читают по ближней к ней шкале,
+    а не через весь лист. Подписей величин у края нет: числа целевого момента названы в
+    шапке (FR-32), а слово у края дорожки повторяло бы то, что и так видно по линии и
+    заливке, и спорило бы за одно место с числами шкалы.
     """
     for track in tracks:
         scene.add(Text(scene.x_left, track.top, track.title, INK))
         scene.add(Line(scene.x_left, track.bottom, scene.x_right, track.bottom, AXIS))
         for value in track.ticks:
             y = track.y(value)
+            text = track.tick_text(value)
             scene.add(
                 Line(scene.x_left - 5, y, scene.x_left, y, AXIS),
-                Text(
-                    scene.x_left - 9,
-                    y,
-                    track.tick_text(value),
-                    MUTED,
-                    align="right",
-                    valign="middle",
-                ),
+                Line(scene.x_right, y, scene.x_right + 5, y, AXIS),
+                Text(scene.x_left - 9, y, text, MUTED, align="right", valign="middle"),
+                Text(scene.x_right + 9, y, text, MUTED, align="left", valign="middle"),
             )
 
 
@@ -796,7 +806,7 @@ def _draw_cloud(scene: _Scene, track: Track) -> None:
     """Дорожка облачности: заливка 0…100 % за сутки (FR-30, ICE-73).
 
     Облачность — доля неба, у неё есть естественные границы 0 и 1, поэтому
-    заливка читается и без точного числа (а число стоит в подписи у края).
+    заливка читается и без точного числа; само число читают по шкале дорожки.
     """
     clouds = scene.series(lambda row: row.cloud_fraction)
     base = track.y(0.0)
@@ -959,50 +969,6 @@ def _draw_thresholds(
         scene.add(Text(scene.x_left + 5, label_y, text, color, valign="baseline"))
 
 
-def _draw_right_labels(
-    scene: _Scene, item: LocationReport, tracks: Sequence[Track], target: DailyBreakdown
-) -> None:
-    """Подписи величин у правого края: что именно показывает каждая линия.
-
-    Числа берутся из целевого момента (строки отчёта), а не с последнего часа
-    ряда: картинка обязана сходиться с таблицей и со строкой «Лёд» в шапке.
-    Осадки подписаны суммой суток: часового поля в отчёте нет, а столбик на
-    дорожке рисует ту же суточную величину, что и подпись (ICE-87). Лёд и снег
-    подписаны каждый на своей дорожке (ICE-88): подпись величины обязана стоять на
-    той шкале, по которой её читают.
-
-    Снег подписан так, как он лежит (ICE-98, ICE-101): подпись стоит по ту сторону нуля,
-    где слой (``snow_level_m``), и сутки со снежурой называются снежурой, а не снегом.
-    Слово и место подписи берутся из одного состояния слоя, что и линия у правого края:
-    подпись, обещавшая снег там, где нарисована вода, врала бы о картинке (P1).
-    """
-    ice, temperature, cloud, snow, precip, wind = tracks
-    entry = item.entry
-    rows: list[tuple[float, str, Color]] = [
-        (ice.y(entry.h_ice_m), f"ЛЁД {cm_value(entry.h_ice_m)}", ICE),
-        (
-            snow.y(entry.snow_level_m),
-            f"{'СНЕЖУРА' if entry.slush else 'СНЕГ'} {cm_value(entry.h_snow_m)}",
-            SNOW,
-        ),
-    ]
-    if target.temp_max_c is not None:
-        rows.append((temperature.y(target.temp_max_c), f"МАКС {target.temp_max_c:.1f}", TEMP_MAX))
-    if target.temp_min_c is not None:
-        rows.append((temperature.y(target.temp_min_c), f"МИН {target.temp_min_c:.1f}", TEMP_MIN))
-    if target.wind_ms is not None:
-        rows.append((wind.y(target.wind_ms), f"ВЕТЕР {target.wind_ms:.1f}", WIND))
-    if target.cloud_fraction is not None:
-        rows.append(
-            (cloud.y(target.cloud_fraction), f"ОБЛАЧНОСТЬ {target.cloud_fraction * 100:.0f}", CLOUD)
-        )
-    if target.precip_kg_m2 is not None:
-        rows.append((precip.y(target.precip_kg_m2), f"ОСАДКИ {target.precip_kg_m2:.1f}", PRECIP))
-    spread = _spread([row[0] for row in rows], font.LINE + 1)
-    for (_, text, color), y in zip(rows, spread, strict=True):
-        scene.add(Text(scene.x_right + 6, y, text, color, valign="middle"))
-
-
 def _draw_forecast_line(
     scene: _Scene, forecast_x: float | None, plot_top: float, plot_bottom: float
 ) -> None:
@@ -1024,8 +990,8 @@ def _draw_measure_marks(
     Метка стоит на часе ряда, с которого действует замер (``applied_at``), а не на
     моменте из конфига: именно там расчёт переходит с расчётной толщины на измеренную,
     и метка встаёт ровно на излом дорожек. Замер, которому в ряду места не нашлось,
-    остаётся без метки: о том, что он не вошёл, говорит строка отчёта (P7), а замер
-    за окном отчёта на оси не рисуется — суток нет, и метки нет.
+    остаётся без метки: о том, что он не вошёл, говорит запись отчёта (``applied``, P7),
+    а замер за окном отчёта на оси не рисуется — суток нет, и метки нет.
 
     Подписи у метки нет (владелец, 2026-11-25): слово стояло поверх подписей дат и
     порогов, а говорило только «здесь замер» — то, что видно и по самой вертикали. Что
@@ -1054,8 +1020,9 @@ def _subtitle(item: LocationReport, model: str, width: int) -> tuple[str, ...]:
     Всё, что нужно, чтобы картинку можно было обсуждать без отчёта: что
     посчитано, когда и по какой модели. Строки переносятся по словам и не
     уезжают за край листа. Снег в шапке назван так, как он лежит в целевой момент
-    (ICE-98): пропитанный водой слой — снежурой, и тем же словом, что стоит у
-    правого края дорожки.
+    (ICE-98): пропитанный водой слой — снежурой, и тем же словом, что и в карточке
+    отчёта. Толщины целевого момента стоят только здесь: подписей величин у края
+    дорожки нет (ICE-118) — там стоит шкала.
     """
     entry = item.entry
     moment = (
@@ -1070,7 +1037,7 @@ def _subtitle(item: LocationReport, model: str, width: int) -> tuple[str, ...]:
     ]
     notes = (*entry.exclusions, *entry.warnings)
     if notes:
-        lines.append(f"{'ИСКЛЮЧЕНА' if entry.exclusions else 'ПРЕДУПРЕЖДЕНИЕ'}: {notes[0].text}")
+        lines.append(f"{'НЕТ ДАННЫХ' if entry.exclusions else 'ПРЕДУПРЕЖДЕНИЕ'}: {notes[0].text}")
     wrapped: list[str] = []
     for line in lines:
         wrapped.extend(_wrap(line, width - 24))

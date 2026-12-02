@@ -30,7 +30,12 @@ import pytest
 from icewizard.models import PRESET_MODELS
 from icewizard.models.base import IceState
 from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
-from icewizard.ranking import RankingInput, RankingThresholds, rank_locations
+from icewizard.ranking import (
+    DEFAULT_COMFORTABLE_ICE_M,
+    RankingInput,
+    RankingThresholds,
+    rank_locations,
+)
 from icewizard.report import (
     CORRIDOR_NOTE,
     DISCLAIMER,
@@ -127,6 +132,9 @@ class _Case:
     h_ice_m: float = 0.10
     temp_c: float = -10.0
     hours: int = ARCHIVE_HOURS + FORECAST_HOURS
+    #: Порог комфорта локации: он даёт строке пометку ``ice_below_comfortable``
+    #: (FR-39) — без неё проверке раздела «Предупреждения» нечего было бы искать.
+    comfortable_ice_m: float = DEFAULT_COMFORTABLE_ICE_M
 
     def series(self) -> HourlySeries:
         """Часовой ряд от :data:`START`: ровный мороз, стык архива с прогнозом на 48 ч."""
@@ -162,7 +170,7 @@ class _Case:
             name=self.name,
             series=self.series(),
             states=self.states(),
-            thresholds=RankingThresholds(),
+            thresholds=RankingThresholds(comfortable_ice_m=self.comfortable_ice_m),
             forecast_from=START + timedelta(hours=ARCHIVE_HOURS),
             timezone=MOSCOW,
         )
@@ -202,12 +210,15 @@ def _report(
     places: int = 3,
     corridor: bool = True,
     dropped: Sequence[DroppedLocation] = (),
+    comfortable_ice_m: float = DEFAULT_COMFORTABLE_ICE_M,
 ) -> Report:
     """Отчёт по нескольким локациям — так же, как его собирает конвейер (шаги 6 и 7).
 
     ``places`` берёт первые локации списка :data:`PLACES`, поэтому и короткий, и
     «длинный» отчёт собираются одним и тем же кодом: разница только в числе водоёмов.
     ``dropped`` — локации, по которым прогон не состоялся (ICE-83): строки у них нет.
+    ``comfortable_ice_m`` — порог комфорта: тем же числом живут и строки, и шапка
+    отчёта, поэтому поднятый порог даёт пометку и не расходится с «Порогами».
     """
     cases: list[_Case] = []
     for index, (location_id, name) in enumerate(PLACES[:places]):
@@ -217,6 +228,7 @@ def _report(
                 name,
                 h_ice_m=0.10 - 0.01 * index,
                 temp_c=-8.0 - index,
+                comfortable_ice_m=comfortable_ice_m,
             )
         )
     inputs = [case.rank_input() for case in cases]
@@ -239,7 +251,7 @@ def _report(
         model="energy",
         step_seconds=3600.0,
         ranking=ranking,
-        thresholds=RankingThresholds(),
+        thresholds=RankingThresholds(comfortable_ice_m=comfortable_ice_m),
         details=details,
         model_params={"h_bulk_w_m2k": 2.0},
         dropped=dropped,
@@ -403,6 +415,21 @@ def test_pdf_prints_locations_that_did_not_get_data() -> None:
     assert "ОзероПропавшее(gone)—станциянеотдаланаблюдений" in squashed
     # В обычном отчёте раздела нет: пустой список выпавших печатать нечего (P7).
     assert "НЕ ВОШЛИ В ОТЧЁТ" not in stream_text(render_pdf(_report(places=1)))
+
+
+def test_pdf_has_no_warning_section() -> None:
+    """Раздела «Предупреждения» на странице нет: пометка стоит пунктом карточки (ICE-117).
+
+    ``pdf`` печатает тот же ``md`` (P2), поэтому проверяются оба: сводки на прогон
+    нет ни в тексте, ни на страницах, а сам повод читается в карточке того
+    водоёма, чьих чисел он касается.
+    """
+    report = _report(places=1, comfortable_ice_m=0.60)
+    assert report.warning_lines  # без пометки искать в отчёте было бы нечего
+    assert "## Предупреждения" not in render_markdown(report)
+    text = stream_text(render_pdf(report))
+    assert "Предупреждения" not in text
+    assert "Предупреждение:" in text
 
 
 def test_table_separator_is_not_printed_as_data() -> None:

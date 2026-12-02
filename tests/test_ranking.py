@@ -1,11 +1,12 @@
 """Проверки ранжирования водоёмов (1.4.E, FR-24…FR-27).
 
 Ранжирование — последний шаг конвейера 1.8.F перед отчётом: оно выбирает целевой
-момент (FR-24), отбрасывает непригодные локации вместе с причиной (FR-25), а
-остальные ставит по толщине льда с предсказуемыми тай-брейкерами (FR-26) и
-готовит данные для таблицы отчёта (FR-27). Ряды для проверок считает тот же
-интегратор, что и в прогоне, — ранжирование проверяется на настоящих состояниях,
-а не на выдуманных числах.
+момент (FR-24), ставит пометки о пригодности (FR-25, FR-39), а без места оставляет
+только то, по чему считать нечего, — нет ряда или покрытие ниже порога. Остальные
+локации встают по толщине льда с предсказуемыми тай-брейкерами (FR-26), и данные
+для таблицы отчёта готовы (FR-27). Ряды для проверок считает тот же интегратор, что
+и в прогоне, — ранжирование проверяется на настоящих состояниях, а не на выдуманных
+числах.
 """
 
 from __future__ import annotations
@@ -18,19 +19,16 @@ from icewizard.models.base import IceState
 from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
 from icewizard.ranking import (
     EXCLUSION_COVERAGE_LOW,
-    EXCLUSION_ICE_BELOW_MIN,
     EXCLUSION_NO_DATA,
-    EXCLUSION_NO_ICE,
-    EXCLUSION_THAW_IN_FORECAST,
-    EXCLUSION_THAWING_NOW,
-    SNOW_BLOCKED,
     WARNING_ICE_BELOW_COMFORTABLE,
+    WARNING_ICE_BELOW_MIN,
     WARNING_MELT_24H,
+    WARNING_NO_ICE,
+    WARNING_SNOW_BLOCKED,
     WARNING_THAW_IN_FORECAST,
     RankingEntry,
     RankingError,
     RankingInput,
-    RankingParams,
     RankingStatus,
     RankingThresholds,
     rank_locations,
@@ -292,18 +290,11 @@ def test_target_index_rejects_empty_series() -> None:
         target_index([])
 
 
-def test_params_validate_cutoff() -> None:
-    """Параметры проверяются при сборке: поведение отсечки снега (FR-23…FR-25)."""
-    with pytest.raises(RankingError, match=r"snow\.cutoff"):
-        RankingParams(snow_cutoff="skip")
-    assert RankingParams(snow_cutoff="flag").snow_cutoff == "flag"
+# --- Пометки о пригодности и строки без данных (FR-25, FR-39) ------------------
 
 
-# --- Жёсткие фильтры (FR-25) --------------------------------------------------
-
-
-def test_thin_ice_is_excluded_with_reason() -> None:
-    """Толщина ниже ``safety.min_ice_m`` — вне рейтинга, с причиной в сантиметрах (FR-25)."""
+def test_thin_ice_is_a_warning_and_keeps_its_place() -> None:
+    """Толщина ниже ``safety.min_ice_m`` — пометка в сантиметрах, место остаётся (FR-25)."""
     result = rank_locations(
         [
             _run(
@@ -324,19 +315,20 @@ def test_thin_ice_is_excluded_with_reason() -> None:
             ),
         ]
     )
-    assert [entry.location_id for entry in result.ranked] == ["solid"]
-    thin = result.excluded[0]
-    assert thin.status is RankingStatus.EXCLUDED
-    assert thin.rank is None
-    assert thin.exclusion is not None
-    assert thin.exclusion.code == EXCLUSION_ICE_BELOW_MIN
-    assert f"{m_to_cm(thin.h_ice_m):.1f} см" in thin.exclusion.text
-    assert "порога 10.0 см" in thin.exclusion.text
-    assert result.exclusion_lines == (f"Озеро X — {thin.exclusion.text}",)
+    assert [entry.location_id for entry in result.ranked] == ["solid", "thin"]
+    assert result.excluded == ()
+    thin = result.ranked[1]
+    assert thin.status is RankingStatus.WARN
+    assert thin.rank == 2
+    note = thin.warnings[0]
+    assert note.code == WARNING_ICE_BELOW_MIN
+    assert f"{m_to_cm(thin.h_ice_m):.1f} см" in note.text
+    assert "порога 10.0 см" in note.text
+    assert f"Озеро X: {note.text}" in result.warning_lines
 
 
 def test_ice_below_comfortable_is_warning() -> None:
-    """Лёд выше безопасного порога, но ниже комфортного — предупреждение, не исключение (FR-39)."""
+    """Лёд выше безопасного порога, но ниже комфортного — пометка, место остаётся (FR-39)."""
     item = _run(hours=12, h_ice_m=0.12, min_ice_m=0.10, comfortable_ice_m=0.15)
     entry = rank_locations([item]).best
     assert entry is not None
@@ -346,29 +338,43 @@ def test_ice_below_comfortable_is_warning() -> None:
     assert "ниже комфорта" in entry.warnings[0].text
 
 
-def test_no_ice_is_excluded() -> None:
-    """Льда к целевому моменту нет: отдельная причина, а не «тонкий лёд» (FR-25)."""
+def test_no_ice_is_a_warning() -> None:
+    """Льда к целевому моменту нет: своя пометка, а не «тонкий лёд», и место (FR-25).
+
+    Плюс к ней идут поводы оттепели: в тепле, где лёд не нарос, он ещё и тает —
+    поводы называют разные обстоятельства одного часа, и место не отнимает ни один.
+    """
     result = rank_locations([_run(temps=[5.0] * 24, h_ice_m=0.0)])
-    assert result.ranked == ()
-    entry = result.excluded[0]
+    entry = result.ranked[0]
     assert entry.h_ice_m == pytest.approx(0.0)
-    assert [note.code for note in entry.exclusions] == [EXCLUSION_NO_ICE]
+    assert entry.rank == 1
+    assert entry.status is RankingStatus.WARN
+    assert [note.code for note in entry.warnings] == [
+        WARNING_NO_ICE,
+        WARNING_MELT_24H,
+        WARNING_THAW_IN_FORECAST,
+    ]
+    assert result.no_data_lines == ()
 
 
-def test_coverage_below_minimum_is_excluded() -> None:
-    """Покрытие ряда ниже ``data.min_coverage`` — исключение с долей в тексте (FR-25)."""
+def test_coverage_below_minimum_has_no_place() -> None:
+    """Покрытие ряда ниже ``data.min_coverage`` — места нет, с долей в тексте (FR-25)."""
     temps: list[float | None] = [None if 6 <= index < 12 else FROST_C for index in range(24)]
     result = rank_locations([_run(temps=temps)])
+    assert result.ranked == ()
     entry = result.excluded[0]
+    assert entry.status is RankingStatus.EXCLUDED
+    assert entry.rank is None
     assert entry.exclusion is not None
     assert entry.exclusion.code == EXCLUSION_COVERAGE_LOW
     assert entry.coverage == pytest.approx(0.75)
     assert "75%" in entry.exclusion.text
     assert "90%" in entry.exclusion.text
+    assert result.no_data_lines == (f"{entry.name} — {entry.exclusion.text}",)
 
 
-def test_snow_cutoff_exclude_and_flag() -> None:
-    """Снег глубже отсечки: ``exclude`` — вне рейтинга, ``flag`` — пометка (FR-23, FR-25).
+def test_snow_deeper_than_cutoff_is_a_warning() -> None:
+    """Снег глубже отсечки — пометка, а не пропажа из рейтинга (FR-23, FR-25).
 
     Отсечка смотрит в целевое окно — часы прогноза (FR-23), а ряд в проверке длиннее
     прогноза, поэтому окно это настоящая часть ряда. Снегопада 0.5 кг/м² в час хватает,
@@ -378,17 +384,12 @@ def test_snow_cutoff_exclude_and_flag() -> None:
     item = _run(location_id="snowy", name="Снежное", hours=264, snowfall_kg_m2=0.5)
     assert item.states.max_h_snow_m > item.thresholds.snow_max_m
 
-    excluded = rank_locations([item]).excluded
-    assert [entry.location_id for entry in excluded] == ["snowy"]
-    assert excluded[0].exclusion is not None
-    assert excluded[0].exclusion.code == SNOW_BLOCKED
-
-    flagged = rank_locations([item], params=RankingParams(snow_cutoff="flag"))
-    entry = flagged.best
-    assert entry is not None
+    result = rank_locations([item])
+    assert result.excluded == ()
+    entry = result.ranked[0]
     assert entry.status is RankingStatus.WARN
-    assert SNOW_BLOCKED in [note.code for note in entry.warnings]
-    assert flagged.warning_lines == (f"Снежное: {entry.warnings[0].text}",)
+    assert [note.code for note in entry.warnings] == [WARNING_SNOW_BLOCKED]
+    assert result.warning_lines == (f"Снежное: {entry.warnings[0].text}",)
 
 
 def test_snow_on_thin_ice_goes_into_snow_ice() -> None:
@@ -412,24 +413,23 @@ def test_snow_on_thin_ice_goes_into_snow_ice() -> None:
     assert item.states.slush_hours > 0  # слой пропитывался водой
     assert item.states.max_h_snow_m > item.thresholds.snow_max_m
     assert item.states.points[-1].h_snow_m == pytest.approx(0.0)  # снежура домёрзла в лёд
-    assert rank_locations([item]).excluded == ()
+    result = rank_locations([item])
+    assert result.excluded == ()
+    assert [entry.location_id for entry in result.ranked] == ["snowy"]
 
 
-def test_thawing_in_last_24h_is_warning_or_exclusion() -> None:
-    """Таяние за последние сутки: предупреждение, а с ``exclude_thawing`` — исключение (FR-25)."""
+def test_thawing_in_last_24h_is_a_warning() -> None:
+    """Таяние за последние сутки — пометка: место за водоёмом остаётся (FR-25, FR-39)."""
     item = _run(temps=[FROST_C] * 48 + [5.0] * 24)
     entry = rank_locations([item]).best
     assert entry is not None
     assert entry.status is RankingStatus.WARN
+    assert entry.rank == 1
     assert WARNING_MELT_24H in [note.code for note in entry.warnings]
 
-    excluded = rank_locations([item], params=RankingParams(exclude_thawing=True)).excluded
-    assert excluded[0].exclusion is not None
-    assert excluded[0].exclusion.code == EXCLUSION_THAWING_NOW
 
-
-def test_above_zero_in_forecast_is_warning_or_exclusion() -> None:
-    """Оттепель в окне: предупреждение, а с ``exclude_above_zero`` — исключение (FR-25, FR-39)."""
+def test_above_zero_in_forecast_is_a_warning() -> None:
+    """Оттепель в окне — пометка, а не пропажа из рейтинга (FR-25, FR-39)."""
     item = _run(hours=48, temp_c=0.5)
     entry = rank_locations([item]).best
     assert entry is not None
@@ -437,13 +437,9 @@ def test_above_zero_in_forecast_is_warning_or_exclusion() -> None:
     assert entry.status is RankingStatus.WARN
     assert [note.code for note in entry.warnings] == [WARNING_THAW_IN_FORECAST]
 
-    excluded = rank_locations([item], params=RankingParams(exclude_above_zero=True)).excluded
-    assert excluded[0].exclusion is not None
-    assert excluded[0].exclusion.code == EXCLUSION_THAW_IN_FORECAST
-
 
 def test_no_data_is_excluded() -> None:
-    """Данных нет вовсе — исключение с причиной, а не падение прогона (FR-25)."""
+    """Данных нет вовсе — места нет, с причиной, а не падение прогона (FR-25)."""
     result = rank_locations([_run(hours=0)])
     assert result.ranked == ()
     assert result.best is None
@@ -453,6 +449,7 @@ def test_no_data_is_excluded() -> None:
     assert entry.target_time is None
     assert entry.exclusion is not None
     assert entry.exclusion.code == EXCLUSION_NO_DATA
+    assert result.no_data_lines == (f"{entry.name} — {entry.exclusion.text}",)
 
 
 def test_input_series_and_states_must_align() -> None:
@@ -512,14 +509,16 @@ def test_full_tie_keeps_stable_order() -> None:
     assert [entry.location_id for entry in result.ranked] == ["a-lake", "b-lake"]
 
 
-def test_excluded_locations_keep_input_order_after_ranking() -> None:
-    """Отчёт печатает рейтинг, а исключённые — после него, в порядке конфигурации (1.10)."""
+def test_rows_without_data_keep_input_order_after_ranking() -> None:
+    """Отчёт печатает рейтинг, а строки без данных — после него, в порядке конфигурации (1.10)."""
     solid = _run(location_id="solid", name="Озеро Y", hours=12, h_ice_m=0.12)
-    thin = _run(location_id="thin", name="Озеро X", hours=12, h_ice_m=0.03, min_ice_m=0.10)
-    result = rank_locations([thin, solid])
-    assert [entry.location_id for entry in result.entries] == ["solid", "thin"]
+    blank_b = _run(location_id="blank-b", name="Озеро Б", hours=0)
+    blank_a = _run(location_id="blank-a", name="Озеро А", hours=0)
+    result = rank_locations([blank_b, solid, blank_a])
+    assert [entry.location_id for entry in result.entries] == ["solid", "blank-b", "blank-a"]
     assert [entry.rank for entry in result.ranked] == [1]
     assert not result.excluded[0].is_ranked
+    assert result.excluded[0].status is RankingStatus.EXCLUDED
 
 
 # --- Целевое окно и данные отчёта (FR-23, FR-26, FR-27) -----------------------

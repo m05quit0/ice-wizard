@@ -2,8 +2,13 @@
 
 Содержимое — то же, что в ``md``-файле (FR-30), но рассчитанное на взгляд в
 терминале: шапка прогона, таблица рейтинга с толщиной «сегодня» и по суткам,
-раздел «Замеры» с хроникой полевых замеров (1.6), раздел «ИСКЛЮЧЕНЫ»,
-предупреждения FR-39 и подвал с дисклеймером FR-38 и источниками данных FR-37.
+раздел «Замеры» с хроникой полевых замеров (1.6), раздел «НЕТ ДАННЫХ» — водоёмы,
+по которым считать нечего, — пометки о пригодности FR-25/FR-39 и подвал
+с дисклеймером FR-38 и источниками данных FR-37.
+Раздел «Предупреждения» (ICE-117) печатает только консоль: карточек водоёмов у
+неё нет, а в столбце «Статус» стоит лишь первая пометка короткой подписью — без
+раздела повод остался бы без числа и порога. В ``md``/``pdf`` тот же повод стоит
+пунктом карточки своего водоёма.
 Источники называются один раз, в подвале (ICE-91):
 сводка идёт строкой «имя источника — лицензия и условия (точки данных: …)» —
 точку выбирает локация (FR-03), поэтому в подписи источника она повторялась бы
@@ -118,7 +123,7 @@ def _line(cells: Sequence[str], widths: Sequence[int], align_right: Sequence[boo
 
 
 def render_console(report: Report) -> str:
-    """Отчёт для консоли: шапка, таблица, исключённые, предупреждения, дисклеймер.
+    """Отчёт для консоли: шапка, таблица, замеры, нет данных, пометки, дисклеймер.
 
     Возвращается текст с завершающим переводом строки: его печатает консоль, а
     тот же отчёт (в виде ``md``) пишется в файл (FR-30).
@@ -127,9 +132,9 @@ def render_console(report: Report) -> str:
     measurements = _measurements(report)
     if measurements:
         blocks.append(measurements)
-    excluded = _excluded(report)
-    if excluded:
-        blocks.append(excluded)
+    no_data = _no_data(report)
+    if no_data:
+        blocks.append(no_data)
     warnings = _warnings(report)
     if warnings:
         blocks.append(warnings)
@@ -191,7 +196,7 @@ def _common_initial_state(report: Report) -> str:
 
 
 def _rating(report: Report) -> str:
-    """Таблица рейтинга: исключённые строки в ней тоже есть (1.10)."""
+    """Таблица рейтинга: строки без данных стоят в ней тоже, места у них нет (1.10)."""
     days = day_days(report)
     header = ("#", "Водоём", "Лёд сегодня", *day_labels(days), "Снег", "Статус")
     return render_table(header, table_rows(report, days))
@@ -210,15 +215,19 @@ def _measurements(report: Report) -> str:
     return "\n".join(["Замеры:", *(f"  - {line}" for line in lines)])
 
 
-def _excluded(report: Report) -> str:
-    """Раздел «ИСКЛЮЧЕНЫ»: локация и все причины (FR-25, 1.10)."""
+def _no_data(report: Report) -> str:
+    """Раздел «НЕТ ДАННЫХ»: локация и причина, по которой места нет (FR-25, 1.10)."""
     if not report.excluded:
         return ""
-    return "\n".join(["ИСКЛЮЧЕНЫ:", *(f"  - {line}" for line in report.exclusion_lines)])
+    return "\n".join(["НЕТ ДАННЫХ:", *(f"  - {line}" for line in report.no_data_lines)])
 
 
 def _warnings(report: Report) -> str:
-    """Раздел «Предупреждения»: FR-39 и риск-флаги локаций (FR-26)."""
+    """Раздел «Предупреждения»: пометки о пригодности и риск-флаги локаций (FR-25, FR-39).
+
+    Единственное место со сводным списком прогона (ICE-117): в ``md``/``pdf`` тот
+    же повод стоит пунктом карточки своего водоёма, у консоли карточек нет.
+    """
     lines = list(report.warning_lines)
     lines.extend(
         f"{item.name}: отмечены риск-флаги (hazards): {', '.join(item.entry.hazards)}"

@@ -64,10 +64,8 @@ def test_example_config_parses() -> None:
     assert config.general.report_history_days == 5
     assert config.onset is not None
     assert config.onset.strategy == "water_cooling"
-    assert config.snow.cutoff == "exclude"
     assert config.melt.model == "conductive"
     assert config.data.min_coverage == pytest.approx(0.9)
-    assert config.ranking.exclude_thawing is False
     assert config.delivery.out == ("console",)
     # Штамп {date} в имени файла идёт по UTC (общий пояс расчёта — Москва, FR-30).
     assert config.delivery.time_zone == "UTC"
@@ -274,21 +272,18 @@ def test_step_seconds_must_be_whole_hours() -> None:
     _rejects(data, "кратен часу")
 
 
-def test_ranking_rejects_unknown_key() -> None:
-    """``ranking`` знает только фильтры: целевого дня среди ключей нет (FR-24, FR-25)."""
+def test_ranking_section_is_gone() -> None:
+    """Раздела ``ranking`` в схеме нет: жёстких фильтров нет и настраивать нечего (ICE-116)."""
     data = _example()
-    data["ranking"]["target_day"] = "last"
-    _rejects(data, "target_day")
+    data["ranking"] = {"exclude_thawing": True}
+    _rejects(data, "ranking")
 
 
 def test_ranking_params_for_run() -> None:
-    """Ранжирование получает ``ranking``, покрытие ``data`` и отсечку ``snow`` (ICE-42)."""
+    """Ранжирование получает порог покрытия ``data`` — и ничего больше (FR-25, ICE-116)."""
     config = _parse(_example())
     params = config.ranking_params()
-    assert params.exclude_thawing == config.ranking.exclude_thawing
-    assert params.exclude_above_zero == config.ranking.exclude_above_zero
     assert params.min_coverage == config.data.min_coverage
-    assert params.snow_cutoff == config.snow.cutoff
 
 
 def test_thresholds_are_passed_to_ranking() -> None:
@@ -731,7 +726,6 @@ def test_snow_params_from_config() -> None:
     data = _example()
     data["snow"]["density_new_kg_m3"] = 120.0
     data["snow"]["max_depth_m"] = 0.04
-    data["snow"]["cutoff"] = "flag"
     config = _parse(data)
     params = config.snow_params(config.locations[0])
     assert params.enabled is True
@@ -741,12 +735,11 @@ def test_snow_params_from_config() -> None:
     assert params.rain_snow_threshold_c == pytest.approx(0.5)
     assert config.snow.params().max_depth_m == pytest.approx(0.04)
     assert params.max_depth_m == pytest.approx(0.05)  # у локации своя отсечка (ICE-34)
-    assert params.cutoff == "flag"
     assert params.slush is True
     assert params.slush_density_kg_m3 == pytest.approx(DEFAULT_SLUSH_DENSITY_KG_M3)
 
 
-def test_snow_params_take_cutoff_from_location() -> None:
+def test_snow_params_take_max_depth_from_location() -> None:
     """Отсечка снега у локации своя: ``thresholds.snow_max_m`` доходит до модуля (ICE-34)."""
     data = _example()
     data["locations"][0]["thresholds"] = {"snow_max_m": 0.03}

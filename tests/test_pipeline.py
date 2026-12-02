@@ -38,9 +38,9 @@ from icewizard.providers.base import (
     WeatherProvider,
     hour_key,
 )
+from icewizard.ranking import WARNING_SNOW_BLOCKED, RankingStatus
 from icewizard.report import (
     CORRIDOR_NOTE,
-    DASH,
     Report,
     build_chart,
     build_ranking_chart,
@@ -745,8 +745,8 @@ def test_max_runtime_stops_remaining_locations() -> None:
 # --- Рейтинг и переключатели отчёта (FR-23, FR-26, FR-27, 1.8.D) ---------------
 
 
-def test_snow_cutoff_excludes_location_from_ranking() -> None:
-    """Снег глубже отсечки: локация остаётся в отчёте, но вне рейтинга с причиной (FR-23)."""
+def test_snow_deeper_than_cutoff_keeps_location_in_ranking() -> None:
+    """Снег глубже отсечки: локация остаётся в рейтинге с пометкой (FR-23, ICE-116)."""
     config = _config()
     provider = _StubProvider(snowfall_kg_m2=2.0)
     outcome = run_pipeline(
@@ -757,13 +757,14 @@ def test_snow_cutoff_excludes_location_from_ranking() -> None:
         clock=_clock(NOW),
     )
     row = _report(outcome).locations[0]
-    assert row.entry.rank is None
-    assert row.rank_text == DASH
-    assert row.entry.exclusions
+    assert row.entry.rank == 1
+    assert row.rank_text == "1"
+    assert row.entry.status is RankingStatus.WARN
+    assert WARNING_SNOW_BLOCKED in [note.code for note in row.entry.warnings]
     assert row.daily[-1].h_snow_m > config.snow.max_depth_m
-    # Статистика суток про снег не знает и считает только лёд (A-9): вне рейтинга локация
-    # оказывается по причине в строке рейтинга, а не по счётчику суток. Сутки целевого
-    # окна — календарные в поясе локации: их четыре, а не три (ICE-73).
+    # Статистика суток про снег не знает и считает только лёд (A-9): пометка о снеге
+    # места не отнимает, и счётчик суток тот же. Сутки целевого окна — календарные в
+    # поясе локации: их четыре, а не три (ICE-73).
     assert outcome.runs[0].day_stats().text() == "4 из 4 суток (лёд ≥ 7.0 см)"
 
 
@@ -909,10 +910,12 @@ def test_measurement_returns_ice_to_measured_thickness() -> None:
     assert run.report.measurements[0].starts is False
     assert run.report.measurements[0].ice_reset is True
     assert run.report.measurements[0].applied_at == datetime(2024, 12, 20, 6, tzinfo=UTC)
-    assert "лёд заведён заново от измеренной толщины" in run.report.measurements_text
+    assert "2024-12-20 09:00 MSK — снег 3.0 см, лёд 11.0 см" in run.report.measurements_text
     assert run.report.measurements[1].applied is False
+    assert run.report.measurements[1].applied_at is None
     assert "2025-01-20 00:00 MSK — снег 5.0 см, лёд 25.0 см" in run.report.measurements_text
-    assert "в расчёт не вошёл" in run.report.measurements_text
+    # Следа в расчёте строка не несёт: запись называет одни данные (1.10).
+    assert "не вошёл" not in run.report.measurements_text
 
 
 def test_calculated_hours_stay_before_measurement_hour() -> None:
@@ -974,8 +977,7 @@ def test_measurement_without_ice_zeroes_ice_and_seeds_slush() -> None:
     assert run.report.measurements[0].ice_reset is True
     assert run.report.measurements[0].starts is False
     assert run.report.measurements[0].values_text == "льда нет, снежура 4.0 см"
-    assert "лёд обнулён по замеру" in run.report.measurements_text
-    assert "льда нет, снег лёг в воду (1.8.E п.9)" in run.report.measurements_text
+    assert "2024-12-20 09:00 MSK — льда нет, снежура 4.0 см" in run.report.measurements_text
     assert "замер 2024-12-20 09:00 MSK (льда нет, снежура 4.0 см)" in run.initial_note
     assert "расчёт до него идёт своим ходом" in run.initial_note
     # Час до замера — расчёт (08:00 MSK), сам час начинает счёт с обнулённого льда.
@@ -1028,9 +1030,7 @@ def test_measurement_slush_soaks_the_layer_on_ice() -> None:
     record = wet.report.measurements[0]
     assert record.slush is True
     assert record.values_text == "снежура 3.0 см, лёд 20.0 см"
-    assert "снежура заведена по замеру: слой пропитан водой (1.8.E п.9)" in (
-        wet.report.measurements_text
-    )
+    assert "2024-12-20 09:00 MSK — снежура 3.0 см, лёд 20.0 см" in wet.report.measurements_text
     assert "снежура 3.0 см" in wet.initial_note  # строка старта говорит теми же словами
     seeded, plain = wet.states.points[index], dry.states.points[index]
     assert seeded.slush is True and seeded.m_water_kg_m2 > 0.0
@@ -1063,7 +1063,7 @@ def test_measurement_starts_row_when_configured_state_is_later() -> None:
     assert run.state_start == datetime(2024, 12, 19, 21, tzinfo=UTC)  # 20.12 00:00 MSK
     assert run.report.measurements[0].starts is True
     assert run.report.measurements[0].ice_reset is False
-    assert "от него заведён расчёт (начало ряда)" in run.report.measurements_text
+    assert "2024-12-20 00:00 MSK — снег 3.0 см, лёд 11.0 см" in run.report.measurements_text
 
 
 def test_modelled_onset_later_than_measurement_keeps_the_row_earlier() -> None:
@@ -1111,7 +1111,7 @@ def test_modelled_onset_later_than_measurement_keeps_the_row_earlier() -> None:
     assert run.states.points[index].h_ice_m == pytest.approx(0.11, abs=1e-3)
     assert run.report.measurements[0].starts is False
     assert run.report.measurements[0].ice_reset is True
-    assert "лёд заведён заново от измеренной толщины" in run.report.measurements_text
+    assert "2024-11-01 09:00 MSK — снег 3.0 см, лёд 11.0 см" in run.report.measurements_text
 
 
 def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
@@ -1207,7 +1207,7 @@ def test_observation_before_onset_says_the_fate_of_the_snow(slush: bool, verdict
         assert verdict in run.initial_note
     else:
         assert "снег наблюдения" not in run.initial_note
-    assert "снег заведён по замеру" in run.report.measurements_text
+    assert run.report.measurements[0].snow_reset is True
     assert run.states.m_snow_kg_m2 == pytest.approx(0.0)
 
 

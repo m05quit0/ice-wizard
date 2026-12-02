@@ -47,6 +47,8 @@ from icewizard.report.chart import (
     ICE_FILL,
     ICE_HEIGHT,
     INK,
+    MARGIN_LEFT,
+    MARGIN_RIGHT,
     MEASUREMENT,
     MUTED,
     PRECIP,
@@ -237,11 +239,12 @@ def _location(
 
 
 def _target_row(item: LocationReport) -> DailyBreakdown:
-    """Сутки разбивки, которые называет правый край картинки: целевые сутки строки (FR-24).
+    """Сутки разбивки, в которые попал целевой момент строки (FR-24).
 
-    Подписи у края берутся у целевого часа ранжирования, а средние и суммы суток —
-    у тех суток, в которые он попал: у дней и часов на картинке одна и та же сетка
-    (P2), поэтому проверка берёт сутки так же, как их берёт вёрстка.
+    Величины самого момента (толщина льда и снег в шапке картинки, ICE-118) проверяются по
+    строке отчёта, а средние и суммы суток — по тем суткам, в которые он попал: у дней и
+    часов на картинке одна и та же сетка (P2), поэтому проверка берёт сутки так же, как их
+    берёт вёрстка.
     """
     day = item.entry.target_day
     assert day is not None, "у строки нет целевого момента"
@@ -479,6 +482,50 @@ def test_day_grid_covers_every_day_while_labels_stay_stepped() -> None:
     assert 0 < len(drawn) < len(chart.days)
 
 
+def test_scale_is_printed_on_both_edges_without_value_labels() -> None:
+    """Шкала подписана у обоих краёв дорожки, а подписей величин у края нет (ICE-118).
+
+    У длинного окна правый край далеко от левого, и владелец попросил поставить справа ту
+    же шкалу, что и слева: величину читают по ближней к ней шкале, а не через весь лист.
+    Подписи отдельных значений у края убраны: числа целевого момента названы в шапке
+    картинки (FR-32), а слово у края дорожки повторяло бы то, что видно по линии и заливке,
+    и спорило бы за одно место с числами шкалы. Поля листа равны, поэтому деления стоят
+    зеркально, а область данных идёт по центру картинки.
+    """
+    chart = build_chart(_location())
+    assert chart is not None
+    assert MARGIN_RIGHT == MARGIN_LEFT  # зеркальные поля: у обеих шкал одна ширина
+    assert chart.x_left == pytest.approx(MARGIN_LEFT)
+    assert chart.width == int(round(chart.x_right + MARGIN_RIGHT))
+    for track in chart.tracks:
+        for value in track.ticks:
+            y = track.y(value)
+            text = track.tick_text(value)
+            labels = [
+                prim
+                for prim in chart.primitives
+                if isinstance(prim, Text) and prim.text == text and prim.y == pytest.approx(y)
+            ]
+            # Одно и то же число стоит у обоих краёв дорожки, на одной с ним высоте.
+            assert {prim.x for prim in labels} == {chart.x_left - 9, chart.x_right + 9}
+            ticks = [
+                prim
+                for prim in chart.primitives
+                if isinstance(prim, Line)
+                and prim.y0 == pytest.approx(y)
+                and prim.y1 == pytest.approx(y)
+                and (
+                    (prim.x0, prim.x1) == pytest.approx((chart.x_left - 5, chart.x_left))
+                    or (prim.x0, prim.x1) == pytest.approx((chart.x_right, chart.x_right + 5))
+                )
+            ]
+            assert len(ticks) == 2  # засечка с каждой стороны своей шкалы
+    # Подписей величин у края нет: слово с числом целевого момента стоит только в шапке,
+    # а у дорожек — одни числа шкалы.
+    value_words = ("ЛЁД ", "СНЕГ ", "СНЕЖУРА ", "МАКС ", "МИН ", "ВЕТЕР ", "ОБЛАЧНОСТЬ ", "ОСАДКИ ")
+    assert not [text for text in _inside_labels(chart) if text.startswith(value_words)]
+
+
 def test_all_labels_fit_the_stroke_font() -> None:
     """Все слова картинки покрыты шрифтом: рамки на месте буквы нет (NFR-9).
 
@@ -584,6 +631,22 @@ def test_snow_steps_stand_on_snow_values() -> None:
 
 
 # --- Дорожка снега: заливка на обе стороны нуля — снежура (1.8.E п.9, ICE-98, ICE-101) ---
+
+
+def _inside_labels(chart: Chart) -> list[str]:
+    """Слова между верхом первой дорожки и низом последней — подписи дорожек и шкал.
+
+    Шапка и подвал в них не входят: шапка называет величины целевого момента (ICE-118), а
+    подвал — расшифровки значков, заливки и меток. Проверки о крае дорожки говорят о том,
+    что стоит внутри рамок, поэтому и слова берутся из этой полосы.
+    """
+    plot_top = chart.tracks[0].plot_top
+    plot_bottom = chart.tracks[-1].bottom
+    return [
+        prim.text
+        for prim in chart.primitives
+        if isinstance(prim, Text) and plot_top <= prim.y <= plot_bottom
+    ]
 
 
 def _slush_indexes(item: LocationReport) -> list[int]:
@@ -773,24 +836,24 @@ def test_window_without_slush_keeps_the_snow_track_plain() -> None:
     assert "СНЕЖУРА" not in " ".join(chart.footer)
 
 
-def test_slush_is_named_where_the_layer_lies() -> None:
-    """Снежура названа словом там, где нарисована: у края дорожки, в шапке и в подвале (ICE-101).
+def test_slush_word_follows_the_layer_state() -> None:
+    """Слово «снежура» называет состояние слоя, а место его задаёт знак линии (ICE-98, ICE-101).
 
-    Подпись величины у правого края называет слой пропитанным водой, а место подписи берётся
-    у знака уровня: мокрый слой на льду стоит выше нуля, слой в воде — ниже. И слово, и место
-    берутся из того же состояния слоя, что и высота линии: подпись, обещавшая снег там, где
-    нарисована вода, врала бы о картинке (P1). Поэтому же подпись «СНЕЖУРА» у суток на льду
-    стоит выше нуля — знак отвечает за место, а не за мокрость (ICE-101). Расшифровка знака и
-    заливки стоит в подвале тогда и только тогда, когда на дорожке есть сутки со снежурой:
-    картинка объясняет то, что на ней нарисовано, и молчит о том, чего нет (P7).
+    Подписей величин у края дорожки больше нет (ICE-118), поэтому состояние слоя названо
+    шапкой картинки — там же, где стоит и толщина слоя в целевой момент. Слово и толщина
+    берутся из одного состояния слоя, что и линия на дорожке: шапка, обещавшая снег там, где
+    нарисована вода, врала бы о картинке (P1). Место слоя читают по знаку
+    (``snow_level_m``): мокрый слой на льду стоит выше нуля, слой в воде — ниже, и знак
+    отвечает за место, а не за мокрость (ICE-101). Расшифровка знака и заливки стоит в
+    подвале тогда и только тогда, когда на дорожке есть сутки со снежурой: картинка
+    объясняет нарисованное и молчит о том, чего нет (P7).
     """
-    # Мокрый слой на льду: подпись стоит там же, где линия, — выше нуля, хотя слой мокрый.
+    # Мокрый слой на льду: шапка называет его снежурой, а знак величины положительный.
     # Стык этих рядов — начало суток 04.01 по МСК, поэтому цель (полдень 04.01) лежит
     # внутри суток со снежурой, а не на их конце (FR-24, ICE-101).
     wet_on_ice = _location(hours=ARCHIVE_HOURS + 48, forecast_from_hour=DAY_4_HOURS.start)
     # Мокрый слой в воде: замер «льда нет» (1.6) в целевом часу оставляет слой на воде,
-    # и та же подпись уезжает под нулевую линию: за местом подписи стоит знак того же
-    # целевого часа (P1).
+    # и слово то же, а знак величины отрицательный (P1).
     target_hour = wet_on_ice.entry.target_index
     wet_in_water = _location(
         hours=ARCHIVE_HOURS + 48,
@@ -798,7 +861,7 @@ def test_slush_is_named_where_the_layer_lies() -> None:
         no_temp=range(target_hour, ARCHIVE_HOURS + 48),
         ice_free_hour=target_hour,
     )
-    # Сухой слой на льду: подпись называет снег и стоит выше нуля.
+    # Сухой слой на льду: шапка называет снег.
     solid = _location(hours=ARCHIVE_HOURS + 24)
     assert wet_on_ice.entry.slush and wet_in_water.entry.slush and not solid.entry.slush
     assert wet_on_ice.entry.snow_level_m > 0.0  # мокрый, но на льду: знак положительный
@@ -807,41 +870,35 @@ def test_slush_is_named_where_the_layer_lies() -> None:
     in_water = build_chart(wet_in_water)
     plain = build_chart(solid)
     assert above is not None and in_water is not None and plain is not None
-    label = next(text for text in above.labels if text.startswith("СНЕЖУРА"))
-    assert label == f"СНЕЖУРА {cm_value(wet_on_ice.entry.h_snow_m)}"
-    text = next(prim for prim in above.primitives if isinstance(prim, Text) and prim.text == label)
-    assert text.y < _track(above, "ТОЛЩИНА СНЕГА, СМ").y(0.0)  # мокрый, но на льду: выше нуля
-    assert "СНЕЖУРА" in " ".join(above.subtitle)
+    # Мокрый слой на льду: слово «снежура» и толщина слоя — одной строкой шапки.
+    assert f"СНЕЖУРА {cm_value(wet_on_ice.entry.h_snow_m)} СМ" in " ".join(above.subtitle)
     assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in above.footer)
-    # Тот же слой, но в воде: слово то же, место — под нулевой линией.
-    deep = next(text for text in in_water.labels if text.startswith("СНЕЖУРА"))
-    assert deep == f"СНЕЖУРА {cm_value(wet_in_water.entry.h_snow_m)}"
-    sunk = next(
-        prim for prim in in_water.primitives if isinstance(prim, Text) and prim.text == deep
-    )
-    assert sunk.y > _track(in_water, "ТОЛЩИНА СНЕГА, СМ").y(0.0)  # под нулём: слой в воде
-    assert "СНЕЖУРА" in " ".join(in_water.subtitle)
+    # Тот же слой, но в воде: слово то же, а место называет знак, не слово.
+    assert f"СНЕЖУРА {cm_value(wet_in_water.entry.h_snow_m)} СМ" in " ".join(in_water.subtitle)
     assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in in_water.footer)
-    # Сухой слой на льду назван снегом, и подпись его стоит выше нуля.
-    snow_label = next(text for text in plain.labels if text.startswith("СНЕГ "))
-    assert snow_label == f"СНЕГ {cm_value(solid.entry.h_snow_m)}"
-    on_ice = next(
-        prim for prim in plain.primitives if isinstance(prim, Text) and prim.text == snow_label
-    )
-    assert on_ice.y < _track(plain, "ТОЛЩИНА СНЕГА, СМ").y(0.0)
+    # Сухой слой на льду назван снегом, и снежуры у него нет ни в шапке, ни в подвале.
+    assert f"СНЕГ {cm_value(solid.entry.h_snow_m)} СМ" in " ".join(plain.subtitle)
+    assert "СНЕЖУРА" not in " ".join(plain.subtitle)
     assert "СНЕЖУРА" not in " ".join(plain.footer)
+    # Слова с числом у края дорожки нет: величины читают по шкале (ICE-118).
+    for drawn in (above, in_water, plain):
+        assert not [
+            text for text in _inside_labels(drawn) if text.startswith(("СНЕЖУРА", "СНЕГ "))
+        ]
     # Снежура есть в окне, но не в целевом часе: вода из слоя ушла к 05.01, и целевые
-    # сутки стоят сухими. Заливка на дорожке есть — расшифровка нужна, — а подпись у края
-    # называет снег, потому что целевой час на льду и без воды (FR-24, ICE-101). Прогон
-    # взят в UTC: у полудня цели свой час в каждом поясе, и сухие сутки у UTC — свои.
+    # сутки стоят сухими. Заливка на дорожке есть — расшифровка нужна, — а шапка называет
+    # снег, потому что целевой час на льду и без воды (FR-24, ICE-101). Прогон взят в UTC:
+    # у полудня цели свой час в каждом поясе, и сухие сутки у UTC — свои.
     mixed = _location(
         hours=ARCHIVE_HOURS + 72, forecast_from_hour=ARCHIVE_HOURS + 28, timezone="UTC"
     )
     chart = build_chart(mixed)
     assert chart is not None
     assert not mixed.entry.slush and _slush_indexes(mixed)
-    assert any(text.startswith("СНЕГ ") for text in chart.labels)
-    assert not [text for text in chart.labels if text.startswith("СНЕЖУРА")]
+    assert f"СНЕГ {cm_value(mixed.entry.h_snow_m)} СМ" in " ".join(chart.subtitle)
+    assert not [
+        text for text in _inside_labels(chart) if text.startswith(("СНЕЖУРА", "СНЕГ "))
+    ]
     assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in chart.footer)
 
 
@@ -1118,8 +1175,8 @@ def test_measurement_out_of_row_leaves_no_mark() -> None:
     """Замер, не вошедший в ряд, метки не оставляет — и подвал о ней молчит (P7).
 
     Метка обещает, что с этого часа дорожки идут от измеренного; там, где этого не
-    случилось, вертикаль врала бы о данных. О том, что замер не вошёл, говорит строка
-    отчёта, а картинка о нём молчит — как молчала бы о любой чужой величине.
+    случилось, вертикаль врала бы о данных. О том, что замер не вошёл, говорит запись
+    отчёта (``applied``), а картинка о нём молчит — как молчала бы о любой чужой величине.
     """
     hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
     chart = build_chart(_location(measurements=(_measurement(hour, applied=False),)))
@@ -1281,11 +1338,26 @@ def test_wind_and_cloud_tracks_are_drawn() -> None:
         for prim in cloud_fills
         for point in prim.points[-2:]
     )
-    # Средние за сутки величины подписаны у правого края теми же числами.
-    last = _target_row(item)
-    assert last.wind_ms is not None and last.cloud_fraction is not None
-    assert f"ВЕТЕР {last.wind_ms:.1f}" in chart.labels
-    assert f"ОБЛАЧНОСТЬ {last.cloud_fraction * 100:.0f}" in chart.labels
+    # Величины целевых суток стоят на числах отчёта: шаг ветра и верх заливки облачности
+    # этих суток — на величинах строки разбивки. Слов у края дорожки нет (ICE-118): числа
+    # читают по шкале, а не по подписи.
+    target = _target_row(item)
+    assert target.wind_ms is not None and target.cloud_fraction is not None
+    column = item.daily.index(target)
+    left, right = chart.x_of(column), chart.x_of(column + 1)
+    assert any(
+        (round(prim.x0, 3), round(prim.y0, 3))
+        == (round(left, 3), round(wind.y(target.wind_ms), 3))
+        and (round(prim.x1, 3), round(prim.y1, 3))
+        == (round(right, 3), round(wind.y(target.wind_ms), 3))
+        for prim in wind_steps
+    )
+    cloud_points = {(round(x, 3), round(y, 3)) for prim in cloud_fills for x, y in prim.points}
+    assert (round(left, 3), round(cloud.y(target.cloud_fraction), 3)) in cloud_points
+    assert (round(right, 3), round(cloud.y(target.cloud_fraction), 3)) in cloud_points
+    assert not [
+        text for text in _inside_labels(chart) if text.startswith(("ВЕТЕР ", "ОБЛАЧНОСТЬ "))
+    ]
 
 
 # --- Дорожка осадков: столбики суток и значки вида (ICE-87, FR-30) --------------
@@ -1436,10 +1508,11 @@ def test_precip_track_shows_daily_sums_and_kind_icons() -> None:
         assert all(high <= precip.y_top for _, high in map(_y_range, column))
         if row.precip_kg_m2 is not None:
             assert all(high <= precip.y(row.precip_kg_m2) for _, high in map(_y_range, column))
-    # Подпись правого края называет сумму целевых суток — ту же, что у столбика.
+    # Слов у края дорожки нет (ICE-118): сумма целевых суток стоит столбиком, и её число
+    # читают по шкале, а не по подписи.
     target = _target_row(item)
     assert target.precip_kg_m2 is not None
-    assert f"ОСАДКИ {target.precip_kg_m2:.1f}" in chart.labels
+    assert not [text for text in _inside_labels(chart) if text.startswith("ОСАДКИ ")]
     # Расшифровка значков стоит в подвале: не на всяком окне она видна в подписи.
     assert "КАПЛЯ ДОЖДЬ" in " ".join(chart.footer)
 
@@ -1605,10 +1678,11 @@ def test_chart_days_follow_location_timezone() -> None:
     # Первый час ряда — 03:00 МСК, поэтому первые сутки Москвы короче на три часа.
     assert moscow.daily[0].hours == 21 and utc.daily[0].hours == 24
     # Целевые сутки — сутки полудня цели (FR-24): стык стоит на 03.01 в 00:00 МСК, это
-    # ещё ночь, поэтому цель — полдень тех же суток, 03.01, и подпись величины отвечает
-    # её толщине, а не последним суткам ряда.
+    # ещё ночь, поэтому цель — полдень тех же суток, 03.01, и толщину в ней называет шапка
+    # картинки, а не подпись у края дорожки (ICE-118): у дорожек стоят одни числа шкалы.
     assert moscow.entry.target_day == date(2025, 1, 3)
-    assert f"ЛЁД {cm_value(moscow.entry.h_ice_m)}" in moscow_chart.labels
+    assert f"ЛЁД {cm_value(moscow.entry.h_ice_m)} СМ" in " ".join(moscow_chart.subtitle)
+    assert not [text for text in _inside_labels(moscow_chart) if text.startswith("ЛЁД ")]
 
 
 def test_header_and_footer_carry_model_attribution_and_note() -> None:

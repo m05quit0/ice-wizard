@@ -27,7 +27,6 @@ from icewizard.models import PRESET_MODELS
 from icewizard.models.base import IceState, PrecipType
 from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
 from icewizard.ranking import (
-    EXCLUSION_ICE_BELOW_MIN,
     EXCLUSION_NO_DATA,
     WARNING_MELT_24H,
     Ranking,
@@ -318,17 +317,17 @@ def _raw_report(thresholds: RankingThresholds, locations: tuple[LocationReport, 
 
 
 def test_report_keeps_ranking_order() -> None:
-    """Порядок отчёта — порядок ранжирования: рейтинг по FR-26, затем исключённые (1.10)."""
+    """Порядок отчёта — порядок ранжирования: рейтинг по FR-26, затем строки без данных (1.10)."""
     report = _report(
         [
-            _Case(location_id="snowy", name="Озеро Снежное", snow_kg_m2=0.5),
+            _Case(location_id="blank", name="Озеро Пустое", hours=0),
             _Case(location_id="thick", name="Озеро Толстое", h_ice_m=0.20),
             _Case(location_id="mid", name="Озеро Среднее", h_ice_m=0.12),
         ]
     )
     assert [item.location_id for item in report.ranked] == ["thick", "mid"]
-    assert [item.location_id for item in report.excluded] == ["snowy"]
-    assert [item.location_id for item in report.locations] == ["thick", "mid", "snowy"]
+    assert [item.location_id for item in report.excluded] == ["blank"]
+    assert [item.location_id for item in report.locations] == ["thick", "mid", "blank"]
     assert [item.entry.rank for item in report.ranked] == [1, 2]
     assert report.best is not None and report.best.location_id == "thick"
     assert report.ranked[1].rank_text == "2"
@@ -336,16 +335,16 @@ def test_report_keeps_ranking_order() -> None:
 
 
 def test_details_follow_the_ranking_order() -> None:
-    """Тело отчёта идёт в порядке рейтинга: сперва места подряд, затем исключённые (1.10, FR-26).
+    """Тело отчёта идёт в порядке рейтинга: сперва места подряд, затем строки без данных (1.10).
 
     По карточкам читатель сверяет отчёт с рейтингом, поэтому порядок у них общий: «1.»
-    стоит первым, дальше по местам, а исключённые — в конце и в порядке конфига. Один
-    порядок на все каналы задаёт :class:`Report`, и вёрстка его не пересобирает (P2) —
-    иначе на картинке места шли бы одним порядком, а в тексте другим.
+    стоит первым, дальше по местам, а строки без данных — в конце и в порядке конфига.
+    Один порядок на все каналы задаёт :class:`Report`, и вёрстка его не пересобирает
+    (P2) — иначе на картинке места шли бы одним порядком, а в тексте другим.
     """
     report = _report(
         [
-            _Case(location_id="snowy", name="Озеро Снежное", snow_kg_m2=0.5),
+            _Case(location_id="blank", name="Озеро Пустое", hours=0),
             _Case(location_id="thick", name="Озеро Толстое", h_ice_m=0.20),
             _Case(location_id="mid", name="Озеро Среднее", h_ice_m=0.12),
         ]
@@ -354,32 +353,36 @@ def test_details_follow_the_ranking_order() -> None:
     assert headings == [
         "### 1. Озеро Толстое (`thick`)",
         "### 2. Озеро Среднее (`mid`)",
-        "### Озеро Снежное (`snowy`) — вне рейтинга",
+        "### Озеро Пустое (`blank`) — нет данных",
     ]
     # Тот же порядок, что у строк отчёта: тело не переставляет и не сортирует их само.
     assert headings == [
         f"### {item.rank_text}. {item.name} (`{item.location_id}`)"
         if item.entry.rank is not None
-        else f"### {item.name} (`{item.location_id}`) — вне рейтинга"
+        else f"### {item.name} (`{item.location_id}`) — нет данных"
         for item in report.locations
     ]
 
 
-def test_report_exclusion_lines_are_named() -> None:
-    """Раздел «ИСКЛЮЧЕНЫ» называет локацию и причину целиком (FR-25, 1.10)."""
-    report = _single(
-        _Case(
-            location_id="thin",
-            name="Озеро X",
-            hours=12,
-            h_ice_m=0.03,
-            min_ice_m=0.10,
-            comfortable_ice_m=0.15,
-        )
-    )
-    line = report.exclusion_lines[0]
-    assert line.startswith("Озеро X — лёд ")
-    assert "порога" in line
+def test_report_no_data_lines_are_named() -> None:
+    """Раздел «НЕТ ДАННЫХ» называет локацию и повод целиком (FR-25, 1.10)."""
+    report = _report([_Case(location_id="blank", name="Озеро X", hours=0)])
+    entry = report.locations[0].entry
+    assert entry.exclusion is not None
+    line = report.no_data_lines[0]
+    assert line == f"Озеро X — {entry.exclusion.text}"
+
+
+def test_location_without_data_says_no_data_for_its_place() -> None:
+    """В карточке у строки без места стоит «нет данных», а не номер (ICE-116).
+
+    Номер обещал бы место в рейтинге, а его у такой строки нет: она стоит в
+    отчёте ради повода, по которому считать нечего (FR-25), и подпись говорит
+    об этом тем же словом, что и заголовок карточки.
+    """
+    report = _report([_Case(location_id="blank", name="Озеро X", hours=0)])
+    assert "- **Место:** нет данных" in render_markdown(report)
+    assert not report.locations[0].entry.is_ranked
 
 
 def test_report_warning_lines_are_named() -> None:
@@ -399,6 +402,33 @@ def test_report_warning_lines_are_named() -> None:
     assert report.warning_lines == (
         f"Озеро Сенеж: лёд {m_to_cm(entry.h_ice_m):.1f} см ниже комфорта 20.0 см",
     )
+
+
+def test_markdown_keeps_warnings_in_cards_not_a_section() -> None:
+    """Раздела «Предупреждения» в ``md`` нет: пометка стоит пунктом карточки (ICE-117).
+
+    Сводка на прогон повторяла бы то, что уже сказано пунктами карточек, а читают
+    пометку там, где стоят числа, которых она касается (решение владельца).
+    Консоль свой сводный раздел сохраняет: карточек у неё нет, и в столбце
+    «Статус» стоит только первая пометка короткой подписью.
+    """
+    report = _report(
+        [
+            _Case(location_id="spring", name="Озеро Родниковое", hazards=("родники",)),
+            _Case(location_id="snowy", name="Озеро Снежное", snow_kg_m2=0.5),
+        ]
+    )
+    assert report.warning_lines  # без пометок проверять было бы нечего
+    text = render_markdown(report)
+    assert "## Предупреждения" not in text
+    assert "- **Предупреждение:**" in text
+    assert "- **Риск-флаги:** родники" in text
+    # Пометок не убыло и в машинном канале: их там столько же, сколько в сводке.
+    payload = report_dict(report)
+    assert sum(len(item["warnings"]) for item in payload["locations"]) == len(
+        report.warning_lines
+    )
+    assert "Предупреждения:" in render_console(report).splitlines()
 
 
 def test_report_dropped_lines_name_location_and_reason() -> None:
@@ -937,13 +967,13 @@ def test_status_label_shows_short_reason() -> None:
     excluded = replace(
         _entry(),
         status=RankingStatus.EXCLUDED,
-        exclusions=(RankingNote(EXCLUSION_ICE_BELOW_MIN, "лёд 4.1 см < порога 7.0 см"),),
+        exclusions=(RankingNote(EXCLUSION_NO_DATA, "данных за период нет"),),
     )
-    assert status_label(excluded) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_ICE_BELOW_MIN]})"
+    assert status_label(excluded) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_NO_DATA]})"
     unknown = replace(excluded, exclusions=(RankingNote("new_filter", "новая причина"),))
     assert status_label(unknown) == "EXCLUDED (new_filter)"
     both = replace(excluded, warnings=(RankingNote(WARNING_MELT_24H, "идёт таяние"),))
-    assert status_label(both) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_ICE_BELOW_MIN]})"
+    assert status_label(both) == f"EXCLUDED ({SHORT_REASONS[EXCLUSION_NO_DATA]})"
 
 
 def test_cm_and_number_text() -> None:
@@ -1039,6 +1069,7 @@ def test_console_report_has_header_table_and_footer() -> None:
         assert value is not None and cm_value(value) in row
 
     assert "ИСКЛЮЧЕНЫ:" not in text
+    assert "НЕТ ДАННЫХ:" not in text
     assert "Предупреждения:" not in text
     # Подвал называет источник сводкой (ICE-91): одна подпись с точками данных прогона,
     # а не строка на каждый ряд — иначе лицензия повторялась бы у каждого водоёма.
@@ -1050,7 +1081,7 @@ def test_console_report_has_header_table_and_footer() -> None:
 
 
 def test_console_names_reasons_and_dashes_missing_values() -> None:
-    """Причины названы целиком, а строка без данных — прочерки, а не нули (FR-25, P7)."""
+    """Поводы названы целиком, а строка без данных — прочерки, а не нули (FR-25, P7)."""
     report = _report(
         [
             _Case(
@@ -1064,11 +1095,16 @@ def test_console_names_reasons_and_dashes_missing_values() -> None:
         ]
     )
     text = render_console(report)
-    assert "ИСКЛЮЧЕНЫ:" in text
-    assert "  - Озеро Снежное — " in text
+    lines = text.splitlines()
+    assert "НЕТ ДАННЫХ:" in lines
     assert "  - Озеро Пустое — " in text
-    assert "Предупреждения:" in text
-    assert "  - Озеро Родниковое: отмечены риск-флаги (hazards): родники" in text
+    assert "Предупреждения:" in lines
+    assert "  - Озеро Родниковое: отмечены риск-флаги (hazards): родники" in lines
+    # Непригодность к целевому моменту — пометка рядом с величинами, а не пропажа из
+    # рейтинга (ICE-116): у снежной локации место есть, и повод назван там же.
+    assert any(line.startswith("  - Озеро Снежное: ") for line in lines)
+    snowy = next(item for item in report.locations if item.location_id == "snowy")
+    assert snowy.rank_text != DASH
 
     blank = next(
         line for line in text.splitlines() if line.startswith(DASH) and "Озеро Пустое" in line
@@ -1573,29 +1609,32 @@ def _record(
     )
 
 
-def test_measurement_texts_name_values_and_effect() -> None:
-    """Замер в отчёте: величины как измерены, след в расчёте — словами (1.6, P7).
+def test_measurement_text_names_values_while_effect_stays_apart() -> None:
+    """Строка замера несёт одни данные, а след в расчёте живёт отдельно (1.6, 1.10, P7).
 
     «Лёд не измерен» — не ноль, а именно «не измерен» (P7): измерение толщины
-    требует лунки, и владелец её не всегда пробивает. След замера тоже не может
-    молчать (P7): замер либо завёл ряд, либо вернул лёд к измеренной толщине,
-    либо остался вне часов расчёта.
+    требует лунки, и владелец её не всегда пробивает. След замера (завёл ряд,
+    вернул лёд к измеренной толщине, остался вне часов расчёта) — это работа
+    расчёта, а не наблюдение: списка замеров он не засоряет и остаётся своим
+    свойством ``effect_text``, которое берёт машинный канал (``json``).
     """
     unmeasured = _record(snow_depth_m=0.04, ice_thickness_m=None)
     assert unmeasured.values_text == "снег 4.0 см, лёд не измерен"
     assert unmeasured.applied is False
     assert "в расчёт не вошёл" in unmeasured.effect_text
-    assert unmeasured.text(MOSCOW).endswith(unmeasured.effect_text)
+    assert unmeasured.text(MOSCOW) == "2025-01-01 03:00 MSK — снег 4.0 см, лёд не измерен"
 
     starter = _record(applied_at=START, starts=True)
     assert starter.applied is True
     assert starter.values_text == "снег 3.0 см, лёд 11.0 см"
     assert starter.effect_text == "от него заведён расчёт (начало ряда)"
+    assert starter.text(MOSCOW).endswith("— снег 3.0 см, лёд 11.0 см")
 
     late = _record(applied_at=START + timedelta(hours=3), ice_reset=True, snow_reset=True)
     assert "лёд заведён заново от измеренной толщины" in late.effect_text
     assert "снег заведён по замеру" in late.effect_text
     assert "в ряду встал с 2025-01-01T03:00:00+00:00" in late.effect_text
+    assert "заведён" not in late.text(MOSCOW)
 
     idle = _record(snow_depth_m=0.0, ice_thickness_m=None, applied_at=START)
     assert "заводить оказалось нечего" in idle.effect_text
@@ -1660,7 +1699,9 @@ def test_measurements_appear_in_every_format() -> None:
 
     Замеров у локации бывает несколько, и отчёт называет все (P7): по хронике
     видно, чем ряд подтверждён и чего в нём не хватает. Каждый канал показывает
-    её своим способом, но одними и теми же словами модели (FR-30, P2).
+    её своим способом, но одними и теми же данными — момент и измеренные величины
+    (FR-30, P2), — а след в расчёте запись не несёт: его словами выгружает один
+    ``json`` (поле ``effect``).
     """
     starter = _record(applied_at=START, starts=True)
     skipped = _record(
@@ -1684,6 +1725,10 @@ def test_measurements_appear_in_every_format() -> None:
     assert "- **Замеры:**\n" in markdown
     for record in (starter, skipped):
         assert f"  - {record.text(item.meta.timezone)}" in markdown
+    # Запись называет одни данные: следа в расчёте нет ни в md, ни в консоли, ни в csv.
+    assert starter.effect_text not in markdown
+    assert starter.effect_text not in "\n".join(console)
+    assert skipped.effect_text not in item.measurements_text
 
     csv_rows = list(csv.reader(io.StringIO(render_csv(report))))
     cells = dict(zip(columns(report), csv_rows[1], strict=True))
