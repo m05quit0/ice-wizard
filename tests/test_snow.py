@@ -259,6 +259,30 @@ def test_state_seed_without_snow_module_is_an_error() -> None:
         integrate(hours, model="energy", init_state=ICE_10CM, seeds=(_observed_seed(0),))
 
 
+def test_state_seed_outside_the_row_is_an_error() -> None:
+    """Зерно вне ряда — ошибка, а не потерянный замер (P7, 1.6).
+
+    Ряд, обрезанный вызывающим (окно отчёта, коридор, отрезок сверки), обязан
+    пересесть и зёрна: индекс, оставшийся от полного ряда, замер бы не завёл, а
+    расчёт молча пошёл бы без него — то же «наблюдение не применено», от которого
+    проект защищается везде (1.8.A).
+    """
+    hours = _hours(6, -10.0)
+    with pytest.raises(ValueError, match="вне ряда"):
+        integrate(
+            hours, model="energy", init_state=ICE_10CM, seeds=(StateSeed(index=6, h_ice_m=0.3),)
+        )
+    with pytest.raises(ValueError, match="вне ряда"):
+        integrate(
+            hours, model="energy", init_state=ICE_10CM, seeds=(StateSeed(index=-1, h_ice_m=0.3),)
+        )
+    # Последний час ряда — уже внутри: заводить его ядро вправе.
+    last = integrate(
+        hours, model="energy", init_state=ICE_10CM, seeds=(StateSeed(index=5, h_ice_m=0.3),)
+    )
+    assert last.points[5].h_ice_m > 0.3
+
+
 # --- Снежура: снег в воде (1.8.E п.9) -----------------------------------------
 
 
@@ -620,6 +644,27 @@ def test_snow_melts_before_ice() -> None:
     assert snowed.h_ice_m < 0.10
     bare = integrate(hours, model="energy", init_state=ICE_10CM)
     assert snowed.h_ice_m > bare.h_ice_m  # часть энергии ушла в снег
+
+
+def test_melt_absorbed_by_snow_leaves_no_ice() -> None:
+    """Снег съел всю энергию часа — прирост льда ровно ноль, без «льда» из шума (1.8.E п.5).
+
+    Наивная сумма ``dh_ice + съеденная_масса/ρ`` оставляет пылинку в 1e-21 м: в состоянии
+    она ничем не отличима от настоящего льда, и в следующих часах читается по ``h_ice > 0``
+    — как будто снег лежит на льду, а не в воде (1.8.B), и тогда вода его не ест. Ноль
+    здесь — часть контракта: прирост ровно ``0.0``, а не ±шум.
+    """
+    cover = SnowCover(SnowParams())
+    dh_ice_m = -6.054156879626643e-05  # час, на котором наивная сумма даёт 6.776e-21 м
+    demand_kg_m2 = -dh_ice_m * RHO_ICE_KG_M3
+    assert dh_ice_m + min(demand_kg_m2, 1.0) / RHO_ICE_KG_M3 != 0.0  # «пылинка» есть
+    step = cover.melt(SnowColumn(m_snow_kg_m2=1.0), dh_ice_m)
+    assert step.dh_ice_m == 0.0
+    assert step.column.m_snow_kg_m2 == pytest.approx(1.0 - demand_kg_m2)
+    # Тонкому слою той же энергии не хватает: остаток идёт в лёд (снег тает первым, п.5).
+    thin = cover.melt(SnowColumn(m_snow_kg_m2=0.01), dh_ice_m)
+    assert thin.dh_ice_m == pytest.approx(dh_ice_m + 0.01 / RHO_ICE_KG_M3)
+    assert thin.dh_ice_m < 0.0
 
 
 def test_full_melt_out_takes_snow_with_it() -> None:

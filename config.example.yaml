@@ -36,9 +36,16 @@ onset:
   strategy: water_cooling        # water_cooling | air_temp_negative | fdd_threshold
   season_start: 2024-10-15       # раньше этой даты льдообразование не ищем
   fdd_threshold_k_day: 5.0       # порог для strategy: fdd_threshold
-  bulk_coefficient_w_m2k: 15.0   # остывание воды через поверхность (калибруемое)
+  bulk_coefficient_w_m2k: 25.0   # остывание воды через поверхность; калибровано по 41 замеру
+                                 #   владельца вместе со слоем перемешивания (Q9, ICE-125)
   air_temp_threshold_c: 0.0      # порог суточной средней для strategy: air_temp_negative
   water_temp_start_c: 4.0        # [!] T_w на season_start для initial_state: auto
+  mixed_layer_depth_m: 1.5       # [!] слой, которым вода остывает у нуля (1.8.B, ICE-125):
+                                 #   последние градусы отдаёт он, а не вся глубина, и лёд встаёт
+                                 #   по погоде; калибровано вместе с h_bulk по 41 замеру (Q9)
+  water_warming: true            # лёд слушается воды (1.8.B, 1.8.D): пока T_w > 0, вода ест лёд
+                                 #   снизу и не даёт ему расти, пока тот не встал (4 °C → ≈0.7 мм/ч);
+                                 #   false — вода теплотою со льдом не делится (поведение до ICE-112)
 
 snow:
   enabled: true                  # снег ведётся как масса слоя: плотность, уплотнение, отсечка (1.8.E)

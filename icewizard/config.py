@@ -34,7 +34,13 @@ import yaml
 from .melt import MELT_MODELS, MeltParams, wrap_with_melt
 from .models import MODEL_PARAMS, MODEL_REGISTRY, IceModel, create_model
 from .models.energy import K_SNOW_W_MK_DEFAULT
-from .onset import ONSET_STRATEGIES, OnsetParams
+from .onset import (
+    DEFAULT_BULK_COEFFICIENT_W_M2K,
+    DEFAULT_MIXED_LAYER_DEPTH_M,
+    DEFAULT_WATER_WARMING,
+    ONSET_STRATEGIES,
+    OnsetParams,
+)
 from .providers import WeatherProvider, create_provider, declared_provider_types
 from .ranking import (
     DEFAULT_COMFORTABLE_ICE_M,
@@ -409,6 +415,8 @@ _ONSET_KEYS: frozenset[str] = frozenset(
         "bulk_coefficient_w_m2k",
         "air_temp_threshold_c",
         "water_temp_start_c",
+        "mixed_layer_depth_m",
+        "water_warming",
     }
 )
 
@@ -420,9 +428,13 @@ class OnsetConfig:
     strategy: str = "water_cooling"
     season_start: date | None = None
     fdd_threshold_k_day: float = 5.0
-    bulk_coefficient_w_m2k: float = 15.0
+    bulk_coefficient_w_m2k: float = DEFAULT_BULK_COEFFICIENT_W_M2K
     air_temp_threshold_c: float = 0.0
     water_temp_start_c: float = 4.0
+    mixed_layer_depth_m: float = DEFAULT_MIXED_LAYER_DEPTH_M
+    """Толщина перемешанного слоя: им вода остывает у нуля (1.8.B, ICE-125)."""
+    water_warming: bool = DEFAULT_WATER_WARMING
+    """Слушает ли лёд воду: таяние снизу и запрет роста при ``T_w > 0`` (1.8.B, 1.8.D)."""
 
     def params(self) -> OnsetParams:
         """Параметры поиска начала льдообразования для :mod:`icewizard.onset`."""
@@ -433,6 +445,8 @@ class OnsetConfig:
             bulk_coefficient_w_m2k=self.bulk_coefficient_w_m2k,
             air_temp_threshold_c=self.air_temp_threshold_c,
             water_temp_start_c=self.water_temp_start_c,
+            mixed_layer_depth_m=self.mixed_layer_depth_m,
+            water_warming=self.water_warming,
         )
 
 
@@ -448,7 +462,8 @@ def _parse_onset(root: Mapping[str, Any]) -> OnsetConfig | None:
         season_start=_date_field(section, "season_start", where, required=True),
         fdd_threshold_k_day=_number_field(section, "fdd_threshold_k_day", where, 5.0, minimum=0.0),
         bulk_coefficient_w_m2k=_number_field(
-            section, "bulk_coefficient_w_m2k", where, 15.0, exclusive_min=0.0
+            section, "bulk_coefficient_w_m2k", where, DEFAULT_BULK_COEFFICIENT_W_M2K,
+            exclusive_min=0.0,
         ),
         air_temp_threshold_c=_number_field(
             section, "air_temp_threshold_c", where, 0.0, minimum=-20.0, maximum=10.0
@@ -456,6 +471,11 @@ def _parse_onset(root: Mapping[str, Any]) -> OnsetConfig | None:
         water_temp_start_c=_number_field(
             section, "water_temp_start_c", where, 4.0, minimum=0.0, maximum=30.0
         ),
+        mixed_layer_depth_m=_number_field(
+            section, "mixed_layer_depth_m", where, DEFAULT_MIXED_LAYER_DEPTH_M,
+            exclusive_min=0.0, maximum=50.0,
+        ),
+        water_warming=_bool_field(section, "water_warming", where, DEFAULT_WATER_WARMING),
     )
 
 

@@ -171,6 +171,7 @@ cache/
 /TODO.md
 /reference/
 /tools/compare_models.py
+/tools/compare_smhi.py
 
 # --- Агентские навыки (установленный набор) ------------------------------------
 #   Набор навыков агента ставится проектной копией (`npx skills install`) по замку

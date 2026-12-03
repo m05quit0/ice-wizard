@@ -481,6 +481,41 @@ def test_corridor_matches_core_when_model_is_preset() -> None:
     assert item.entry.h_ice_m == pytest.approx(run.entry.h_ice_m)
 
 
+def test_corridor_keeps_the_presets_over_warm_water() -> None:
+    """Коридор не гаснет у водоёма, который ещё не остыл: пресеты воду не знают (ICE-123).
+
+    Ядро спрашивает воду (1.8.B): в морозные сутки, пока ``T_w > 0``, лёд не встаёт, и в
+    строке рейтинга стоит ноль. Пресеты — формулы роста по температуре воздуха (1.8.C):
+    водного столба у них нет, и они растут с первого мороза. С гейтом коридор показывал
+    бы ноли у каждого неостывшего водоёма — а он для того и считается, чтобы разброс
+    моделей был виден (ICE-50, решение Q7).
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    # «Деревенская» стратегия называет дату по одному морозу (04.11), а вода доходит до
+    # нуля только 05.11: до него мороз лёд не морозит (ворота 1.8.B, ICE-112).
+    data["onset"]["strategy"] = "air_temp_negative"
+    config = _config(data)
+    now = datetime(2024, 11, 3, 9, 30, tzinfo=UTC)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(now=now, days=4, start_date=date(2024, 11, 3)),
+        provider_factory=_factory(
+            {"senezh": _StubProvider(now=now, archive_temp=_warm_then_frost)}
+        ),
+        clock=_clock(now),
+    ).runs[0]
+    # Целевой час — полдень ближайших суток по часам локации (FR-24): 04.11 09:00 UTC.
+    assert run.entry.target_time == datetime(2024, 11, 4, 9, tzinfo=UTC)
+    assert run.entry.h_ice_m == pytest.approx(0.0)  # ядру морозить нечего: вода тёплая
+    corridor = run.report.corridor
+    assert corridor is not None
+    values = dict(corridor.values)
+    assert tuple(values) == PRESET_MODELS
+    assert all(h_ice_m > 0.0 for h_ice_m in values.values())  # а пресеты растут по морозу
+
+
 def test_corridor_reaches_markdown_and_json() -> None:
     """Коридор доходит до ``md`` и ``json`` прогона, а консоль остаётся 1.10 (ICE-50)."""
     config = _config()
@@ -842,9 +877,10 @@ def test_auto_start_counts_the_days_before_onset() -> None:
     Горизонт архива показывает окно шире прогона, и вместе с ним — дни до ледостава.
     Раньше ряд начинался ледоставом, и у локации без замера этих суток не было вовсе:
     в разбивке отчёта и в таблице рейтинга на их месте стояли дыры. В этих данных до
-    ледостава тепло (+3 °C), поэтому лёд в тех сутках нулевой; в мороз ядро наращивает
-    лёд и до ледостава — это отдельный дефект физики (ICE-112), и проверка о нём не
-    говорит: она держит только то, что сутки посчитаны и стоят в разбивке.
+    ледостава тепло (+3 °C), поэтому лёд в тех сутках нулевой, а в мороз он идёт за
+    водой (ICE-112): «деревенская» стратегия ``air_temp_negative`` называет дату по
+    одному морозу и воду не спрашивает, а лёд её слушается — столб 1.8.B доходит до
+    нуля 05.11, с того часа рост и начинается.
     """
     data = _data()
     data["locations"][0]["initial_state"] = "auto"
@@ -873,9 +909,14 @@ def test_auto_start_counts_the_days_before_onset() -> None:
     assert max(days) == date(2024, 11, 11)
     assert days[date(2024, 10, 31)].h_ice_m == pytest.approx(0.0)
     assert days[date(2024, 11, 3)].h_ice_m == pytest.approx(0.0)
-    # Названный ледостав — тот час, с которого лёд растёт: до него нули, с него рост.
+    # И в мороз лёд стоит нулём, пока вода теплее нуля (1.8.B, ICE-112): морозить нечего,
+    # новый лёд вода отняла бы тут же. Стратегия назвала дату по одному морозу, вода
+    # дошла до нуля позже — и с её часа лёд пошёл.
     assert "ледостав 2024-11-04" in run.initial_note
-    assert days[date(2024, 11, 4)].h_ice_m > 0.0
+    assert days[date(2024, 11, 4)].h_ice_m == pytest.approx(0.0)
+    assert days[date(2024, 11, 5)].h_ice_m > 0.0
+    # Снизу лёд в этих данных не теряет: как только он встал, столб уже у нуля (1.8.D).
+    assert run.states.ice_melted_in_water_m == pytest.approx(0.0)
 
 
 def test_measurement_returns_ice_to_measured_thickness() -> None:
@@ -917,6 +958,70 @@ def test_measurement_returns_ice_to_measured_thickness() -> None:
     assert "2025-01-20 00:00 MSK — снег 5.0 см, лёд 25.0 см" in run.report.measurements_text
     # Следа в расчёте строка не несёт: запись называет одни данные (1.10).
     assert "не вошёл" not in run.report.measurements_text
+
+
+def test_ice_at_the_start_keeps_the_water_at_zero() -> None:
+    """Лёд на воде — вода под ним у нуля, а не 4 °C (1.8.B, ICE-112).
+
+    Столб 1.8.B начинается температурой своего ряда остывания, а раньше ряда — оценкой
+    ``onset.water_temp_start_c`` (4 °C после осеннего перемешивания); обе описывают воду
+    **без** льда. У локации со льдом в ``initial_state`` эта вода ела бы уже стоящий лёд
+    снизу (1.8.D): под льдом она у нуля, и лёд не тает — расчёт начинается с той же
+    толщины, что задал конфиг.
+    """
+    config = _config()
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(report_history_days=45),  # окно заходит за начало ряда
+        provider_factory=_factory({"senezh": _StubProvider()}),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
+    assert run.states.points[0].water_temp_c == pytest.approx(0.0)
+    assert run.states.ice_melted_in_water_m == pytest.approx(0.0)
+    assert run.states.points[0].h_ice_m >= 0.08  # лёд не тоньше заданного: снизу не съеден
+
+
+def test_measurement_in_the_middle_keeps_the_water_at_zero() -> None:
+    """Замер внутри ряда возвращает столб к нулю, а не только старт (1.6, 1.8.A, 1.8.B).
+
+    Ряд заведён авто-стартом от начала сезона, а наблюдение встаёт в него своим часом
+    (ICE-111). Столб 1.8.B ведёт ряд остывания воды **без** льда: у глубокого водоёма
+    он теплее нуля ещё недели после ледостава, и без возврата к нулю вода ела бы
+    измеренный лёд снизу (1.8.D). Замер важнее расчёта (1.6), поэтому с его часа вода
+    под льдом у нуля: лёд не тает, а идёт своим ходом.
+    """
+    data = _data()
+    data["locations"][0]["initial_state"] = "auto"
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "hour": 9, "snow_depth_m": 0.0, "ice_thickness_m": 0.10}
+    ]
+    config = _config(data)
+    hour = datetime(2024, 12, 20, 6, tzinfo=UTC)  # 09:00 MSK
+    # До замера тепло (вода ещё не отдала теплоту), с его часа — мороз.
+    warm_until = int((hour - datetime(2024, 10, 15, tzinfo=UTC)).total_seconds() // 3600)
+    run = run_pipeline(
+        config,
+        config.locations,
+        settings=_settings(report_history_days=25),  # окно отчёта заходит за замер (ICE-77)
+        provider_factory=_factory(
+            {
+                "senezh": _StubProvider(
+                    archive_temp=lambda index: WARM_C if index < warm_until else FROST_C
+                )
+            }
+        ),
+        clock=_clock(NOW),
+    ).runs[0]
+    assert run.state_start == datetime(2024, 10, 15, tzinfo=UTC)
+    index = next(i for i, point in enumerate(run.series.points) if point.time_utc == hour)
+    assert run.states.points[index - 1].h_ice_m == pytest.approx(0.0)  # до замера лёд не встал
+    assert run.states.points[index].water_temp_c == pytest.approx(0.0)
+    assert run.states.points[index].ice_melted_in_water_m == pytest.approx(0.0)
+    assert run.states.ice_melted_in_water_m == pytest.approx(0.0)  # снизу не съедено ничего
+    assert run.states.points[index].h_ice_m >= 0.10  # лёд не тоньше измеренного
+    assert run.states.points[-1].h_ice_m > run.states.points[index].h_ice_m
 
 
 def test_calculated_hours_stay_before_measurement_hour() -> None:
