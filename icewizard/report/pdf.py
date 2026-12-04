@@ -28,7 +28,11 @@
   печатают и пересылают постранично, и оговорка должна быть на каждой странице, а
   не только на последней;
 * **потоки жмутся ``zlib``** (``/FlateDecode``): текст отчёта сжимается в разы, а
-  разбор файла от этого не усложняется — :func:`stream_text` разжимает обратно.
+  разбор файла от этого не усложняется — :func:`stream_text` разжимает обратно;
+* **ссылки карт — активные** (FR-02): у пункта «Координаты» подписи Яндекс.Карт и
+  OpenStreetMap подчёркнуты и кликабельны — под ними стоит аннотация ``/URI``
+  (:func:`_annot_object`), так что из листа открывается та же карта, что из ссылки
+  ``md``. Печатается подпись, а адрес уходит в аннотацию.
 
 Отсюда же видны границы: здесь нет ни сети, ни часов, ни файлов, кроме шрифта, и
 только чтение готового отчёта — как и у остальных рендереров (P2).
@@ -108,6 +112,11 @@ EXTRA_CHARS = " стр.из0123456789№/—"
 BLACK = 0.0
 GRAY = 0.45
 
+#: Цвет подчёркивания ссылки карты (FR-02): синий, чтобы ссылка читалась ссылкой, а не
+#: обычной подписью координат. Кликабельна она и без него, но так читатель видит, что
+#: по координатам можно щёлкнуть.
+LINK_COLOR = "0.10 0.30 0.65 RG"
+
 #: Разделитель ячеек таблицы ``md`` (FR-32, 1.10).
 _CELL_SEP = "|"
 
@@ -119,6 +128,10 @@ CHART_GAP = 6.0
 
 #: Ссылка на картинку в ``md``: ``![График: имя](путь)`` (ICE-73).
 _IMAGE = re.compile(r"^!\[(?P<alt>[^\]]*)\]\((?P<path>[^)]*)\)$")
+
+#: Ссылка ``md``: ``[текст](адрес)`` (FR-02). Печатается только текст, а адрес
+#: становится кликабельной аннотацией ``/URI`` (:func:`_annot_object`).
+_LINK = re.compile(r"\[(?P<text>[^\]]+)\]\((?P<url>[^)]+)\)")
 
 #: Экранированный разделитель ячейки: ``md`` пишет ``\|`` внутри текста (FR-32).
 _ESCAPED_SEP = "\x00"
@@ -152,6 +165,31 @@ def _plain(text: str) -> str:
     return text.replace("**", "").replace("`", "").replace("\\|", "|").strip()
 
 
+def _links(text: str) -> tuple[str, tuple[_Link, ...]]:
+    """Отделить ссылки ``md`` от текста: вернуть видимую часть и границы ссылок (FR-02).
+
+    Печатается только подпись ссылки, а адрес уходит в аннотацию: ``[OSM](адрес)``
+    читается словом «OSM», а щелчок по нему открывает карту. Границы — в знаках
+    видимого текста, поэтому вёрстка знает, какие именно знаки подчеркнуть
+    (:meth:`_Flow._link_mark`).
+    """
+    parts: list[str] = []
+    spans: list[_Link] = []
+    length = 0
+    last = 0
+    for match in _LINK.finditer(text):
+        head = text[last : match.start()]
+        parts.append(head)
+        length += len(head)
+        visible = match["text"]
+        parts.append(visible)
+        spans.append(_Link(length, length + len(visible), match["url"]))
+        length += len(visible)
+        last = match.end()
+    parts.append(text[last:])
+    return "".join(parts), tuple(spans)
+
+
 @dataclass(frozen=True)
 class _Text:
     """Строка текста на странице: место, кегль, серость и сам текст."""
@@ -163,12 +201,33 @@ class _Text:
     text: str
 
 
+@dataclass(frozen=True)
+class _Link:
+    """Ссылка внутри строки текста: границы в знаках видимой части и адрес (FR-02)."""
+
+    start: int
+    end: int
+    url: str
+
+
+@dataclass(frozen=True)
+class _LinkRect:
+    """Кликабельная область ссылки на странице: прямоугольник в пунктах и адрес (FR-02)."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    url: str
+
+
 @dataclass
 class _Page:
-    """Страница: строки текста, готовая графика и водоём для колонтитула."""
+    """Страница: строки текста, готовая графика, ссылки карты и водоём колонтитула."""
 
     lines: list[_Text] = field(default_factory=list)
     shapes: list[str] = field(default_factory=list)
+    links: list[_LinkRect] = field(default_factory=list)
     place: str = ""
 
 
@@ -294,24 +353,36 @@ class _Flow:
         indent: float = 0.0,
         hang: float = 0.0,
         shade: float = BLACK,
+        links: Sequence[_Link] = (),
     ) -> None:
-        """Абзац с переносами; ``hang`` сдвигает продолжение строки под текст пункта."""
-        lines = self._wrap(text, size, self._limit() - indent - hang)
+        """Абзац с переносами; ``hang`` сдвигает продолжение строки под текст пункта.
+
+        ``links`` — ссылки карты внутри ``text`` (FR-02): под строкой-хозяином
+        подчёркиваются их знаки, а поверх ставится кликабельная область ``/URI``
+        (:meth:`_link_mark`). Границы ссылок считаны в знаках ``text`` и переносятся в
+        строки вёрстки вместе с переносом (:func:`_wrap_offsets`).
+        """
+        lines = _wrap_offsets(text, self._font, size, self._limit() - indent - hang)
         step = size * LEADING
-        for index, line in enumerate(lines):
+        for index, (line, start) in enumerate(lines):
             self._need(step)
-            self._put(line, size, shade, MARGIN_LEFT + indent + (hang if index else 0.0))
+            x = MARGIN_LEFT + indent + (hang if index else 0.0)
+            self._put(line, size, shade, x)
+            if links:
+                self._link_mark(line, start, x, size, links)
             self._y -= step
 
-    def bullet(self, text: str, *, nested: bool = False) -> None:
+    def bullet(self, text: str, *, nested: bool = False, links: Sequence[_Link] = ()) -> None:
         """Пункт списка: маркер в первой строке, продолжение — под текстом пункта.
 
         ``nested`` — подпункт: ``md`` отступает вложенный список, и вёрстка держит
         тот же отступ (``SUB_INDENT``), иначе список замеров в карточке водоёма
-        читался бы как строки фактов одного уровня (1.10).
+        читался бы как строки фактов одного уровня (1.10). ``links`` приходят из
+        строки пункта вместе с маркером (``_links``) и передаются как есть: ``f"- {text}"``
+        собирает ту же строку, на которой считаны их границы (FR-02).
         """
         indent = BULLET_INDENT + (SUB_INDENT if nested else 0.0)
-        self.paragraph(f"- {text}", BODY_SIZE, indent=indent, hang=BULLET_HANG)
+        self.paragraph(f"- {text}", BODY_SIZE, indent=indent, hang=BULLET_HANG, links=links)
 
     def caption(self, text: str) -> None:
         """Подпись к тому, что нарисовать нечем: имя вместо пустого места (P7)."""
@@ -386,9 +457,30 @@ class _Flow:
         self._page.shapes.append(_chart_ops(scene, scale, MARGIN_LEFT, self._y))
         self._y -= height + CHART_GAP
 
-    def _wrap(self, text: str, size: float, width: float) -> list[str]:
-        """Разбить текст по ширине страницы тем же шрифтом, которым он будет набран."""
-        return _wrap_text(text, self._font, size, width)
+    def _link_mark(
+        self, line: str, start: int, x: float, size: float, links: Sequence[_Link]
+    ) -> None:
+        """Отметить ссылки строки: подчеркнуть их знаки и записать кликабельную область.
+
+        Границы ссылки даны в знаках абзаца, а строка знает только своё начало ``start``;
+        ширина префикса строки до ссылки превращает знаки в пункты (FR-02). Область
+        накрывает строку от подчёркивания до верха букв, чтобы щелчок по подписи
+        срабатывал, а не только по тонкой линии под ней.
+        """
+        end = start + len(line)
+        baseline = self._y - size * BASELINE
+        underline = baseline - size * 0.18
+        for link in links:
+            left, right = max(link.start, start), min(link.end, end)
+            if left >= right:
+                continue
+            x0 = x + self._font.width(line[: left - start], size)
+            x1 = x + self._font.width(line[: right - start], size)
+            mark = f"{_num(x0)} {_num(underline)} m {_num(x1)} {_num(underline)} l S"
+            self._page.shapes.append(f"0.4 w {LINK_COLOR} {mark}")
+            self._page.links.append(
+                _LinkRect(x0, underline, x1, baseline + size * 0.75, link.url)
+            )
 
 
 def _wrap_text(text: str, font: EmbeddedFont, size: float, width: float) -> list[str]:
@@ -406,6 +498,38 @@ def _wrap_text(text: str, font: EmbeddedFont, size: float, width: float) -> list
     if current:
         lines.append(current)
     return lines or [""]
+
+
+def _wrap_offsets(
+    text: str, font: EmbeddedFont, size: float, width: float
+) -> list[tuple[str, int]]:
+    """Разбить текст по ширине и вернуть строки вместе со смещением их начала.
+
+    Смещение — место первого знака строки в ``text``; по нему ссылки карты
+    (:class:`_Link`) переносятся в координаты строки, а не всего абзаца (FR-02).
+    Перенос тот же, что у :func:`_wrap_text`, но слова берутся регэкспом: так у
+    каждого известно место в исходной строке, и смещения совпадают с ней знак в знак.
+    """
+    lines: list[tuple[str, int]] = []
+    current = ""
+    start = 0
+    for match in re.finditer(r"\S+", text):
+        word_at = match.start()
+        consumed = 0
+        for piece in _split_word(match.group(), font, size, width):
+            piece_at = word_at + consumed
+            consumed += len(piece)
+            probe = f"{current} {piece}" if current else piece
+            if font.width(probe, size) <= width:
+                if not current:
+                    start = piece_at
+                current = probe
+            else:
+                lines.append((current, start))
+                current = piece
+                start = piece_at
+    lines.append((current, start))
+    return lines
 
 
 def _split_word(word: str, font: EmbeddedFont, size: float, width: float) -> list[str]:
@@ -549,11 +673,13 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
         if table:
             flow.table(table)
             table = []
-        line = _plain(raw)
+        line = " ".join(_plain(raw).split())
         image = _IMAGE.match(line)
         if image:
             _place_chart(flow, scenes, image["alt"], image["path"], scales)
-        elif not line:
+            continue
+        line, links = _links(line)
+        if not line:
             flow.space(BODY_SIZE * 0.5)
         elif line == "---":
             flow.rule()
@@ -569,9 +695,9 @@ def _fill(flow: _Flow, text: str, scenes: Mapping[str, Scene]) -> None:
         elif line.startswith("- "):
             # Вложенный пункт ``md`` отступает пробелами, поэтому отступ читается у
             # строки как она есть: разбор снимает его вместе с разметкой (``_plain``).
-            flow.bullet(line[2:], nested=raw[:1].isspace())
+            flow.bullet(line[2:], nested=raw[:1].isspace(), links=links)
         else:
-            flow.paragraph(line)
+            flow.paragraph(line, links=links)
     if table:
         flow.table(table)
 
@@ -613,14 +739,22 @@ def _document(pages: Sequence[_Page], font: EmbeddedFont, report: Report) -> byt
     """Собрать файл PDF: объекты, перекрёстная таблица и метка конца (ISO 32000-1).
 
     Нумерация объектов считается, а не расставляется руками: страница занимает два
-    объекта (сама и её поток), за ними идут пять объектов шрифта. Идентификатор
-    ``ICEWIZ+`` — тег подмножества из имени шрифта (9.6.4): по нему читатель видит, что
-    шрифт вложен частично, и не ищет его в системе.
+    объекта (сама и её поток), за ней идут по объекту на каждую ссылку карты
+    (FR-02), а в конце — пять объектов шрифта. Идентификатор ``ICEWIZ+`` — тег
+    подмножества из имени шрифта (9.6.4): по нему читатель видит, что шрифт вложен
+    частично, и не ищет его в системе.
     """
     total = len(pages)
-    first = 3
-    page_ids = [first + 2 * index for index in range(total)]
-    font_id = first + 2 * total
+    page_ids: list[int] = []
+    content_ids: list[int] = []
+    annot_ids: list[list[int]] = []
+    next_id = 3
+    for page in pages:
+        page_ids.append(next_id)
+        content_ids.append(next_id + 1)
+        annot_ids.append(list(range(next_id + 2, next_id + 2 + len(page.links))))
+        next_id += 2 + len(page.links)
+    font_id = next_id
     cid_id, desc_id, file_id, map_id = font_id + 1, font_id + 2, font_id + 3, font_id + 4
     name = re.sub(r"[^A-Za-z0-9+-]", "", font.name) or "Font"
     objects: list[bytes] = [
@@ -628,8 +762,9 @@ def _document(pages: Sequence[_Page], font: EmbeddedFont, report: Report) -> byt
         _pages_object(page_ids),
     ]
     for index, page in enumerate(pages):
-        objects.append(_page_object(page_ids[index] + 1, font_id))
+        objects.append(_page_object(content_ids[index], font_id, annot_ids[index]))
         objects.append(_stream(_content(page, index + 1, total, font, report)))
+        objects.extend(_annot_object(link) for link in page.links)
     objects.extend(
         (
             _type0_object(name, cid_id, map_id),
@@ -648,13 +783,38 @@ def _pages_object(page_ids: Sequence[int]) -> bytes:
     return f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
 
 
-def _page_object(content_id: int, font_id: int) -> bytes:
-    """Объект страницы A4: размер листа, шрифт в ресурсах, ссылка на поток страницы."""
+def _page_object(content_id: int, font_id: int, annot_ids: Sequence[int] = ()) -> bytes:
+    """Объект страницы A4: лист, шрифт, поток страницы и ссылки-аннотации (FR-02)."""
     box = " ".join(_num(value) for value in (0.0, 0.0, *A4))
+    annots = ""
+    if annot_ids:
+        refs = " ".join(f"{annot_id} 0 R" for annot_id in annot_ids)
+        annots = f" /Annots [{refs}]"
     return (
         f"<< /Type /Page /Parent 2 0 R /MediaBox [{box}]"
-        f" /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_id} 0 R >>"
+        f" /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_id} 0 R"
+        f"{annots} >>"
     ).encode("ascii")
+
+
+def _annot_object(link: _LinkRect) -> bytes:
+    """Объект ссылки-аннотации: прямоугольник и адрес ``/URI`` (FR-02).
+
+    По ней просмотрщик PDF делает координаты кликабельными: щелчок по подписи карты
+    открывает Яндекс.Карты или OpenStreetMap. Адрес пишется строкой литералов — в
+    адресах карт нет ни скобок, ни обратного слэша, а :func:`_pdf_string` экранирует
+    их на всякий случай.
+    """
+    box = " ".join(_num(value) for value in (link.x0, link.y0, link.x1, link.y1))
+    return (
+        f"<< /Type /Annot /Subtype /Link /Rect [{box}] /Border [0 0 0]"
+        f" /A << /S /URI /URI ({_pdf_string(link.url)}) >> >>"
+    ).encode("ascii")
+
+
+def _pdf_string(text: str) -> str:
+    r"""Строка литералов PDF: ``\`` и скобки экранируются (ISO 32000-1, 7.3.4.2)."""
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def _type0_object(name: str, cid_id: int, map_id: int) -> bytes:

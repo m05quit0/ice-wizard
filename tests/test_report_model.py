@@ -73,7 +73,7 @@ from icewizard.report import (
 )
 from icewizard.report.console import day_days, day_labels
 from icewizard.report.csv_out import all_days, columns
-from icewizard.report.markdown import day_table
+from icewizard.report.markdown import day_table, map_links
 from icewizard.report.ranking_chart import ranking_tables
 from icewizard.snow import SnowParams
 from icewizard.state import StateSeries, integrate
@@ -95,6 +95,15 @@ POINT = "станция ВМО 27612"
 LAT = 56.20000
 LON = 36.95000
 DEPTH_M = 6.5
+#: Адреса карт по координатам водоёма (FR-02) — те, на которые ведут подписи пункта.
+#: Собраны здесь буквально, а не вызовом :func:`map_links`: иначе проверка ссылок
+#: повторяла бы код ссылок и не заметила бы, что адрес уехал. Порядок величин у
+#: сервисов разный: у Яндекса ``pt`` — долгота, потом широта; у OSM ``mlat``/``mlon``.
+YANDEX_URL = f"https://yandex.ru/maps/?pt={LON:.5f},{LAT:.5f}&z=15&l=map"
+OSM_URL = (
+    f"https://www.openstreetmap.org/?mlat={LAT:.5f}&mlon={LON:.5f}"
+    f"#map=15/{LAT:.5f}/{LON:.5f}"
+)
 #: Короткая подпись архива (ICE-91): та же лицензия, но без точки данных — точка у
 #: каждого водоёма своя (FR-03), и её называет сводка отчёта, а не сама подпись.
 SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погоды»"
@@ -1178,22 +1187,40 @@ def test_markdown_card_carries_coordinates_depth_and_the_target_moment() -> None
 
     Координаты и средняя глубина (FR-02) стоят пунктами карточки: по ним видно, где
     водоём и по какой глубине считалось остывание воды, тогда как точка данных
-    (``point``) говорит только, откуда взят ряд (FR-03, FR-37). Момент цели и толщина
-    в нём вернулись в карточку (ICE-106 их убирал, и они были задвоены разбивкой):
-    цель — полдень, а разбивка по суткам показывает конец суток, поэтому её величина
-    там больше не читается (FR-24, P1).
+    (``point``) говорит только, откуда взят ряд (FR-03, FR-37). Числа координат при
+    этом не сами по себе: рядом с ними стоят ссылки на Яндекс.Карты и OpenStreetMap
+    (FR-02) — по ним место и проверяют глазами, а видно это только в готовом ``md``.
+    Момент цели и толщина в нём вернулись в карточку (ICE-106 их убирал, и они были
+    задвоены разбивкой): цель — полдень, а разбивка по суткам показывает конец суток,
+    поэтому её величина там больше не читается (FR-24, P1).
     """
     report = _single()
     item = report.locations[0]
     entry = item.entry
     text = render_markdown(report)
-    assert f"- **Координаты:** {LAT:.5f}, {LON:.5f}" in text
+    assert (
+        f"- **Координаты:** {LAT:.5f}, {LON:.5f} — "
+        f"[Яндекс.Карты]({YANDEX_URL}), [OpenStreetMap]({OSM_URL})" in text
+    )
     assert f"- **Глубина:** {DEPTH_M:g} м" in text
     assert f"- **Целевой момент:** {item.target_text}" in text
     assert f"- **Лёд в целевом моменте:** {cm_text(entry.h_ice_m)}" in text
     # Сутки в разбивке — свои, и величина цели с их концом не совпадает.
     day = next(row for row in item.daily if row.day == entry.target_day)
     assert cm_text(day.h_ice_m) != cm_text(entry.h_ice_m)
+
+
+def test_map_links_keep_the_order_of_each_service() -> None:
+    """Ссылки карт: у Яндекса в адресе долгота, потом широта, у OpenStreetMap — наоборот.
+
+    Порядок величин сервисы задают сами: у Яндекса точка — ``pt=долгота,широта``,
+    вместе с масштабом и слоем карты; у OpenStreetMap — метка ``mlat``/``mlon`` и
+    центр ``#map=масштаб/широта/долгота``. Перепутанные местами, они дали бы ссылку
+    на чужое место, а из карточки этого не видно: в ней стоит подпись, а не адрес,
+    поэтому сборка адресов :func:`map_links` проверяется здесь отдельно.
+    """
+    links = map_links(LAT, LON)
+    assert links == f"[Яндекс.Карты]({YANDEX_URL}), [OpenStreetMap]({OSM_URL})"
 
 
 def test_markdown_card_is_silent_about_missing_coordinates_and_depth() -> None:

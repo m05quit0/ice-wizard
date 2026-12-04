@@ -12,6 +12,9 @@
 поднимается понятное ``FontError`` с путём и списком знаков (FR-35, код 2), а не страница
 из пустых клеток. Для этого собирается подмножество из одной латиницы.
 
+Ссылки карт (FR-02) проверяются как аннотации ``/Link`` с ``/URI``: щелчок по подписи
+обязан открывать карту у просмотрщика, а адрес на странице читался бы мусором.
+
 Вёрстка здесь не пересчитывается: страницы собирает :mod:`icewizard.report.pdf` из того же
 текста ``md``, что отдаёт :func:`render_markdown` (P2), поэтому проверки идут по готовому
 файлу — так, как его прочитает просмотрщик PDF.
@@ -51,7 +54,10 @@ from icewizard.report import (
     render_pdf,
 )
 from icewizard.report.pdf import (
+    A4,
+    BODY_SIZE,
     BULLET_INDENT,
+    LINK_COLOR,
     MARGIN_LEFT,
     PDF_HEADER,
     SUB_INDENT,
@@ -61,6 +67,8 @@ from icewizard.report.pdf import (
     _images,
     _plain,
     _table_scales,
+    _wrap_offsets,
+    _wrap_text,
     page_count,
     stream_text,
 )
@@ -83,6 +91,11 @@ SOURCE_SHORT = "rp5.ru — данные ООО «Расписание Погод
 SOURCE_SUMMARY = f"{SOURCE_SHORT}; {FORECAST_ATTRIBUTION}"
 INITIAL = "замер 2024-12-01 (9 см)"
 POINT = "станция ВМО 27612"
+#: Координаты водоёма теста (FR-02): с ними карточка даёт пункт «Координаты», а в нём —
+#: ссылки на Яндекс.Карты и OpenStreetMap: их адреса уходят в аннотации ``/URI``.
+#: Без координат пункта нет, поэтому проверкам ссылок нужен свой отчёт.
+LAT = 56.20000
+LON = 36.95000
 
 #: Локации отчёта: их имена обязаны оказаться на страницах словами (FR-32).
 PLACES: tuple[tuple[str, str], ...] = (
@@ -135,6 +148,10 @@ class _Case:
     #: Средняя глубина водоёма (FR-02): по ней таблица мест попадает в свою группу
     #: (ICE-119); у всех локаций проверки она одна, поэтому таблица в отчёте одна.
     depth_m: float | None = 6.5
+    #: Координаты водоёма (FR-02): с ними карточка печатает пункт «Координаты» со
+    #: ссылками на карты. ``None`` — паспорт без записи конфига, и пункта нет (P7).
+    lat: float | None = None
+    lon: float | None = None
 
     def series(self) -> HourlySeries:
         """Часовой ряд от :data:`START`: ровный мороз, стык архива с прогнозом на 48 ч."""
@@ -176,7 +193,7 @@ class _Case:
         )
 
     def meta(self) -> LocationMeta:
-        """Паспорт локации: источник, точка, глубина, сводка, старт сезона (FR-32, FR-37)."""
+        """Паспорт локации: источник, точка, координаты, глубина, сводка, старт сезона."""
         return LocationMeta(
             location_id=self.location_id,
             name=self.name,
@@ -184,6 +201,8 @@ class _Case:
             provider_id="rp5",
             provider_type="rp5",
             point=POINT,
+            lat=self.lat,
+            lon=self.lon,
             depth_m=self.depth_m,
             archive_attribution=ATTRIBUTION,
             forecast_attribution=FORECAST_ATTRIBUTION,
@@ -213,6 +232,7 @@ def _report(
     dropped: Sequence[DroppedLocation] = (),
     comfortable_ice_m: float = DEFAULT_COMFORTABLE_ICE_M,
     depths: Sequence[float | None] | None = None,
+    coordinates: bool = False,
 ) -> Report:
     """Отчёт по нескольким локациям — так же, как его собирает конвейер (шаги 6 и 7).
 
@@ -224,6 +244,9 @@ def _report(
     ``depths`` — средние глубины локаций по порядку (:data:`PLACES`): по ним отчёт
     делится на таблицы мест (ICE-119), и разными глубинами проверяется, что мера
     таблиц одна (ICE-120).
+    ``coordinates`` — координаты водоёма (:data:`LAT`, :data:`LON`) в паспортах
+    локаций: с ними карточка печатает пункт «Координаты», а в нём — ссылки на карты
+    (FR-02); без них пункта нет, и проверять ссылки было бы не на чем.
     """
     cases: list[_Case] = []
     for index, (location_id, name) in enumerate(PLACES[:places]):
@@ -235,6 +258,8 @@ def _report(
                 temp_c=-8.0 - index,
                 comfortable_ice_m=comfortable_ice_m,
                 depth_m=6.5 if depths is None else depths[index],
+                lat=LAT if coordinates else None,
+                lon=LON if coordinates else None,
             )
         )
     inputs = [case.rank_input() for case in cases]
@@ -612,6 +637,80 @@ def test_streams_are_deflated_and_numbers_are_plain() -> None:
     assert len(content) == page_count(data)
     for part in content:
         assert not re.search(rb"[0-9]e[-+][0-9]", part)
+
+
+# --- Ссылки карт: координаты кликабельны (FR-02) --------------------------------
+
+
+def test_coordinates_are_clickable_map_links() -> None:
+    """Координаты в PDF ведут на карты: подписи ссылок и аннотации ``/URI`` (FR-02).
+
+    Щелчок по подписи открывает карту у просмотрщика, а не заставляет искать адрес
+    глазами в тексте: ссылка живёт аннотацией ``/Link`` с ``/URI``, которую
+    просмотрщик находит по ``/Annots`` страницы. Печатается при этом одна подпись, а
+    адрес уходит в аннотацию — длинный адрес посреди карточки читался бы мусором, а
+    выжившая разметка ``md`` выглядела бы опечаткой.
+    """
+    report = _report(places=1, coordinates=True)
+    data = render_pdf(report)
+    text = stream_text(data)
+    assert "Яндекс.Карты" in text
+    assert "OpenStreetMap" in text
+    assert "http" not in text  # адрес не печатается: он живёт в аннотации
+    assert "](" not in text  # и разметки ссылок на странице тоже нет
+    # Две ссылки пункта — две аннотации, и обе приписаны странице: локация в отчёте одна.
+    assert data.count(b"/Subtype /Link") == 2
+    assert data.count(b"/Annots [") == 1
+    yandex = f"https://yandex.ru/maps/?pt={LON:.5f},{LAT:.5f}&z=15&l=map"
+    osm = (
+        f"https://www.openstreetmap.org/?mlat={LAT:.5f}&mlon={LON:.5f}"
+        f"#map=15/{LAT:.5f}/{LON:.5f}"
+    )
+    assert f"/URI ({yandex})".encode("ascii") in data
+    assert f"/URI ({osm})".encode("ascii") in data
+    # Область щелчка целиком на листе: за краем страницы ссылка была бы не кликабельна.
+    rects = re.findall(rb"/Rect \[([0-9. \-]+)\]", data)
+    assert len(rects) == 2
+    for rect in rects:
+        x0, y0, x1, y1 = (float(value) for value in rect.decode("ascii").split())
+        assert 0.0 < x0 < x1 < A4[0]
+        assert 0.0 < y0 < y1 < A4[1]
+    # Подчёркивание подписи — цветом ссылки: текст отличим от обычной подписи карточки.
+    assert LINK_COLOR.encode("ascii") in b"\n".join(_unpacked(data))
+
+
+def test_coordinates_without_map_links_are_not_invented() -> None:
+    """Паспорт без координат: пункта нет, значит нет и аннотаций ссылок (P7).
+
+    Пустая подпись ссылки была бы хуже её отсутствия: щелчок открывал бы карту
+    «нигде», а карточка обещала бы то, чего в паспорте не было.
+    """
+    data = render_pdf(_report(places=1))
+    assert b"/Subtype /Link" not in data
+    assert b"/Annots [" not in data
+
+
+def test_wrap_offsets_point_at_the_start_of_each_line() -> None:
+    """``_wrap_offsets``: смещение строки — место её первого знака в абзаце (FR-02).
+
+    Границы ссылок заданы в знаках абзаца, поэтому подчёркивание находит их по
+    смещению строки: ошибись оно хотя бы на знак — и подчёркивание уехало бы на
+    соседнее слово, а щелчок открывал бы карту не там. Заодно проверяется, что
+    перенос остался прежним: строки совпадают с :func:`_wrap_text`, которым
+    набирается подвал страницы.
+    """
+    text = "Координаты: 56.20000, 36.95000 — Яндекс.Карты, OpenStreetMap"
+    font = subset(load_font(_system_font()), text)
+    size = BODY_SIZE
+    # Предел ширины — по первое тире: на нём строка рвётся, и знаков в ней меньше,
+    # чем в абзаце, поэтому смещение второй строки не ноль.
+    width = font.width("Координаты: 56.20000, 36.95000 —", size)
+    lines = _wrap_offsets(text, font, size, width)
+    assert len(lines) > 1  # абзац переносится, иначе проверять было бы нечего
+    assert [line for line, _start in lines] == _wrap_text(text, font, size, width)
+    assert lines[0][1] == 0  # первая строка начинается с начала абзаца
+    for line, start in lines:
+        assert text[start : start + len(line)] == line
 
 
 # --- Шрифт: подмножество, карта ``ToUnicode`` и вложенная программа (Q17) -------
