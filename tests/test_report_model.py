@@ -1150,7 +1150,7 @@ def test_markdown_carries_details_and_sources() -> None:
     report = _single()
     text = render_markdown(report)
     assert text.endswith("\n")
-    assert text.startswith("# ice-wizard — отчёт о толщине льда (2025-01-04)\n")
+    assert text.startswith("# Бюллетень ледовой обстановки Ice Wizard (2025-01-04)\n")
     assert f"- **Модель:** {report.model}, шаг 1 ч" in text
     assert "- **Целевой день:**" not in text  # цель — полдень: день называть нечего (FR-24)
     assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text

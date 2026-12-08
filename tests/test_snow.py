@@ -28,7 +28,7 @@ from icewizard.snow import (
     SnowParams,
 )
 from icewizard.state import StateSeed, integrate
-from icewizard.units import RHO_ICE_KG_M3, SECONDS_PER_HOUR
+from icewizard.units import RHO_ICE_KG_M3, RHO_W_KG_M3, SECONDS_PER_HOUR
 
 HOUR = SECONDS_PER_HOUR
 TAU_S = 120.0 * HOUR
@@ -145,7 +145,12 @@ def _observed_seed(index: int, depth_m: float = 0.05) -> StateSeed:
 
 
 def test_state_seed_replaces_layer_at_its_hour() -> None:
-    """Слой наблюдения встаёт со своего часа, а на тонком льду становится снежурой (1.6, п.9)."""
+    """Слой наблюдения встаёт со своего часа, а на тонком льду пропитывается снизу (1.6, п.9).
+
+    Вода встаёт над льдом лишь на высоту осадки, поэтому мокрой выходит нижняя часть
+    слоя, а верх остаётся сухим снегом: пропитанный низ мороз забирает в лёд вместе с
+    его снегом (п.9).
+    """
     series = integrate(
         _hours(48, -10.0, snowfall=0.0),
         model="energy",
@@ -157,25 +162,42 @@ def test_state_seed_replaces_layer_at_its_hour() -> None:
     assert series.points[23].h_snow_m == pytest.approx(0.0)
     seeded = series.points[24]
     # 5 см наблюдения — это 15 кг/м² (плотность замера), а 10 см льда держит над водой
-    # лишь (ρ_w − ρ_ice)·h ≈ 8.3 кг/м²: слой топит лёд, пропитывается водой, и в тот
-    # же час часть её мёрзнет в лёд — слой уже не сухой снег, а снежура (1.8.E п.9).
+    # лишь (ρ_w − ρ_ice)·h ≈ 8.3 кг/м²: слой топит лёд, и вода встаёт в его порах снизу
+    # на высоту осадки d ≈ 6.7 мм. Пропитан низ, а не весь слой, и в тот же час мороз
+    # забирает в лёд долю воды пор вместе с её снегом — оттого снега в слое меньше
+    # пятнадцати, и он уже не сухой снег, а снежура (1.8.E п.9).
     assert seeded.slush is True
     assert seeded.m_water_kg_m2 > 0.0
     assert seeded.m_snow_kg_m2 == pytest.approx(0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3, rel=0.08)
+    assert seeded.m_snow_kg_m2 < 0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3
     assert seeded.h_snow_m < 0.05
     # Пропитывание толщины замера не меняет — воду держат поры, а не место снега (п.9):
-    # слой тоньше 5 см ровно настолько, насколько меньше в нём осталось снега (долю
-    # унёс мороз), а полная масса делится на ту же толщину по плотности снежуры.
+    # слой тоньше 5 см ровно настолько, насколько меньше в нём осталось снега.
     assert 0.04 < seeded.h_snow_m < 0.05
     assert seeded.h_snow_m == pytest.approx(
         seeded.m_snow_kg_m2 / DEFAULT_OBSERVED_DENSITY_KG_M3, rel=0.02
     )
-    assert (seeded.m_snow_kg_m2 + seeded.m_water_kg_m2) / seeded.h_snow_m == pytest.approx(
-        DEFAULT_SLUSH_DENSITY_KG_M3
+    # Мокрым вышел только низ: по воде в порах видно, что пропитана часть толщины
+    # (d = m_water/(ρ_slush − ρ_snow), п.9), а в среднем по слою плотность выходит
+    # между сухой упаковкой и снежурой — ровно то, что читает отчёт.
+    moist_h_m = seeded.m_water_kg_m2 / (
+        DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
     )
-    assert series.slush_hours == 12  # пока в порах есть вода: слой держит её в своём объёме (п.9)
-    # Дальше слой домёрз до конца: и вода пор, и унесённый ею снег ушли в лёд.
-    assert series.points[47].m_snow_kg_m2 == pytest.approx(0.0)
+    assert 0.0 < moist_h_m < seeded.h_snow_m
+    assert (
+        DEFAULT_OBSERVED_DENSITY_KG_M3
+        < (seeded.m_snow_kg_m2 + seeded.m_water_kg_m2) / seeded.h_snow_m
+        < DEFAULT_SLUSH_DENSITY_KG_M3
+    )
+    # Снежура стоит, пока мороз часа не съедает воду пор целиком: на 24-м и 25-м часу
+    # часть воды переживает час, а дальше лёд уже держит слой, и вода не встаёт (п.9).
+    assert [point.index for point in series.points if point.slush] == [24, 25]
+    # Дальше слой домёрз до ноши, которую лёд держит: пропитанный низ мороз забрал в лёд,
+    # а сухой верх остался лежать снегом — слой не растаял и не сошёл (п.9).
+    last = series.points[47]
+    assert last.m_water_kg_m2 == pytest.approx(0.0)
+    assert last.slush is False
+    assert 0.0 < last.m_snow_kg_m2 < seeded.m_snow_kg_m2
     assert series.h_ice_m > series.points[23].h_ice_m
     assert series.max_h_snow_m == pytest.approx(seeded.h_snow_m)  # толще наблюдения слой не был
 
@@ -222,11 +244,13 @@ def test_slush_holds_snow_on_open_water() -> None:
     а отдаёт рост: первой мёрзнет вода пор, унося с собой долю снега, — и за сутки от
     слоя не остаётся ничего, весь он стал льдом.
 
-    Сначала лёд под снежурой тоньше голого: снег изолирует воду от мороза (п.4), — и
-    таким же он остаётся к концу суток: пока слой мокрый, энергия часа уходит в его
-    поры, а не в лёд снизу (ANALYSIS §5.5), и в толщину идёт только масса домёрзшего
-    снега (п.9). Снежура потому не «отнимает» рост, а переносит его в свой лёд: слой
-    не сходит и не копится, а весь становится льдом.
+    Сначала лёд под снежурой тоньше голого: снег изолирует воду от мороза (п.4). К
+    концу суток мокрый слой не отстал — наоборот: домёрзшая вода пор и унесённый ею
+    снег стали **белым льдом** поверх того, что тот же мороз дал голой воде (п.9),
+    поэтому снег на воде не отнимает рост, а добавляет к толщине свой (п.9, ICE-129).
+    Энергия часа при этом тратится одинаково: пока слой мокрый, она останавливается в
+    его порах и толщиной становится там же, а вниз, на рост снизу, идёт только
+    остаток (ANALYSIS §5.5).
     """
     hours = _hours(24, -10.0)
     water_only = integrate(hours, model="energy", init_state=IceState())
@@ -246,8 +270,7 @@ def test_slush_holds_snow_on_open_water() -> None:
     assert series.m_snow_kg_m2 == pytest.approx(0.0)  # слой домёрз весь: не сходит и не копится
     assert series.m_water_kg_m2 == pytest.approx(0.0)
     assert series.points[5].h_ice_m < water_only.points[5].h_ice_m  # снег изолирует воду (п.4)
-    assert series.h_ice_m < water_only.h_ice_m  # рост снизу под мокрым слоем стоит (ANALYSIS §5.5)
-    assert series.h_ice_m > 0.5 * water_only.h_ice_m  # но масса домёрзшего снега осталась (п.9)
+    assert series.h_ice_m > water_only.h_ice_m  # но белый лёд сверх роста часа остался (п.9)
 
 
 def test_state_seed_without_snow_module_is_an_error() -> None:
@@ -317,6 +340,55 @@ def test_soaked_layer_holds_water_up_to_slush_density() -> None:
     assert cover.r_snow_m2k_w(wet) < cover.r_snow_m2k_w(fresh)
     # Вода без снега не приходит: она только из пропитывания.
     assert cover.soaked(SnowColumn()).is_empty
+
+
+def test_flood_soaks_only_the_lower_part_of_the_layer() -> None:
+    """Затопление мочит низ слоя, а верх остаётся сухим снегом: вода стоит на ``d`` (1.8.E п.9).
+
+    Вода встаёт над льдом на высоту осадки ``d = (m_snow − ноша)/ρ_w``
+    (:meth:`SnowCover.flood_depth_m`) и выше не поднимается: её держит только тот
+    объём, который занял снег. Поэтому пропитана **нижняя** часть слоя, а не весь
+    слой, — в кубометре пропитанной части ``ρ_snow`` снега и ``ρ_slush − ρ_snow``
+    воды, так что воды в порах ровно ``(ρ_slush − ρ_snow)·d``, и по ней толщина
+    мокрого низа читается обратно: ``d = m_water/(ρ_slush − ρ_snow)``
+    (:meth:`SnowCover.soaked_h_m`). Снег пропитанной части тот и уходит в лёд
+    (:meth:`SnowCover.soaked_snow_kg_m2`, :meth:`SnowCover.freeze`), а сухой верх над
+    ней мороз не трогает. Целиком слой пропитывается только тогда, когда воды хватает
+    на все поры, — на открытой воде (``h_ice_m`` = 0) её хватает всегда.
+    """
+    cover = SnowCover()
+    age_s = cover.age_for_density(DEFAULT_OBSERVED_DENSITY_KG_M3)
+    column = SnowColumn(m_snow_kg_m2=0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3, age_s=age_s)
+    h_ice_m = 0.10  # 10 см держат над водой (ρ_w − ρ_ice)·h ≈ 8.3 кг/м²: пятнадцать — перебор
+    assert cover.floods(column, h_ice_m) is True
+    load_kg_m2 = FLOODING_LOAD_KG_M2_PER_M * h_ice_m
+    depth_m = (column.m_snow_kg_m2 - load_kg_m2) / RHO_W_KG_M3
+    assert cover.flood_depth_m(column, h_ice_m) == pytest.approx(depth_m)
+    # Вода заняла поры нижней части: по ней и считается пропитанная толщина.
+    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
+    wet = cover.soaked(column, h_ice_m)
+    assert wet.m_water_kg_m2 == pytest.approx(pore_kg_m3 * depth_m)
+    assert wet.m_water_kg_m2 < cover.saturation_water_kg_m2(wet)  # весь слой воды не взял
+    assert cover.soaked_h_m(wet) == pytest.approx(depth_m)
+    assert 0.0 < cover.soaked_h_m(wet) < cover.h_snow_m(wet)  # мокрый низ, сухой верх
+    # Снег пропитанной части: воды пор на погонный метр больше снега во столько же раз,
+    # во сколько упаковка плотнее: 300/150 — в два раза.
+    assert cover.soaked_snow_kg_m2(wet) == pytest.approx(wet.m_water_kg_m2 * 2.0)
+    assert cover.soaked_snow_kg_m2(wet) < wet.m_snow_kg_m2
+    # Мороз забирает воду пор вместе с её снегом — сухой верх остаётся: половина воды
+    # ушла, ушла и половина снега пропитанной части (п.9).
+    half_kg_m2 = wet.m_water_kg_m2 / 2.0
+    step = cover.freeze(wet, half_kg_m2 / RHO_ICE_KG_M3)
+    assert step.column.m_water_kg_m2 == pytest.approx(wet.m_water_kg_m2 - half_kg_m2)
+    assert step.column.m_snow_kg_m2 == pytest.approx(
+        wet.m_snow_kg_m2 - cover.soaked_snow_kg_m2(wet) / 2.0
+    )
+    assert step.column.m_snow_kg_m2 > 0.9 * wet.m_snow_kg_m2
+    # На открытой воде воды хватает на все поры: мокрым становится слой целиком —
+    # вода стоит и снизу, и сверху, выше слоя подниматься ей некуда (п.9).
+    in_water = cover.soaked(column, 0.0)
+    assert in_water.m_water_kg_m2 == pytest.approx(cover.saturation_water_kg_m2(column))
+    assert cover.soaked_h_m(in_water) == pytest.approx(cover.h_snow_m(in_water))
 
 
 def test_column_from_water_measurement_comes_soaked() -> None:
@@ -424,11 +496,12 @@ def test_smothers_ice_needs_a_storm_and_warm_water() -> None:
 
 
 def test_freeze_gives_slush_and_its_snow_to_the_ice() -> None:
-    """Домёрзшая снежура уходит в лёд: вода пор вместе с унесённым ею снегом (1.8.E п.9).
+    """Домёрзшая снежура уходит в лёд: вода пор, унесённый ею снег и остаток энергии (1.8.E п.9).
 
-    Пока слой мокрый, рост снизу стоит: энергия часа уходит в поры, и в толщину идёт
-    только масса домёрзшего снега (ANALYSIS §5.5). Вода пор, став льдом, толщины не
-    прибавляет — она занимает тот же объём (п.9). Когда поровой воды не хватает на
+    Пока слой мокрый, рост снизу стоит: энергия часа уходит в поры, и в толщину
+    идёт та же энергия — тем же счётом, что у голого льда, — плюс масса домёрзшего
+    снега (ANALYSIS §5.5). Вода пор, став льдом, толщину прибавляет: белый лёд
+    ведётся той же плотностью ``ρ_ice`` (п.9). Когда поровой воды не хватает на
     всю энергию, остаток идёт в лёд снизу, как обычно.
     """
     cover = SnowCover()
@@ -438,7 +511,11 @@ def test_freeze_gives_slush_and_its_snow_to_the_ice() -> None:
     step = cover.freeze(wet, dh_ice_m)
     share = budget_kg_m2 / wet.m_water_kg_m2
     assert step.frozen_kg_m2 == pytest.approx(budget_kg_m2 + wet.m_snow_kg_m2 * share)
-    assert step.dh_ice_m == pytest.approx(wet.m_snow_kg_m2 * share / RHO_ICE_KG_M3)
+    assert step.dh_ice_m == pytest.approx(
+        (budget_kg_m2 + wet.m_snow_kg_m2 * share) / RHO_ICE_KG_M3
+    )
+    # Вода пор стала льдом, а не пропала: без неё в толщину шло бы только ``snow_kg/ρ``.
+    assert step.dh_ice_m > wet.m_snow_kg_m2 * share / RHO_ICE_KG_M3
     assert step.column.m_water_kg_m2 == pytest.approx(wet.m_water_kg_m2 - budget_kg_m2)
     assert step.column.m_snow_kg_m2 == pytest.approx(wet.m_snow_kg_m2 * (1.0 - share))
     # Энергии больше, чем воды в порах, — остаток идёт на лёд снизу, слой сходит целиком.
@@ -447,7 +524,7 @@ def test_freeze_gives_slush_and_its_snow_to_the_ice() -> None:
     assert deep.column.is_empty
     assert deep.frozen_kg_m2 == pytest.approx(wet.m_snow_kg_m2 + wet.m_water_kg_m2)
     assert deep.dh_ice_m == pytest.approx(
-        (deep_budget_kg_m2 - wet.m_water_kg_m2 + wet.m_snow_kg_m2) / RHO_ICE_KG_M3
+        (deep_budget_kg_m2 + wet.m_snow_kg_m2) / RHO_ICE_KG_M3
     )
     # Сухой слой мороз не трогает: снег идёт в лёд только через снежуру (п.9).
     dry = SnowColumn(m_snow_kg_m2=1.0)
@@ -504,15 +581,15 @@ def test_snow_slows_growth_almost_to_a_stop() -> None:
 
 
 def test_slush_takes_the_hour_energy_into_its_pores() -> None:
-    """Снежура: энергия часа уходит в поры, а в лёд — только унесённый ею снег (1.8.E п.9).
+    """Снежура: энергия часа уходит в поры и становится белым льдом (1.8.E п.9).
 
     Тот же слой из ``test_snow_slows_growth_almost_to_a_stop``, но пропитанный водой:
     вода пор мёрзнет первой и забирает энергию часа себе, поэтому рост снизу стоит
-    (ANALYSIS §5.5) — лёд растёт лишь на массу домёрзшего снега. Сухой слой то же
-    время растёт снизу, и выходит почти столько же: слой и там, и здесь тормозит рост
-    (п.4), а голая вода уходит далеко вперёд. Лёд под снежурой потому не толще голого:
-    снег не «отнимает» рост, а переносит его в свой лёд — и сам остаётся в слое до
-    первого мороза.
+    (ANALYSIS §5.5). Голой воде снежура всё равно уступает — слой изолирует (п.4), —
+    но у сухого слоя того же времени лёд тоньше, и не только из-за теплопроводности:
+    у мокрого слоя энергия часа становится толщиной тем же счётом, что у голого льда,
+    а у сухого она уходит в рост снизу против той же изоляции. Поровая вода потому
+    не «отнимает» рост: она переносит его в свой белый лёд.
     """
     mass_kg_m2 = 0.05 * SnowCover().density_kg_m3(TAU_S)
     hours = _hours(24, -10.0)
@@ -522,7 +599,7 @@ def test_slush_takes_the_hour_energy_into_its_pores() -> None:
     dry = integrate(hours, model="energy", init_state=init, snow=SnowParams(slush=False))
     assert wet.h_ice_m < bare.h_ice_m
     assert dry.h_ice_m < bare.h_ice_m
-    assert wet.h_ice_m == pytest.approx(dry.h_ice_m, rel=0.05)
+    assert wet.h_ice_m > dry.h_ice_m
     assert wet.slush_hours == 24
     assert wet.m_water_kg_m2 > 0.0
     assert 0.0 < wet.m_snow_kg_m2 < mass_kg_m2
@@ -768,24 +845,33 @@ def test_resistance_from_initial_state_still_works() -> None:
 
 
 def test_season_with_snow_then_thaw() -> None:
-    """Сезон: на тонком льду снег мёрзнет в лёд, потом копится, а оттепель съедает его (1.8.E).
+    """Сезон: на тонком льду снег топит лёд и мёрзнет в лёд, потом копится, а оттепель съедает его.
 
-    Первые часы мороза лёд ещё тоньше, чем нужно, чтобы удержать снег: снегопад топит
-    его, и такой час оканчивается снежурой — вода пор мёрзнет, а с ней уходит и часть
-    слоя (п.9). То же повторяется на исходе вторых суток, когда слой снова перерастает
-    лёд: снежура стоит не только в час затопления, а пока в порах есть вода, — оттого
-    таких часов шесть, а не один: энергия часа уходит в поры, и лёд под мокрым слоем
-    не нарастает, пока слой не замёрзнет (ANALYSIS §5.5). Дальше лёд толще, энергии
-    часа меньше, и слой начинает копиться (п.4). В оттепель он тает первым: в эти часы
-    лёд не меняется вовсе (п.5).
+    Первые часы мороза лёд ещё тоньше, чем нужно, чтобы удержать снег: слой топит
+    его, вода встаёт в порах снизу, и мороз часа забирает её в лёд вместе с её снегом
+    (п.9) — первый час от 0.3 кг/м² снега не оставляет ничего. Пропитанным при этом
+    выходит только низ слоя, а верх остаётся сухим: пока слой тяжелее ноши, в снежуру
+    записываются все такие часы, а не один час затопления, — вода над льдом держится,
+    и низ пропитывается заново. Таких часов двадцать три: с 12-го по 34-й — до конца
+    снегопада (он кончается на 24-м часу) и ещё десять часов, пока мороз ест
+    пропитанный низ и слой не сравняется с ношей (п.9, ANALYSIS §5.5). Дальше лёд
+    толще, энергии часа меньше, и слой начинает копиться (п.4): за сутки он набирает
+    4.2 кг/м² из 7.2 выпавших — остальное ушло белым льдом. В оттепель он тает первым:
+    в эти часы лёд не меняется вовсе (п.5).
     """
     frost = _hours(24, -15.0, snowfall=0.3)
     thaw = _hours(48, 8.0, cloud_fraction=1.0)
     series = integrate(frost + thaw, model="energy", snow=SnowParams())
     assert series.points[23].h_ice_m > 0.0
     assert series.points[0].m_snow_kg_m2 == pytest.approx(0.0)  # первый час весь ушёл в лёд
-    assert series.slush_hours == 6  # снежура стоит, пока в порах есть вода (п.9)
-    assert 0.0 < series.max_h_snow_m < 0.03  # слой копится, но остаётся тонким: за сутки 1.5 кг/м²
+    # Снежура стоит, пока слой тяжелее ноши льда: часы 12…34, а не один час затопления.
+    assert series.slush_hours == 23
+    assert [point.index for point in series.points if point.slush] == list(range(12, 35))
+    # Слой копится, но остаётся тонким: за сутки выпало 7.2 кг/м², а в слое 4.2 —
+    # пропитанный низ мороз унёс в лёд вместе с его снегом (п.9).
+    assert 0.0 < series.max_h_snow_m < 0.05
+    assert series.points[23].m_snow_kg_m2 == pytest.approx(4.2, abs=0.1)
+    assert series.points[23].m_snow_kg_m2 < 0.3 * 24
     assert series.snow_uncertain_hours == 0
     # Оттепель: пока есть снег, вся энергия часа уходит в него и лёд стоит (п.5).
     snow_fed = [point for point in series.points[24:] if point.m_snow_kg_m2 > 0.0]

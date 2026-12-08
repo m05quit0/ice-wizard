@@ -198,7 +198,8 @@ def test_run_writes_file_with_date_in_name(
     )
     written = tmp_path / "reports" / f"ice-{RUN_STAMP}.md"
     assert code == cli.EXIT_OK
-    assert written.read_text(encoding="utf-8").startswith("# ice-wizard")
+    text = written.read_text(encoding="utf-8")
+    assert text.startswith("# Бюллетень ледовой обстановки Ice Wizard")
     assert str(written) in capsys.readouterr().err
 
 

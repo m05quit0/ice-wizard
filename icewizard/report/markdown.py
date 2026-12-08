@@ -139,7 +139,7 @@ def _title(report: Report) -> str:
     """
     tz_name = report.common_timezone()
     lines = [
-        f"# ice-wizard — отчёт о толщине льда ({report.generated_at.date().isoformat()})",
+        f"# Бюллетень ледовой обстановки Ice Wizard ({report.generated_at.date().isoformat()})",
         "",
         _bullet("Расчёт", moment_pair(report.generated_at, tz_name)),
         _bullet("Модель", f"{report.model}, шаг {report.step_hours:g} ч"),

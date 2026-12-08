@@ -92,6 +92,22 @@ FORECAST_HOURS = 96
 DAY_4_HOURS = range(69, 93)
 #: Толщина слоя в замере «льда нет»: 4 см снежуры лежат на воде, а не на льду (1.6, 1.8.E п.9).
 OBSERVED_SNOW_M = 0.04
+#: Снегопад проверки, кг/м² в час: столько снега выпадает на часах ``snow_hours``.
+#:
+#: Слою, который тяжелее ноши льда, лёд не держит: вода встаёт в порах снизу, и сутки
+#: выходят снежурой (1.8.E п.9). Снег самого ряда до затопления не доводит: лёд 9 см держит
+#: 7.5 кг/м², а наибольший перебор ряда — +0.2 кг/м² (74-й час: лёд 12.7 см, ноша 10.55
+#: против снега 10.76), и вода уходит в лёд тем же морозным часом — мокрых часов не выходит
+#: ни одного, а лёд на конце ряда на 0.02 см толще, чем при ``snow.slush: false`` (перебор
+#: стал белым льдом, а не талой водой). Поэтому снежуру заводит снегопад: он даёт перебор
+#: +7.4 кг/м² и держит её 44 часа подряд (52-й…95-й часы) — столько, сколько ждут проверки.
+SNOW_HOURLY_KG_M2 = 1.0
+#: Часы снегопада, которым проверка заводит снежуру: снег идёт прямо в цель (полдень
+#: 04.01 по МСК), поэтому мокрый слой стоит и в целевом часе, и в сутках оси (1.8.E п.9).
+SNOW_HOURS = range(48, 58)
+#: Часы снегопада у ряда, сутки которого обязаны остаться сухими: снежура стоит в начале
+#: ряда, а к целевым суткам вода из слоя уходит (1.8.E п.9).
+SNOW_HOURS_EARLY = range(0, 12)
 ATTRIBUTION = "rp5.ru, станция ВМО 27612 — данные ООО «Расписание Погоды»"
 #: Вид осадков по суткам окна: дождь, снег, смешанные, «без осадков» — по кругу (ICE-87).
 PRECIP_KINDS = (PrecipType.RAIN, PrecipType.SNOW, PrecipType.MIXED, PrecipType.NONE)
@@ -107,24 +123,38 @@ TRACK_TITLES = (
 )
 
 
-def _point(index: int, *, precip: bool = True, no_temp: bool = False) -> HourlyPoint:
+def _point(
+    index: int,
+    *,
+    precip: bool = True,
+    no_temp: bool = False,
+    snow_hours: range | None = None,
+    snowfall_kg_m2: float = SNOW_HOURLY_KG_M2,
+) -> HourlyPoint:
     """Час подставленного ряда: мороз с суточным ходом, ветер, облачность и осадки.
 
     ``no_temp`` вынимает из часа температуру — так приходит хвост живого прогноза:
     часы в ряду есть, а величин в них нет, поэтому шаг модели по ним пропускается
     (ICE-90), а сутки целиком из таких часов в отчёт не входят.
 
+    ``snow_hours`` — часы снегопада: на них выпадает ``snowfall_kg_m2`` кг/м² в час,
+    и слой топит лёд, становясь снежурой (1.8.E п.9). Без них ряд несёт только свой
+    снег — 0.5 кг/м² раз в 37 ч (:data:`SNOW_HOURLY_KG_M2`).
+
     Вид осадков привязан к суткам пояса локации (МСК = UTC+3), а не к номеру часа:
     тогда у суток отчёта один вид, и проверка значка говорит о сутках, а не о
     смеси часов внутри них. Суток в окне хватает всем видам: сутки дождя, снега,
     смешанных осадков и сутки с измеренным нулём (ICE-87).
     """
+    snow = 0.5 if index % 37 == 0 else None
+    if snow_hours is not None and index in snow_hours:
+        snow = snowfall_kg_m2
     point = HourlyPoint(
         time_utc=START + timedelta(hours=index),
         temp_c=round(-10.0 + 6.0 * math.sin(index / 24 * 2 * math.pi), 1),
         wind_ms=float(3 + index % 5),
         cloud_fraction=round((index % 10) / 10, 2),
-        snowfall_kg_m2=0.5 if index % 37 == 0 else None,
+        snowfall_kg_m2=snow,
     )
     if no_temp:
         point = replace(point, temp_c=None)
@@ -151,6 +181,8 @@ def _location(
     precip: bool = True,
     window: tuple[datetime, datetime] | None = None,
     measurements: Sequence[MeasurementRecord] = (),
+    snow_hours: range | None = None,
+    snowfall_kg_m2: float = SNOW_HOURLY_KG_M2,
 ) -> LocationReport:
     """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32).
 
@@ -166,10 +198,20 @@ def _location(
     ``window`` — окно отчёта, по которому строится ось суток (ICE-94); без него ось
     идёт сутками разбивки, как у отчёта, собранного без конвейера. ``measurements`` —
     хроника полевых замеров (ICE-95), и приходят они готовыми: ряд ставил замеры
-    конвейер, а вёрстка только показывает то, что ей дали (P2).
+    конвейер, а вёрстка только показывает то, что ей дали (P2). ``snow_hours`` —
+    часы снегопада ряда (``snowfall_kg_m2`` кг/м² в час): ими проверка заводит
+    снежуру, а без них ряд остаётся сухим — своему снегу ряда ноши льда хватает
+    впритык (+0.2 кг/м² на 74-м часу), и та вода уходит в лёд тем же морозным часом
+    (1.8.E п.9).
     """
     points = [
-        _point(index, precip=precip, no_temp=no_temp is not None and index in no_temp)
+        _point(
+            index,
+            precip=precip,
+            no_temp=no_temp is not None and index in no_temp,
+            snow_hours=snow_hours,
+            snowfall_kg_m2=snowfall_kg_m2,
+        )
         for index in range(hours)
         if drop is None or index not in drop
     ]
@@ -536,7 +578,11 @@ def test_all_labels_fit_the_stroke_font() -> None:
     hour = START + timedelta(hours=ARCHIVE_HOURS + 9)
     chart = build_chart(_location(measurements=(_measurement(hour),)), model="energy")
     assert chart is not None
-    slushy = build_chart(_location(hours=ARCHIVE_HOURS + 48), model="energy")
+    # Снежура на дорожке: без снегопада ряд проверки остаётся сухим, расшифровки заливки
+    # в подвале нет, и слова её не проверяются вовсе (1.8.E п.9).
+    slushy = build_chart(
+        _location(hours=ARCHIVE_HOURS + 48, snow_hours=SNOW_HOURS), model="energy"
+    )
     assert slushy is not None
     assert "Озеро Сенеж" in chart.labels  # имя водоёма
     assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in slushy.footer)  # слова заливки и знака
@@ -846,20 +892,30 @@ def test_slush_word_follows_the_layer_state() -> None:
     (``snow_level_m``): мокрый слой на льду стоит выше нуля, слой в воде — ниже, и знак
     отвечает за место, а не за мокрость (ICE-101). Расшифровка знака и заливки стоит в
     подвале тогда и только тогда, когда на дорожке есть сутки со снежурой: картинка
-    объясняет нарисованное и молчит о том, чего нет (P7).
+    объясняет нарисованное и молчит о том, чего нет (P7). Снежуру проверка заводит
+    снегопадом (:data:`SNOW_HOURS`): своему снегу ряда ноши льда хватает впритык (+0.2 кг/м²
+    на 74-м часу), и уходит он в лёд тем же морозным часом — мокрых суток ряд не даёт
+    вовсе (1.8.E п.9).
     """
     # Мокрый слой на льду: шапка называет его снежурой, а знак величины положительный.
     # Стык этих рядов — начало суток 04.01 по МСК, поэтому цель (полдень 04.01) лежит
-    # внутри суток со снежурой, а не на их конце (FR-24, ICE-101).
-    wet_on_ice = _location(hours=ARCHIVE_HOURS + 48, forecast_from_hour=DAY_4_HOURS.start)
+    # внутри суток со снежурой, а не на их конце (FR-24, ICE-101). Снежуру заводит
+    # снегопад проверки: без него ряд сухой, и мокрого часа в цели нет (1.8.E п.9).
+    wet_on_ice = _location(
+        hours=ARCHIVE_HOURS + 48,
+        forecast_from_hour=DAY_4_HOURS.start,
+        snow_hours=SNOW_HOURS,
+    )
     # Мокрый слой в воде: замер «льда нет» (1.6) в целевом часу оставляет слой на воде,
-    # и слово то же, а знак величины отрицательный (P1).
+    # и слово то же, а знак величины отрицательный (P1). Снежура в сутках оси — тот же
+    # снегопад: расшифровка заливки стоит в подвале по суткам ряда, а не по цели (ICE-101).
     target_hour = wet_on_ice.entry.target_index
     wet_in_water = _location(
         hours=ARCHIVE_HOURS + 48,
         forecast_from_hour=DAY_4_HOURS.start,
         no_temp=range(target_hour, ARCHIVE_HOURS + 48),
         ice_free_hour=target_hour,
+        snow_hours=SNOW_HOURS,
     )
     # Сухой слой на льду: шапка называет снег.
     solid = _location(hours=ARCHIVE_HOURS + 24)
@@ -888,9 +944,13 @@ def test_slush_word_follows_the_layer_state() -> None:
     # Снежура есть в окне, но не в целевом часе: вода из слоя ушла к 05.01, и целевые
     # сутки стоят сухими. Заливка на дорожке есть — расшифровка нужна, — а шапка называет
     # снег, потому что целевой час на льду и без воды (FR-24, ICE-101). Прогон взят в UTC:
-    # у полудня цели свой час в каждом поясе, и сухие сутки у UTC — свои.
+    # у полудня цели свой час в каждом поясе, и сухие сутки у UTC — свои. Снежуру заводит
+    # снегопад в начале ряда: к целевым суткам вода из слоя уходит (1.8.E п.9).
     mixed = _location(
-        hours=ARCHIVE_HOURS + 72, forecast_from_hour=ARCHIVE_HOURS + 28, timezone="UTC"
+        hours=ARCHIVE_HOURS + 72,
+        forecast_from_hour=ARCHIVE_HOURS + 28,
+        timezone="UTC",
+        snow_hours=SNOW_HOURS_EARLY,
     )
     chart = build_chart(mixed)
     assert chart is not None
