@@ -1146,6 +1146,62 @@ def test_measurement_slush_soaks_the_layer_on_ice() -> None:
     assert dry.report.measurements[0].values_text == "снег 3.0 см, лёд 20.0 см"
 
 
+def test_measurement_slush_depth_soaks_only_the_named_bottom() -> None:
+    """``slush_depth_m`` в замере: пропитан названный низ слоя, верх остаётся сухим (ICE-132).
+
+    Замер говорит не только «мокро», но и «сколько»: ``{snow_depth_m: 0.03,
+    slush_depth_m: 0.01}`` — три сантиметра снега, из них нижний пропитан водой.
+    Заводить такой слой надо так же, как снежуру без толщины, но воды в нём ровно
+    на названный низ (:meth:`~icewizard.snow.SnowCover.soaked_to_depth`), поэтому
+    в состоянии видно и мокрую часть (``h_slush_m``), и сухой верх над ней (1.8.E п.9).
+    Отчёт называет обе величины: по одному числу не прочитать, весь слой мокрый или
+    его низ (P7, 1.10).
+    """
+    hour = datetime(2024, 12, 20, 6, tzinfo=UTC)  # 09:00 MSK
+
+    def _observe(slush_depth_m: float) -> LocationRun:
+        data = _data()
+        data["locations"][0]["initial_state"] = {"date": "2024-12-01", "ice_thickness_m": 0.20}
+        record: dict[str, Any] = {
+            "date": "2024-12-20",
+            "hour": 9,
+            "snow_depth_m": 0.03,
+            "ice_thickness_m": 0.20,
+        }
+        if slush_depth_m > 0.0:
+            record["slush_depth_m"] = slush_depth_m
+        data["locations"][0]["measurements"] = [record]
+        config = _config(data)
+        return run_pipeline(
+            config,
+            config.locations,
+            settings=_settings(report_history_days=25),  # окно отчёта заходит за замер (ICE-77)
+            provider_factory=_factory({"senezh": _StubProvider()}),
+            clock=_clock(NOW),
+        ).runs[0]
+
+    wet, dry = _observe(0.01), _observe(0.0)
+    index = next(i for i, point in enumerate(wet.series.points) if point.time_utc == hour)
+    observed = wet.report.measurements[0]
+    assert observed.slush_depth_m == pytest.approx(0.01)
+    assert observed.values_text == "снежура 1.0 см, всего снега 3.0 см, лёд 20.0 см"
+    assert "2024-12-20 09:00 MSK — снежура 1.0 см, всего снега 3.0 см, лёд 20.0 см" in (
+        wet.report.measurements_text
+    )
+    # Строка старта расчёта говорит о слое теми же словами, что список замеров (P2).
+    assert "снежура 1.0 см, всего снега 3.0 см" in wet.initial_note
+    # В расчёт слой встал пропитанным: часть его мокрая, а над ней снег остался сухим.
+    seeded, plain = wet.states.points[index], dry.states.points[index]
+    assert seeded.slush is True and seeded.m_water_kg_m2 > 0.0
+    assert 0.0 < seeded.h_slush_m < seeded.h_snow_m
+    # Без толщины тот же замер даёт сухой слой: вода в него не пришла, и толщины мокрого
+    # низа у записи нет — по нулю видно, что замер о таком не говорил (P7).
+    assert plain.slush is False and plain.m_water_kg_m2 == pytest.approx(0.0)
+    assert plain.h_slush_m == pytest.approx(0.0)
+    assert dry.report.measurements[0].slush_depth_m == pytest.approx(0.0)
+    assert dry.report.measurements[0].values_text == "снег 3.0 см, лёд 20.0 см"
+
+
 def test_measurement_starts_row_when_configured_state_is_later() -> None:
     """Позже наблюдения заводить расчёт нечем: ряд начинается с замера (1.8.A).
 

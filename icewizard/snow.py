@@ -368,7 +368,12 @@ class SnowCover:
         return -self._tau_seconds() * math.log(1.0 - share)
 
     def column_from_depth(
-        self, h_snow_m: float, *, on_water: bool = False, slush: bool = False
+        self,
+        h_snow_m: float,
+        *,
+        on_water: bool = False,
+        slush: bool = False,
+        slush_depth_m: float = 0.0,
     ) -> SnowColumn:
         """Слой по наблюдённой толщине: масса и возраст из плотности наблюдения (1.6).
 
@@ -385,7 +390,17 @@ class SnowCover:
         ``slush`` — владелец увидел мокрый снег (``slush: true`` в наблюдении):
         слой тоже заводится пропитанным (1.8.E п.9), но не потому, что ему не на
         чём лежать, а потому, что так его увидели. Место слоя называет измеренный
-        лёд: без ``on_water`` это снежура на льду.
+        лёд: без ``on_water`` это снежура на льду. Мокрым при этом становится слой
+        **целиком**: поле называет состояние слоя по слову владельца, а не измеренную
+        толщину низа.
+
+        ``slush_depth_m`` — измеренная толщина мокрого низа слоя (``slush_depth_m`` в
+        наблюдении, ICE-132): пропитана только она, а верх остаётся сухим снегом
+        (:meth:`soaked_to_depth`). Толщина наблюдения при этом остаётся **всей**
+        толщиной слоя: ``snow_depth_m`` — это снег целиком, а не только сухая часть.
+        Названы оба поля — решает толщина: она измерена, а ``slush: true`` без неё
+        называл бы весь слой (1.6, 1.8.E п.9). Слой в воде (``on_water``) пропитан
+        целиком в любом случае: вода стоит и снизу, и сверху.
         """
         depth = max(0.0, float(h_snow_m))
         if depth <= 0.0:
@@ -399,7 +414,11 @@ class SnowCover:
             m_snow_kg_m2=depth * density,
             age_s=self.age_for_density(density),
         )
-        if on_water or slush:
+        if on_water:
+            return self.soaked(column)
+        if slush_depth_m > 0.0:
+            return self.soaked_to_depth(column, slush_depth_m)
+        if slush:
             return self.soaked(column)
         return column
 
@@ -610,6 +629,35 @@ class SnowCover:
             water_kg_m2 = self.flood_water_kg_m2(column, float(h_ice_m))
         else:
             water_kg_m2 = self.saturation_water_kg_m2(column)
+        if water_kg_m2 <= column.m_water_kg_m2:
+            return column
+        return replace(column, m_water_kg_m2=water_kg_m2)
+
+    def soaked_to_depth(self, column: SnowColumn, depth_m: float) -> SnowColumn:
+        """Пропитать водой низ слоя толщиной ``depth_m`` — снежура названной толщины (ICE-132).
+
+        Наблюдение владельца говорит не только «мокрый снег», но и **сколько** мокрого:
+        ``slush_depth_m`` — толщина пропитанного низа слоя. Вода в этой части занимает
+        поры, поэтому её масса та же, что при затоплении до той же высоты:
+        ``m_water = (ρ_slush − ρ_snow)·d`` (1.8.E п.9), — а выше вода не поднимается,
+        и верх остаётся сухим снегом. Толщины пропитывание не прибавляет: воду держат
+        поры, а объём слоя задаёт плотность сухой упаковки.
+
+        Пропитывание одностороннее, как и у :meth:`soaked`: вода только растёт — та,
+        что уже в порах, никуда не уходит (иначе слой терял бы массу без повода, P7).
+        Толщина больше слоя берётся по слою: больше пор, чем в нём есть, не бывает
+        (``depth_m ≥ h_snow`` — это пропитывание целиком, тот же :meth:`soaked`).
+        Слой плотнее снежуры пор не имеет вовсе и воды не берёт — как и при затоплении
+        (примечание к :meth:`saturation_water_kg_m2`).
+        """
+        h_snow = self.h_snow_m(column)
+        depth = min(max(0.0, float(depth_m)), h_snow)
+        if column.is_empty or depth <= 0.0:
+            return column
+        pore = self.params.slush_density_kg_m3 - self._packing_density_kg_m3(column)
+        if pore <= 0.0:
+            return column
+        water_kg_m2 = min(self.saturation_water_kg_m2(column), pore * depth)
         if water_kg_m2 <= column.m_water_kg_m2:
             return column
         return replace(column, m_water_kg_m2=water_kg_m2)

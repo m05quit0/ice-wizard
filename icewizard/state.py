@@ -85,6 +85,16 @@ class StatePoint:
     slush: bool = False
     """Слой на конец часа был снежурой (1.8.E п.9): его низ пропитан водой."""
 
+    h_slush_m: float = 0.0
+    """Толщина пропитанного водой низа слоя на конец часа, м (1.8.E п.9).
+
+    Ноль — слой сухой. Из замера с названной толщиной низа (``slush_depth_m``,
+    ICE-132) она приходит как есть, а у слоя в воде и у наблюдённой снежуры без
+    толщины равна всей толщине слоя: там пропитан весь низ, и сухого верха нет.
+    Величина производная (``SnowCover.soaked_h_m``) и толщины слоя не меняет:
+    воду держат поры, а объём слоя задаёт плотность сухой упаковки.
+    """
+
     water_temp_c: float | None = None
     """Температура воды на конец часа, °C (1.8.B); ``None`` — столб не ведётся.
 
@@ -349,6 +359,7 @@ def _point(
         snow_mismatch=mismatch,
         m_water_kg_m2=column.m_water_kg_m2,
         slush=column.is_wet,
+        h_slush_m=cover.soaked_h_m(column) if cover is not None else 0.0,
         water_temp_c=water_temp_c,
         snow_melted_in_water_kg_m2=snow_melted_in_water_kg_m2,
         ice_smothered_m=ice_smothered_m,

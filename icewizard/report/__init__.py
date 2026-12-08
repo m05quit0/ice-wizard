@@ -41,7 +41,9 @@ from .model import (
     iso_moment,
     moment_pair,
     moment_text,
+    named_slush_depth_m,
     number_text,
+    snow_layer_text,
     thresholds_line,
 )
 from .pdf import render_pdf
@@ -117,6 +119,7 @@ __all__ = [
     "iso_moment",
     "moment_pair",
     "moment_text",
+    "named_slush_depth_m",
     "number_text",
     "ranking_png",
     "ranking_tables",
@@ -125,6 +128,7 @@ __all__ = [
     "render_csv",
     "render_json",
     "render_markdown",
+    "snow_layer_text",
     "render_pdf",
     "render_table",
     "report_dict",

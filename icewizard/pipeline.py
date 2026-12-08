@@ -74,6 +74,7 @@ from .report import (
     cm_text,
     moment_text,
     number_text,
+    snow_layer_text,
 )
 from .snow import SnowColumn, SnowCover
 from .state import StateSeed, StateSeries, integrate
@@ -1067,8 +1068,10 @@ def _observed_snow(
     заводит не снег на льду, а **снежуру** — снег в воде (1.8.E п.9): слой сразу
     пропитан, ведь обмеления под ним нет. Поле ``slush`` говорит то же самое про
     слой на льду: владелец увидел пропитанный водой снег, и это наблюдение важнее
-    критерия затопления — по массе такой слой лёд не топит (п.9). При
-    ``snow.enabled: false`` слоя нет вовсе: это не ошибка наблюдения, но и не повод
+    критерия затопления — по массе такой слой лёд не топит (п.9). Поле
+    ``slush_depth_m`` (ICE-132) уточняет, **сколько** мокрого: пропитать низ слоя
+    названной толщины, а не весь слой (:meth:`~icewizard.snow.SnowCover.soaked_to_depth`).
+    При ``snow.enabled: false`` слоя нет вовсе: это не ошибка наблюдения, но и не повод
     считать снег, которого модель не ведёт.
     """
     params = config.snow_params(location)
@@ -1081,7 +1084,10 @@ def _observed_snow(
             moment=measurement.moment(location.timezone),
             h_snow_m=measurement.snow_depth_m,
             column=cover.column_from_depth(
-                measurement.snow_depth_m, on_water=on_water, slush=measurement.slush
+                measurement.snow_depth_m,
+                on_water=on_water,
+                slush=measurement.slush,
+                slush_depth_m=measurement.slush_depth_m,
             ),
         ),
         "",
@@ -1097,26 +1103,39 @@ def _measurement_note(
     при ``snow.enabled: false``, а измеренная величина в отчёте остаётся (P7). Лёд
     в строке есть тогда, когда он измерен: «не измерена» — не ноль (P7), а «льда
     нет» (``ice_thickness_m: 0``) читается как снежура на воде (1.8.E п.9). Слой
-    назван тем, чем замер его заводит: снежурой — если владелец увидел мокрый снег
-    (``slush``) или если льда под ним нет, иначе снегом.
+    называет :func:`~icewizard.report.model.snow_layer_text` — теми же словами, что
+    список замеров отчёта (P2): снегом — сухой, снежурой — пропитанный водой
+    (``slush``), а у замера с названной толщиной низа (``slush_depth_m``, ICE-132) —
+    сразу двумя числами («снежура 3.0 см, всего снега 8.0 см»). Толщина слоя модели
+    тут ни при чём: она та же, что в записи (``column_from_depth``), а зависит от
+    неё только сама длина строки о замере.
     """
     moment = measurement.moment(zone)
-    layer = "снежура" if measurement.slush and measurement.snow_depth_m > 0.0 else "снег"
     if measurement.ice_thickness_m is None:
+        layer = snow_layer_text(
+            measurement.snow_depth_m,
+            slush=measurement.slush,
+            slush_depth_m=measurement.slush_depth_m,
+        )
         return (
-            f"замер {moment_text(moment, zone)}: {layer} {cm_text(measurement.snow_depth_m)}, "
-            "толщина льда не измерена"
+            f"замер {moment_text(moment, zone)}: {layer}, толщина льда не измерена"
         )
     if measurement.ice_thickness_m <= 0.0:
         observed = (
-            f"снежура {cm_text(measurement.snow_depth_m)}"
+            snow_layer_text(measurement.snow_depth_m, slush=True)
             if measurement.snow_depth_m > 0.0
             else "снега нет"
         )
         return f"замер {moment_text(moment, zone)} (льда нет, {observed})"
     parts = [f"лёд {cm_text(measurement.ice_thickness_m)}"]
     if snow is not None:
-        parts.append(f"{layer} {cm_text(snow.h_snow_m)}")
+        parts.append(
+            snow_layer_text(
+                measurement.snow_depth_m,
+                slush=measurement.slush,
+                slush_depth_m=measurement.slush_depth_m,
+            )
+        )
     return f"замер {moment_text(moment, zone)} ({', '.join(parts)})"
 
 
@@ -1195,6 +1214,7 @@ def _measurement_plan(
                 snow_depth_m=measurement.snow_depth_m,
                 ice_thickness_m=measurement.ice_thickness_m,
                 slush=measurement.slush,
+                slush_depth_m=measurement.slush_depth_m,
                 applied_at=None if index is None else series.points[index].time_utc,
                 starts=starts,
                 ice_reset=(

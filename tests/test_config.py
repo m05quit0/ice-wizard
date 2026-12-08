@@ -492,6 +492,55 @@ def test_measurement_slush_marks_the_layer_wet() -> None:
     _rejects(data, "slush")
 
 
+def test_measurement_names_the_soaked_bottom_of_the_layer() -> None:
+    """``slush_depth_m`` — сколько именно мокрого: толщина низа слоя (1.6, ICE-132).
+
+    Толщина снега в замере — толщина **всего** слоя, поэтому мокрые сантиметры
+    называются отдельным полем: ``{snow_depth_m: 0.08, slush_depth_m: 0.03}`` читается
+    «восемь сантиметров снега, из них нижние три мокрые». Поле необязательно и по
+    умолчанию нулевое — слой замера сухой. Конфиг при этом не переписывает написанное
+    владельцем: ``slush`` остаётся тем флагом, который владелец поставил (или не
+    поставил), а мокрый низ читают из толщины те, кто заводит слой, —
+    :meth:`~icewizard.snow.SnowCover.column_from_depth` и запись замера отчёта.
+    Пропитать больше, чем в слое есть, нечем, а слой в воде пропитан целиком: названный
+    низ внутри такого замера противоречит себе. И то и другое — ошибка конфига, а не
+    «почти правда» (P7).
+    """
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.08, "ice_thickness_m": 0.11, "slush_depth_m": 0.03}
+    ]
+    measurement = _parse(data).locations[0].measurements[0]
+    assert measurement.snow_depth_m == pytest.approx(0.08)  # толщина — всего слоя
+    assert measurement.slush_depth_m == pytest.approx(0.03)
+    assert measurement.slush is False  # флаг за владельца не выдумывается
+
+    data = _example()
+    data["locations"][0]["measurements"] = [{"date": "2024-12-20", "snow_depth_m": 0.08}]
+    assert _parse(data).locations[0].measurements[0].slush_depth_m == pytest.approx(0.0)
+
+    # Мокрый низ глубже слоя — ошибка конфига: пропитать больше, чем в слое есть, нечем.
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.08, "slush_depth_m": 0.09}
+    ]
+    _rejects(data, "глубже самого снега")
+
+    # Слой в воде (``ice_thickness_m: 0``) пропитан целиком: названный низ ему противоречит.
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.08, "ice_thickness_m": 0.0, "slush_depth_m": 0.03}
+    ]
+    _rejects(data, "пропитан целиком")
+
+    # Отрицательная толщина — потерянный знак на бумаге, а не наблюдение (P7).
+    data = _example()
+    data["locations"][0]["measurements"] = [
+        {"date": "2024-12-20", "snow_depth_m": 0.08, "slush_depth_m": -0.01}
+    ]
+    _rejects(data, "slush_depth_m")
+
+
 def test_slush_settings_are_validated() -> None:
     """Снежура ведётся по умолчанию, её плотность — между уплотнением и водой (1.8.E п.9)."""
     config = _parse(_example())

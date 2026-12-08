@@ -718,11 +718,12 @@ def _slush_fills(chart: Chart) -> list[Polygon]:
 
 
 def _fill_pixels(chart: Chart, item: LocationReport, index: int) -> set[bytes]:
-    """Цвета пикселей столбца суток между нулевой линией и уровнем слоя — из готового PNG.
+    """Цвета пикселей столбца суток между нулевой линией и верхом заливки — из готового PNG.
 
-    Проверка по пикселям говорит о том, что заливка не только объявлена в сцене, но и
-    закрашена на картинке: цвет берётся из пикселей отрендеренного файла, а не из
-    примитивов сцены.
+    Полоса берётся ровно та, где заливке быть положено: от нулевой линии до
+    пропитанного низа (``slush_level_m``), а не до линии толщины (ICE-131). Проверка по
+    пикселям говорит о том, что заливка не только объявлена в сцене, но и закрашена на
+    картинке: цвет берётся из пикселей отрендеренного файла, а не из примитивов сцены.
     """
     data = chart_png(item)
     assert data is not None
@@ -731,10 +732,34 @@ def _fill_pixels(chart: Chart, item: LocationReport, index: int) -> set[bytes]:
     row = item.daily[index]
     x = int(chart.x_of(index)) + 5
     zero = int(snow.y(0.0))
-    level = int(snow.y(row.snow_level_m))
+    level = int(snow.y(row.slush_level_m))
     return {
         bytes(pixels[(row_index * width + x) * 3 : (row_index * width + x) * 3 + 3])
         for row_index in range(min(zero, level) + 1, max(zero, level) + 1)
+    }
+
+
+def _gap_pixels(chart: Chart, item: LocationReport, index: int) -> set[bytes]:
+    """Цвета пикселей столбца суток между верхом заливки и линией слоя — просвет (ICE-131).
+
+    Просвет — сухой снег над пропитанным низом: заливке в нём взяться неоткуда, и её
+    цвет здесь значил бы, что картинка объявила мокрым весь слой, тогда как слова шапки
+    называют два числа (P1). Сутки берутся с низом, пропитанным не целиком
+    (``0 < h_slush_m < h_snow_m``): у пропитанного целиком слоя просвета нет — линия
+    стоит там же, где верх заливки.
+    """
+    data = chart_png(item)
+    assert data is not None
+    width, _, pixels = read_png(data)
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    row = item.daily[index]
+    assert 0.0 < row.h_slush_m < row.h_snow_m, row.day
+    x = int(chart.x_of(index)) + 5
+    soaked = int(snow.y(row.slush_level_m))
+    level = int(snow.y(row.snow_level_m))
+    return {
+        bytes(pixels[(row_index * width + x) * 3 : (row_index * width + x) * 3 + 3])
+        for row_index in range(soaked - 1, level, -1)
     }
 
 
@@ -811,6 +836,54 @@ def test_slush_is_filled_to_zero_on_both_sides() -> None:
     assert bytes(SLUSH_FILL) in _fill_pixels(chart, item, on_ice[-1])
 
 
+def test_slush_fill_stops_at_the_soaked_bottom() -> None:
+    """Заливка снежуры кончается на пропитанном низе, а линия идёт по всему слою (ICE-131).
+
+    Снежура бывает и не на всю толщину: у слоя на льду вода встаёт в порах снизу и
+    держится там, покуда слой не перевесит лёд (1.8.E п.9). Мокрый низ и сухой верх —
+    две части одного слоя, и одной линией их не различить: величина у снега и снежуры
+    одна. Поэтому заливка идёт от нулевой линии до пропитанного низа
+    (``slush_level_m``), а линия остаётся на уровне всего слоя (``snow_level_m``):
+    просвет между ними и есть сухой снег (P1, P2). Проверка читает обе вещи — и фигуру
+    заливки в сцене, и пиксели готового PNG: заливка стоит в своей полосе и молчит в
+    просвете, где ей взяться неоткуда.
+    """
+    item = _location(
+        hours=ARCHIVE_HOURS + 48,
+        forecast_from_hour=DAY_4_HOURS.start,
+        snow_hours=SNOW_HOURS,
+    )
+    chart = build_chart(item)
+    assert chart is not None
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    partial = [index for index, row in enumerate(item.daily) if 0.0 < row.h_slush_m < row.h_snow_m]
+    assert partial  # сутки с пропитанным низом на картинке есть — иначе проверке нечего читать
+    assert all(item.daily[index].slush_on_ice for index in partial)
+    # Ступень линии стоит на уровне всего слоя, а верх заливки — ниже его: просвет между
+    # ними и есть сухой снег. Обратный порядок значил бы, что линия отстала от величины.
+    steps = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW]
+    fills = _slush_fills(chart)
+    assert fills
+    for index in partial:
+        row = item.daily[index]
+        level = snow.y(row.snow_level_m)
+        soaked = snow.y(row.slush_level_m)
+        assert level < soaked, row.day  # линия выше верха заливки: между ними сухой снег
+        assert any(
+            prim.y0 == pytest.approx(prim.y1) == pytest.approx(level)
+            and prim.x0 == pytest.approx(chart.x_of(index))
+            for prim in steps
+        ), row.day
+        assert any(
+            point[1] == pytest.approx(soaked) for fill in fills for point in fill.points
+        ), row.day
+    # И по пикселям: в полосе заливки её цвет есть, а в просвете — нет.
+    for index in partial:
+        assert bytes(SLUSH_FILL) in _fill_pixels(chart, item, index)
+        gap = _gap_pixels(chart, item, index)
+        assert gap and bytes(SLUSH_FILL) not in gap
+
+
 def test_slush_does_not_break_the_snow_line() -> None:
     """Линия снега не рвётся на нуле: место слоя — знак, а состояние — заливка (ICE-101).
 
@@ -883,7 +956,7 @@ def test_window_without_slush_keeps_the_snow_track_plain() -> None:
 
 
 def test_slush_word_follows_the_layer_state() -> None:
-    """Слово «снежура» называет состояние слоя, а место его задаёт знак линии (ICE-98, ICE-101).
+    """Слово «снежура» называет состояние слоя, число — сколько его пропитано (ICE-98, ICE-131).
 
     Подписей величин у края дорожки больше нет (ICE-118), поэтому состояние слоя названо
     шапкой картинки — там же, где стоит и толщина слоя в целевой момент. Слово и толщина
@@ -896,6 +969,13 @@ def test_slush_word_follows_the_layer_state() -> None:
     снегопадом (:data:`SNOW_HOURS`): своему снегу ряда ноши льда хватает впритык (+0.2 кг/м²
     на 74-м часу), и уходит он в лёд тем же морозным часом — мокрых суток ряд не даёт
     вовсе (1.8.E п.9).
+
+    Пропитан низ или весь слой — видно по числам шапки (ICE-131, ICE-132): у слоя на льду
+    лёд не утонул, вода поднялась в порах лишь на часть толщины, и шапка называет оба
+    числа — «снежура 0.7 см, всего снега 10.2 см». Одно число читалось бы как толщина
+    всей снежуры: сухие 9.5 см сверху остались бы не названы, а заливка на дорожке
+    кончается ниже линии — картинка и слова разошлись бы (P1). У слоя в воде сухого
+    верха быть не может: он мокрый весь, и двух чисел он не называет.
     """
     # Мокрый слой на льду: шапка называет его снежурой, а знак величины положительный.
     # Стык этих рядов — начало суток 04.01 по МСК, поэтому цель (полдень 04.01) лежит
@@ -926,12 +1006,21 @@ def test_slush_word_follows_the_layer_state() -> None:
     in_water = build_chart(wet_in_water)
     plain = build_chart(solid)
     assert above is not None and in_water is not None and plain is not None
-    # Мокрый слой на льду: слово «снежура» и толщина слоя — одной строкой шапки.
-    assert f"СНЕЖУРА {cm_value(wet_on_ice.entry.h_snow_m)} СМ" in " ".join(above.subtitle)
+    # Мокрый слой на льду: у него пропитан низ, и шапка называет оба числа — сколько
+    # мокрого и какова вся толщина. Числа разные: иначе двух чисел было бы не прочитать.
+    soaked = cm_value(wet_on_ice.entry.h_slush_m)
+    layer = cm_value(wet_on_ice.entry.h_snow_m)
+    assert 0.0 < wet_on_ice.entry.h_slush_m < wet_on_ice.entry.h_snow_m
+    assert soaked != layer, "низ пропитан не целиком — иначе проверке нечего читать"
+    assert f"СНЕЖУРА {soaked} СМ, ВСЕГО СНЕГА {layer} СМ" in " ".join(above.subtitle)
     assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in above.footer)
-    # Тот же слой, но в воде: слово то же, а место называет знак, не слово.
+    # Тот же слой, но в воде: слова те же, а место называет знак, не слово. Сухим тут
+    # быть нечему: слой лежит в воде целиком, и низ пропитан на всю его толщину.
+    assert wet_in_water.entry.h_slush_m == pytest.approx(wet_in_water.entry.h_snow_m)
     assert f"СНЕЖУРА {cm_value(wet_in_water.entry.h_snow_m)} СМ" in " ".join(in_water.subtitle)
+    assert "ВСЕГО" not in " ".join(in_water.subtitle)
     assert any("ЗАЛИВКА — СНЕЖУРА" in line for line in in_water.footer)
+
     # Сухой слой на льду назван снегом, и снежуры у него нет ни в шапке, ни в подвале.
     assert f"СНЕГ {cm_value(solid.entry.h_snow_m)} СМ" in " ".join(plain.subtitle)
     assert "СНЕЖУРА" not in " ".join(plain.subtitle)

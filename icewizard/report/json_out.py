@@ -138,7 +138,11 @@ def _measurement(record: MeasurementRecord) -> dict[str, Any]:
     Величины выгружаются как измерены: ``ice_thickness_m = null`` — «толщина льда
     не измерена», а не ноль (P7). ``slush = true`` — владелец увидел пропитанный
     водой снег: место слоя называет лёд (есть — снежура на льду, ноль — в воде,
-    1.8.E п.9). ``applied_at_utc = null`` — замер остался вне
+    1.8.E п.9). ``slush_depth_m`` — сколько именно мокрого (ICE-132): толщина
+    пропитанного низа слоя, а ``snow_depth_m`` рядом остаётся толщиной слоя целиком,
+    поэтому ``{snow_depth_m: 0.08, slush_depth_m: 0.03}`` читается «8 см снега, из них
+    нижние 3 мокрые». Ноль — замер о таком не говорил: слой либо сухой, либо (при
+    ``slush = true``) пропитан целиком. ``applied_at_utc = null`` — замер остался вне
     часов расчёта, и почему именно — сказано в ``effect``: машинному читателю причина
     нужна словами, а выводить её из флагов значило бы переписать словарь отчёта в
     другом модуле. В ``md``, консоли и ``csv`` этого следа нет: строка замера называет
@@ -147,6 +151,7 @@ def _measurement(record: MeasurementRecord) -> dict[str, Any]:
     return {
         "moment_utc": iso_moment(record.moment),
         "snow_depth_m": record.snow_depth_m,
+        "slush_depth_m": record.slush_depth_m,
         "ice_thickness_m": record.ice_thickness_m,
         "slush": record.slush,
         "applied_at_utc": None if record.applied_at is None else iso_moment(record.applied_at),

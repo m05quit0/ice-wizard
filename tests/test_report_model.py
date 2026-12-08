@@ -1623,6 +1623,7 @@ def _record(
     snow_depth_m: float = 0.03,
     ice_thickness_m: float | None = 0.11,
     slush: bool = False,
+    slush_depth_m: float = 0.0,
     applied_at: datetime | None = None,
     starts: bool = False,
     ice_reset: bool = False,
@@ -1632,6 +1633,7 @@ def _record(
     return MeasurementRecord(
         moment=moment,
         snow_depth_m=snow_depth_m,
+        slush_depth_m=slush_depth_m,
         ice_thickness_m=ice_thickness_m,
         slush=slush,
         applied_at=applied_at,
@@ -1724,6 +1726,66 @@ def test_measurement_slush_names_the_wet_layer() -> None:
     assert empty.values_text == "снег 0.0 см, лёд 11.0 см"
     assert empty.slush_layer is False
     assert empty.effect_text.endswith("снег заведён по замеру")
+
+
+def test_measurement_names_the_soaked_bottom_of_the_layer() -> None:
+    """Замер с названной толщиной низа несёт оба числа: сколько мокрого и сколько всего (ICE-132).
+
+    Толщина снега в замере — толщина всего слоя, поэтому мокрые сантиметры без
+    отдельного слова читались бы за весь снег: отчёт называет оба числа, а «всего»
+    стоит там, чтобы их не спутали (P7, P2). Толщины довольно и без флага: владелец
+    написал, сколько мокрого, и этого хватает, чтобы слой был снежурой (1.6).
+    Низ, пропитанный на волосок (заливка впритык, 1.8.E п.9), отдельным числом не
+    называется: в точности отчёта он печатался бы нулём — «мокрого нет» о слое,
+    заливка которого на дорожке есть (P1, P7).
+    """
+    partial = _record(snow_depth_m=0.08, slush_depth_m=0.03, applied_at=START, snow_reset=True)
+    assert partial.values_text == "снежура 3.0 см, всего снега 8.0 см, лёд 11.0 см"
+    assert partial.text(MOSCOW).endswith("— снежура 3.0 см, всего снега 8.0 см, лёд 11.0 см")
+    assert partial.slush is False  # толщины довольно: флага владелец не писал
+    assert partial.slush_layer is True
+    assert partial.slush_partial is True
+    assert partial.effect_text == (
+        "снежура заведена по замеру: низ слоя пропитан на 3.0 см из 8.0 см (1.8.E п.9)"
+    )
+
+    # Названы оба поля — они не спорят: толщина уточняет флаг, а не отменяет его.
+    both = _record(snow_depth_m=0.08, slush=True, slush_depth_m=0.03)
+    assert both.values_text == "снежура 3.0 см, всего снега 8.0 см, лёд 11.0 см"
+
+    # Низ, который в точности отчёта печатается нулём, о себе молчит: слой назван
+    # снежурой целиком — по числу видно, что отдельного мокрого слоя в нём нет.
+    shallow = _record(snow_depth_m=0.08, slush_depth_m=0.0004)
+    assert shallow.values_text == "снежура 8.0 см, лёд 11.0 см"
+    assert shallow.slush_layer is True
+    assert shallow.slush_partial is False
+    # Низ, равный в этой точности толщине слоя, — то же самое: отдельное число сказало
+    # бы «весь снег мокрый» дважды, а «всего снега» рядом с ним — ещё раз.
+    whole = _record(snow_depth_m=0.08, slush_depth_m=0.08)
+    assert whole.values_text == "снежура 8.0 см, лёд 11.0 см"
+    assert whole.slush_partial is False
+
+    # Замер без лунки — те же два числа и «лёд не измерен»: не измерено — не ноль (P7).
+    unmeasured = _record(snow_depth_m=0.08, ice_thickness_m=None, slush_depth_m=0.03)
+    assert unmeasured.values_text == "снежура 3.0 см, всего снега 8.0 см, лёд не измерен"
+
+    # Слой в воде пропитан целиком, и место называет вода: низ тут ничего не добавляет.
+    # Из конфига такая пара не приходит (её отбивает конфиг), но запись живёт сама по себе.
+    in_water = _record(
+        snow_depth_m=0.08,
+        ice_thickness_m=0.0,
+        slush_depth_m=0.03,
+        applied_at=START,
+        ice_reset=True,
+        snow_reset=True,
+    )
+    assert in_water.values_text == "льда нет, снежура 8.0 см"
+    assert in_water.effect_text.endswith("снежура заведена по замеру")
+
+    # Машине толщина едет полем, а не только словом: по нему видно, сколько мокрого (FR-30).
+    payload = json.loads(render_json(_report([_Case(measurements=(partial,))])))["locations"][0]
+    assert payload["measurements"][0]["slush_depth_m"] == pytest.approx(0.03)
+    assert payload["measurements"][0]["slush"] is False
 
 
 def test_measurements_appear_in_every_format() -> None:

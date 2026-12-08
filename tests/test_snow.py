@@ -434,6 +434,46 @@ def test_column_from_slush_measurement_comes_soaked() -> None:
     assert cover.column_from_depth(0.0, slush=True).is_empty
 
 
+def test_column_from_slush_depth_measurement_soaks_only_the_named_bottom() -> None:
+    """``slush_depth_m`` мочит названный низ слоя, а верх оставляет сухим (1.6, ICE-132).
+
+    Толщина наблюдения — толщина **всего** слоя, а не мокрой его части:
+    ``{snow_depth_m: 0.08, slush_depth_m: 0.03}`` читается «восемь сантиметров снега,
+    из них нижние три мокрые». Поэтому снега и толщины у такого замера столько же,
+    сколько у сухого той же толщины, а воды — ровно на пропитанные сантиметры:
+    ``(ρ_slush − ρ_snow)·d`` (:meth:`SnowCover.soaked_to_depth`), и обратно она
+    читается толщиной мокрого низа (:meth:`SnowCover.soaked_h_m`). От пропитанного
+    целиком (:meth:`SnowCover.soaked`) такой слой отличается именно ею, и это видно
+    отчёту: изоляция (``R``) у него между сухим и мокрым целиком — тепло идёт через
+    обе зоны (FR-21).
+    """
+    cover = SnowCover()
+    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
+    dry = cover.column_from_depth(0.08)
+    partial = cover.column_from_depth(0.08, slush_depth_m=0.03)
+    whole = cover.column_from_depth(0.08, slush=True)
+    assert dry.is_wet is False
+    assert partial.is_wet is True
+    assert partial.m_snow_kg_m2 == pytest.approx(dry.m_snow_kg_m2)  # снега столько же
+    assert cover.h_snow_m(partial) == pytest.approx(0.08)  # толщина — всего слоя
+    assert partial.m_water_kg_m2 == pytest.approx(pore_kg_m3 * 0.03)
+    assert cover.soaked_h_m(partial) == pytest.approx(0.03)  # мокрый низ — названный
+    assert cover.soaked_h_m(whole) == pytest.approx(0.08)  # без толщины мокр весь слой
+    assert cover.r_snow_m2k_w(whole) < cover.r_snow_m2k_w(partial) < cover.r_snow_m2k_w(dry)
+    # Пропитывание одностороннее: вода уже в порах, и вторая такая же толщина её не множит.
+    assert cover.soaked_to_depth(partial, 0.03) == partial
+    # Глубже слоя вода не поднимается: пор больше, чем в слое есть, не бывает (п.9).
+    assert cover.soaked_to_depth(partial, 0.5) == whole
+    # Оба поля вместе не спорят: толщина называет низ, флаг говорит то же про слой.
+    assert cover.column_from_depth(0.08, slush=True, slush_depth_m=0.03) == partial
+    # Слой в воде пропитан целиком даже с названной толщиной низа: вода стоит и снизу,
+    # и сверху (п.9). Конфиг такую пару отбивает, а слой всё равно читается однозначно.
+    in_water = cover.column_from_depth(0.08, on_water=True, slush_depth_m=0.03)
+    assert in_water == cover.column_from_depth(0.08, on_water=True)
+    # Пропитывать нечего: нулевой слой мокрым не становится (п.9).
+    assert cover.column_from_depth(0.0, slush_depth_m=0.03).is_empty
+
+
 def test_accumulate_soaks_snow_that_floods_the_ice() -> None:
     """Час снегопада над тонким льдом пропитывает слой; без сведений о льде — нет (1.8.E п.9)."""
     cover = SnowCover()

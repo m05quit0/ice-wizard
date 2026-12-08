@@ -1117,7 +1117,7 @@ INITIAL_STATE_KINDS: frozenset[str] = frozenset({"auto", "ice_thickness", "water
 
 _INITIAL_STATE_KEYS: frozenset[str] = frozenset({"date", "ice_thickness_m", "water_temp_c"})
 _MEASUREMENT_KEYS: frozenset[str] = frozenset(
-    {"date", "hour", "snow_depth_m", "ice_thickness_m", "slush"}
+    {"date", "hour", "snow_depth_m", "ice_thickness_m", "slush", "slush_depth_m"}
 )
 
 LOCATION_KEYS: frozenset[str] = frozenset(
@@ -1161,7 +1161,7 @@ class InitialState:
 
 @dataclass(frozen=True)
 class Measurement:
-    """Полевое наблюдение ``{date, hour?, snow_depth_m, ice_thickness_m?, slush?}`` (1.6).
+    """Полевое наблюдение ``{date, hour?, snow_depth_m, ice_thickness_m?, slush?, …}`` (1.6).
 
     Наблюдение (FR-02, FR-14) — это то, что владелец увидел на льду своими глазами, поэтому
     толщина снега в нём **обязательна** (снег на льду измерить можно всегда), а
@@ -1177,6 +1177,18 @@ class Measurement:
     она **наблюдение**, а не следствие критерия затопления: мокрый снег видно глазами
     и тогда, когда лёд по своей массе слоя не утонул бы. Слой заводится пропитанным
     (:meth:`~icewizard.snow.SnowCover.soaked`), и первым морозом его вода уходит в лёд.
+
+    ``slush_depth_m`` — сколько именно мокрого: толщина пропитанного водой **низа**
+    слоя (ICE-132). Поле необязательно и по умолчанию нулевое — слой замера сухой.
+    Толщина наблюдения (``snow_depth_m``) при этом остаётся толщиной **всего** слоя:
+    ``{snow_depth_m: 0.08, slush_depth_m: 0.03}`` читается как «восемь сантиметров снега,
+    из них нижние три пропитаны водой», лежащие на льду, — верх над ними остаётся
+    сухим снегом (:meth:`~icewizard.snow.SnowCover.soaked_to_depth`). Написанное вместе
+    с ``slush: true`` поле решает само: ``slush: true`` без толщины называет мокрым
+    слой целиком, а с толщиной — только названную часть (мокрым оно становится тем же,
+    так что оба поля вместе верны и не спорят). При ``ice_thickness_m: 0`` слой лежит
+    в воде и пропитан целиком — названная толщина низа внутри такого замера сама себе
+    противоречит, и это ошибка конфига (P7).
 
     ``hour`` — час замера по часам локации (``locations[].timezone``, FR-32), 0…23;
     без него замер читается как «в начале суток» — ровно так, как его читали до
@@ -1194,7 +1206,17 @@ class Measurement:
     hour: int = 0
 
     slush: bool = False
-    """Снежура: наблюдённый снег пропитан водой (1.8.E п.9). Место слоя задаёт лёд."""
+    """Снежура: наблюдённый снег пропитан водой (1.8.E п.9). Место слоя задаёт лёд.
+
+    Без :attr:`slush_depth_m` — весь слой: ``slush: true`` говорит о слое в целом.
+    """
+
+    slush_depth_m: float = 0.0
+    """Толщина пропитанного водой низа слоя, м (ICE-132); ``0`` — слой сухой.
+
+    Больше толщины снега (:attr:`snow_depth_m`) её быть не может: пропитать больше,
+    чем есть в слое, нечем (P7). Толщина названа — слой замера снежура и без флага.
+    """
 
     def moment(self, tz_name: str | None = None) -> datetime:
         """Момент замера в UTC: час задан по часам локации, а ряды живут в UTC (FR-32).
@@ -1256,6 +1278,13 @@ def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measure
     замер встаёт в начало своих суток (1.10). ``slush`` (по умолчанию ``false``) —
     наблюдённая снежура: снег такого замера заводится пропитанным водой (1.8.E п.9).
 
+    ``slush_depth_m`` (по умолчанию ``0``) называет толщину **низа** слоя, который
+    пропитан водой (ICE-132): по полю видно не только «мокро», но и «сколько» —
+    ``{snow_depth_m: 0.08, slush_depth_m: 0.03}``. Больше толщины снега она быть не
+    может (пропитать нечего), а вместе с ``ice_thickness_m: 0`` — не может вовсе: слой
+    в воде пропитан целиком, и названный низ ему противоречит. И то и другое — ошибка
+    конфига, а не «почти правда» (P7).
+
     Двух замеров на один час у локации быть не может (1.6): ряд расчёта часовой,
     и заводить его дважды в одном часу нечем — какой из замеров верен, конфиг не
     говорит. Это ошибка конфигурации, а не повод молча взять последний (P7).
@@ -1270,18 +1299,36 @@ def _parse_measurements(section: Mapping[str, Any], where: str) -> tuple[Measure
         item = _mapping(raw, item_where)
         _check_keys(item, _MEASUREMENT_KEYS, item_where)
         ice_measured = item.get("ice_thickness_m") is not None
+        ice_thickness_m = (
+            None
+            if not ice_measured
+            else _number_field(item, "ice_thickness_m", item_where, minimum=0.0, maximum=3.0)
+        )
+        snow_depth_m = _number_field(
+            item, "snow_depth_m", item_where, required=True, minimum=0.0, maximum=1.0
+        )
+        slush_depth_m = _number_field(
+            item, "slush_depth_m", item_where, minimum=0.0, maximum=1.0
+        )
+        if slush_depth_m > snow_depth_m:
+            _fail(
+                f"{item_where}.slush_depth_m",
+                f"мокрый низ слоя ({slush_depth_m:g} м) глубже самого снега "
+                f"({snow_depth_m:g} м): пропитать больше, чем в слое есть, нечем (1.8.E п.9)",
+            )
+        if slush_depth_m > 0.0 and ice_thickness_m is not None and ice_thickness_m <= 0.0:
+            _fail(
+                f"{item_where}.slush_depth_m",
+                "слой замера лежит в воде (ice_thickness_m: 0) и пропитан целиком: "
+                "толщина мокрого низа у такого замера ничего не называет (1.8.E п.9)",
+            )
         parsed = Measurement(
             date=_date_field(item, "date", item_where, required=True),
-            snow_depth_m=_number_field(
-                item, "snow_depth_m", item_where, required=True, minimum=0.0, maximum=1.0
-            ),
-            ice_thickness_m=(
-                None
-                if not ice_measured
-                else _number_field(item, "ice_thickness_m", item_where, minimum=0.0, maximum=3.0)
-            ),
+            snow_depth_m=snow_depth_m,
+            ice_thickness_m=ice_thickness_m,
             hour=_int_field(item, "hour", item_where, minimum=0, maximum=23),
             slush=_bool_field(item, "slush", item_where, False),
+            slush_depth_m=slush_depth_m,
         )
         key = (parsed.date, parsed.hour)
         if key in seen:
