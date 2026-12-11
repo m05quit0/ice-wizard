@@ -62,6 +62,9 @@ from .snow import (
     DEFAULT_SMOTHER_ICE_M,
     DEFAULT_STORM_FRESH_KG_M2,
     DEFAULT_STORM_WINDOW_H,
+    DEFAULT_WIND_BLOW_DENSITY_KG_M3,
+    DEFAULT_WIND_BLOW_RATE_PER_MS,
+    DEFAULT_WIND_BLOW_THRESHOLD_MS,
     SnowParams,
 )
 from .units import RHO_W_KG_M3, SECONDS_PER_HOUR
@@ -493,6 +496,10 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "storm_fresh_kg_m2",
         "storm_window_h",
         "smother_ice_m",
+        "wind_blow",
+        "wind_blow_threshold_ms",
+        "wind_blow_rate_per_ms",
+        "wind_blow_density_kg_m3",
     }
 )
 
@@ -529,6 +536,22 @@ class SnowConfig:
     smother_ice_m: float = DEFAULT_SMOTHER_ICE_M
     """Толщина, ниже которой лёд не переживает затопления снегом, м (1.8.E п.9, ``[!]``)."""
 
+    wind_blow: bool = False
+    """Сдувание рыхлого сухого снега ветром (1.8.E п.10); по умолчанию выключено.
+
+    Выключенное — прежнее поведение: снег не теряет массу от ветра, сам ветер влияет
+    только на коэффициент роста (``h_eff(V)``, 1.8.C).
+    """
+
+    wind_blow_threshold_ms: float = DEFAULT_WIND_BLOW_THRESHOLD_MS
+    """Порог ветра, ниже которого снег держится, м/с (1.8.E п.10, ``[!]`` — Q9)."""
+
+    wind_blow_rate_per_ms: float = DEFAULT_WIND_BLOW_RATE_PER_MS
+    """Доля массы, уносимая за час на каждый м/с сверх порога (1.8.E п.10, ``[!]`` — Q9)."""
+
+    wind_blow_density_kg_m3: float = DEFAULT_WIND_BLOW_DENSITY_KG_M3
+    """Плотность, выше которой слой слежался и ветром не уносится, кг/м³ (1.8.E п.10)."""
+
     def params(self, *, k_snow_w_mk: float = K_SNOW_W_MK_DEFAULT) -> SnowParams:
         """Параметры снега для :mod:`icewizard.snow` (1.8.E).
 
@@ -548,6 +571,10 @@ class SnowConfig:
             storm_fresh_kg_m2=self.storm_fresh_kg_m2,
             storm_window_h=self.storm_window_h,
             smother_ice_m=self.smother_ice_m,
+            wind_blow=self.wind_blow,
+            wind_blow_threshold_ms=self.wind_blow_threshold_ms,
+            wind_blow_rate_per_ms=self.wind_blow_rate_per_ms,
+            wind_blow_density_kg_m3=self.wind_blow_density_kg_m3,
             k_snow_w_mk=k_snow_w_mk,
         )
 
@@ -599,6 +626,20 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
             f" {density_max:g} кг/м³ и воду берёт, только пока легче её, а с плотностью"
             f" воды вода в порах уже не «в снегу», а вместо него (1.8.E п.9)",
         )
+    wind_blow_density = _number_field(
+        section,
+        "wind_blow_density_kg_m3",
+        where,
+        DEFAULT_WIND_BLOW_DENSITY_KG_M3,
+        exclusive_min=0.0,
+    )
+    if wind_blow_density <= density_new:
+        _fail(
+            f"{where}.wind_blow_density_kg_m3",
+            f"плотность, до которой снег сдувается ветром ({wind_blow_density:g} кг/м³),"
+            f" должна быть больше плотности свежего снега ({density_new:g} кг/м³):"
+            f" иначе рыхлость свежего слоя нулевая и снос не работает (1.8.E п.10)",
+        )
     return SnowConfig(
         enabled=_bool_field(section, "enabled", where, True),
         density_new_kg_m3=density_new,
@@ -629,6 +670,22 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
         smother_ice_m=_number_field(
             section, "smother_ice_m", where, DEFAULT_SMOTHER_ICE_M, exclusive_min=0.0
         ),
+        wind_blow=_bool_field(section, "wind_blow", where, False),
+        wind_blow_threshold_ms=_number_field(
+            section,
+            "wind_blow_threshold_ms",
+            where,
+            DEFAULT_WIND_BLOW_THRESHOLD_MS,
+            minimum=0.0,
+        ),
+        wind_blow_rate_per_ms=_number_field(
+            section,
+            "wind_blow_rate_per_ms",
+            where,
+            DEFAULT_WIND_BLOW_RATE_PER_MS,
+            minimum=0.0,
+        ),
+        wind_blow_density_kg_m3=wind_blow_density,
     )
 
 

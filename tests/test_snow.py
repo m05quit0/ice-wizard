@@ -22,6 +22,9 @@ from icewizard.snow import (
     DEFAULT_SLUSH_DENSITY_KG_M3,
     DEFAULT_SMOTHER_ICE_M,
     DEFAULT_STORM_FRESH_KG_M2,
+    DEFAULT_WIND_BLOW_DENSITY_KG_M3,
+    DEFAULT_WIND_BLOW_RATE_PER_MS,
+    DEFAULT_WIND_BLOW_THRESHOLD_MS,
     FLOODING_LOAD_KG_M2_PER_M,
     SnowColumn,
     SnowCover,
@@ -42,7 +45,7 @@ def _hour(
     precip: float | None = None,
     precip_type: PrecipType | None = None,
     snow_depth: float | None = None,
-    wind_ms: float = 4.0,
+    wind_ms: float | None = 4.0,
     cloud_fraction: float = 0.5,
 ) -> Forcing:
     """Час погоды: по умолчанию 4 м/с и половина неба (те же условия, что в 1.8.D/1.8.E)."""
@@ -926,5 +929,114 @@ def test_season_with_snow_then_thaw() -> None:
     assert series.h_snow_m == pytest.approx(0.0)
     assert series.m_snow_kg_m2 == pytest.approx(0.0)
     assert series.h_ice_m < series.points[23].h_ice_m
+
+
+# --- Сдувание снега ветром (1.8.E п.10, ICE-133) -----------------------------
+
+
+def test_wind_blow_takes_loose_fresh_snow() -> None:
+    """Свежий рыхлый снег уносится ветром: доля за час, остаток массы и высота сноса (1.8.E п.10).
+
+    При 10 м/с и пороге 6 м/с доля равна ``rate·(V − порог)·loose``: скорость уноса
+    0.1 (1/(м/с·ч)) даёт 0.4 за час, а рыхлость свежего слоя (100 из 250 кг/м³) — 0.6,
+    то есть час уносит 0.24 массы, и 1 кг/м² становится 0.76. Унесённая масса видна
+    итогом шага (``blown_kg_m2``), а её высота — по плотности слоя того же часа:
+    слой не старел, поэтому 0.24 кг/м² стоят 0.24 см.
+    """
+    cover = SnowCover(SnowParams(wind_blow=True))
+    loose = 1.0 - DEFAULT_DENSITY_NEW_KG_M3 / DEFAULT_WIND_BLOW_DENSITY_KG_M3
+    share = DEFAULT_WIND_BLOW_RATE_PER_MS * (10.0 - DEFAULT_WIND_BLOW_THRESHOLD_MS) * loose
+    fresh = SnowColumn(m_snow_kg_m2=1.0)
+    assert cover.blown_share(fresh, 10.0, HOUR) == pytest.approx(share)
+    blown = cover.wind_blow(fresh, _hour(-10.0, wind_ms=10.0), HOUR)
+    assert blown.column.m_snow_kg_m2 == pytest.approx(1.0 - share)
+    assert blown.column.age_s == fresh.age_s  # сносим массу, но слой не старим
+    assert blown.blown_kg_m2 == pytest.approx(share)
+    assert cover.blown_h_m(blown.column, blown.blown_kg_m2) == pytest.approx(
+        share / DEFAULT_DENSITY_NEW_KG_M3
+    )
+    # Чем ближе ветер к порогу, тем меньше унос: доля растёт со скоростью (п.10).
+    assert cover.blown_share(fresh, 7.0, HOUR) < share
+
+
+def test_wind_blow_below_threshold_keeps_snow() -> None:
+    """Ниже порога ветер снег не трогает: доля нулевая, слой цел (1.8.E п.10)."""
+    cover = SnowCover(SnowParams(wind_blow=True))
+    fresh = SnowColumn(m_snow_kg_m2=1.0)
+    assert cover.blown_share(fresh, DEFAULT_WIND_BLOW_THRESHOLD_MS, HOUR) == 0.0
+    blown = cover.wind_blow(fresh, _hour(-10.0, wind_ms=4.0), HOUR)
+    assert blown.column is fresh
+    assert blown.blown_kg_m2 == 0.0
+
+
+def test_wind_blow_leaves_settled_snow() -> None:
+    """Слежавшийся снег ветер не уносит: рыхлость падает до нуля к ρ_blow (п.10).
+
+    Возраст ``τ·ln2`` доводит плотность ровно до ``wind_blow_density_kg_m3`` (половина
+    пути от свежей к предельной), и рыхлость ``1 − ρ/ρ_blow`` обращается в ноль.
+    """
+    cover = SnowCover(SnowParams(wind_blow=True))
+    settled = SnowColumn(m_snow_kg_m2=1.0, age_s=math.log(2.0) * TAU_S)
+    assert cover.density_kg_m3(settled.age_s) == pytest.approx(DEFAULT_WIND_BLOW_DENSITY_KG_M3)
+    assert cover.blown_share(settled, 20.0, HOUR) == 0.0
+    blown = cover.wind_blow(settled, _hour(-10.0, wind_ms=20.0), HOUR)
+    assert blown.column is settled
+    assert blown.blown_kg_m2 == 0.0
+
+
+def test_wind_blow_ignores_wet_snow() -> None:
+    """Снежуру ветер не сносит: мокрый низ слоя «якорит» его (1.8.E п.10)."""
+    cover = SnowCover(SnowParams(wind_blow=True))
+    wet = cover.soaked(cover.column_from_depth(0.03), 0.10)
+    assert wet.is_wet is True
+    assert cover.blown_share(wet, 20.0, HOUR) == 0.0
+    blown = cover.wind_blow(wet, _hour(-10.0, wind_ms=20.0), HOUR)
+    assert blown.column is wet
+    assert blown.blown_kg_m2 == 0.0
+
+
+def test_wind_blow_disabled_is_noop() -> None:
+    """``snow.wind_blow: false`` — прежнее поведение: слой не теряет массу (P7)."""
+    cover = SnowCover()  # по умолчанию выключено
+    fresh = SnowColumn(m_snow_kg_m2=1.0)
+    assert cover.blown_share(fresh, 20.0, HOUR) == 0.0
+    blown = cover.wind_blow(fresh, _hour(-10.0, wind_ms=20.0), HOUR)
+    assert blown.column is fresh
+    assert blown.blown_kg_m2 == 0.0
+
+
+def test_wind_blow_missing_wind_reads_as_calm() -> None:
+    """Пропуск ветра (``None``) читается штилём: сноса нет, слой остаётся (P7)."""
+    cover = SnowCover(SnowParams(wind_blow=True))
+    fresh = SnowColumn(m_snow_kg_m2=1.0)
+    blown = cover.wind_blow(fresh, _hour(-10.0, wind_ms=None), HOUR)
+    assert blown.column is fresh
+    assert blown.blown_kg_m2 == 0.0
+
+
+def test_wind_blow_height_of_an_empty_mass_is_zero() -> None:
+    """Высоты у нулевой массы нет: часу без сноса нечего показывать (P7)."""
+    cover = SnowCover(SnowParams(wind_blow=True))
+    fresh = SnowColumn(m_snow_kg_m2=1.0)
+    assert cover.blown_h_m(fresh, 0.0) == 0.0
+
+
+def test_wind_blow_thins_snow_in_a_series() -> None:
+    """В ряду снос стоит до чтения изоляции: снег тоньше, а лёд под ним толще (п.10).
+
+    Оба ряда идут на одном ветре (10 м/с), поэтому ``h_eff(V)`` у них один; разница —
+    только в сносе. Ветреный ряд теряет снег (п.10), значит меньше изолирует и растёт
+    бодрее штилевого (п.4).
+    """
+    hours = _hours(12, -10.0, snowfall=0.5, wind_ms=10.0)
+    blown = integrate(
+        hours, model="energy", init_state=ICE_10CM, snow=SnowParams(wind_blow=True)
+    )
+    kept = integrate(
+        hours, model="energy", init_state=ICE_10CM, snow=SnowParams(wind_blow=False)
+    )
+    assert blown.m_snow_kg_m2 < kept.m_snow_kg_m2
+    assert blown.h_snow_m < kept.h_snow_m
+    assert blown.h_ice_m > kept.h_ice_m
 
 

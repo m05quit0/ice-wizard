@@ -12,4 +12,11 @@ from __future__ import annotations
 
 __all__ = ["__version__"]
 
-__version__ = "0.1.0"
+#: Версия продукта — одно целое число: оно растёт на каждом коммите, поэтому называет рабочую
+#: сборку, а не обещание совместимости (семантических ``major.minor.patch`` проект не ведёт).
+#: Число одно на весь проект: его печатает ``icewizard --version``, пишет в файл блокировки
+#: (:meth:`icewizard.cli.Lock.take`) и подставляет в ``User-Agent`` источников погоды
+#: (:data:`icewizard.providers.http.DEFAULT_USER_AGENT`). Версия схемы конфигурации
+#: (:data:`icewizard.config.CONFIG_VERSION`) — другое число и другой предмет: она называет
+#: формат файла, а не сборку. Схема ведения — `README.md`, «Разработка».
+__version__ = "1"

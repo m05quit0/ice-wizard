@@ -95,6 +95,23 @@ class StatePoint:
     воду держат поры, а объём слоя задаёт плотность сухой упаковки.
     """
 
+    m_snow_blown_kg_m2: float = 0.0
+    """Сколько снега унёс ветер за этот час, кг/м² (1.8.E п.10).
+
+    Снос — потеря массы, как и таяние (п.5), только снег уходит не в талую воду, а в
+    ветер. Ноль — ветра сверх порога в часе не было либо слой мокрый или слежавшийся
+    (сносится только сухой и рыхлый, :meth:`~icewizard.snow.SnowCover.blown_share`).
+    """
+
+    h_snow_blown_m: float = 0.0
+    """Толщина, которую заняла бы снесённая ветром масса, м (1.8.E п.10).
+
+    Толщины у снесённого снега уже нет — слой её лишился, — и в высоту масса
+    переводится плотностью слоя того же часа
+    (:meth:`~icewizard.snow.SnowCover.blown_h_m`). По этой величине дорожка суток
+    показывает снос: слой такой толщины ветер и снял (FR-30).
+    """
+
     water_temp_c: float | None = None
     """Температура воды на конец часа, °C (1.8.B); ``None`` — столб не ведётся.
 
@@ -343,6 +360,7 @@ def _point(
     snow_melted_in_water_kg_m2: float = 0.0,
     ice_smothered_m: float = 0.0,
     ice_melted_in_water_m: float = 0.0,
+    blown_kg_m2: float = 0.0,
 ) -> StatePoint:
     """Собрать точку ряда: слой снега описан массой, а толщина — производная (FR-19)."""
     return StatePoint(
@@ -360,6 +378,10 @@ def _point(
         m_water_kg_m2=column.m_water_kg_m2,
         slush=column.is_wet,
         h_slush_m=cover.soaked_h_m(column) if cover is not None else 0.0,
+        # Снесённая ветром масса толщины не имеет — слой её лишился, — поэтому высота
+        # считается по плотности слоя того же часа (1.8.E п.10).
+        m_snow_blown_kg_m2=blown_kg_m2,
+        h_snow_blown_m=cover.blown_h_m(column, blown_kg_m2) if cover is not None else 0.0,
         water_temp_c=water_temp_c,
         snow_melted_in_water_kg_m2=snow_melted_in_water_kg_m2,
         ice_smothered_m=ice_smothered_m,
@@ -493,6 +515,7 @@ def integrate(
         uncertain = False
         melted_in_water_kg_m2 = 0.0
         smothered_m = 0.0
+        blown_kg_m2 = 0.0
         melted_from_below_m = 0.0
         sink_j_m2 = 0.0
         if cover is not None and hour.temp_c is not None:
@@ -512,6 +535,11 @@ def integrate(
             column, uncertain = accumulated.column, accumulated.uncertain
             melted_in_water_kg_m2 = accumulated.melted_in_water_kg_m2
             sink_j_m2 += melted_in_water_kg_m2 * L_FUSION_J_KG
+            # Ветер уносит рыхлый сухой снег того же часа (1.8.E п.10): снегопад часа
+            # уже в слое, а затопление (п.9, ``smothers_ice``) считается по сдутой
+            # массе — снесённый снег лёд не топит, а ``R_snow`` отвечает лежащему слою.
+            blown = cover.wind_blow(column, hour, step_seconds)
+            column, blown_kg_m2 = blown.column, blown.blown_kg_m2
             state = _state_with_snow(state, h_ice_m=state.h_ice_m, column=column, cover=cover)
             if storm_window_s > 0.0:
                 fresh_storm.append((elapsed_s, accumulated.fresh_kg_m2))
@@ -629,6 +657,7 @@ def integrate(
                 snow_melted_in_water_kg_m2=melted_in_water_kg_m2,
                 ice_smothered_m=smothered_m,
                 ice_melted_in_water_m=melted_from_below_m,
+                blown_kg_m2=blown_kg_m2,
             )
         )
     return StateSeries(model=active.name, step_seconds=step_seconds, points=tuple(points))

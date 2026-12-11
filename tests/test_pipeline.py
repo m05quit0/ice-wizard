@@ -313,6 +313,42 @@ def test_run_builds_ranked_report() -> None:
     assert provider.attribution not in row.meta.source_summary
 
 
+def test_wind_drift_threshold_reaches_the_report_only_with_drift_on() -> None:
+    """Порог сноса отчёт получает тогда, когда снос включён, и молчит о нём, когда выключен (P7).
+
+    Порог сноса рисует картинка (1.8.E п.10, ICE-135), а берёт она его у отчёта:
+    отчёт кладёт в строку локации порог её настроек снега — ``snow.wind_blow_threshold_ms``,
+    — и рисует вёрстка только тот порог, который ей дан (P2). У прогона без сноса порога
+    нет: линия обещала бы правило, которого прогон не применяет.
+    """
+    data = _data()
+    plain = _report(
+        run_pipeline(
+            _config(data),
+            _config(data).locations,
+            settings=_settings(),
+            provider_factory=_factory({"senezh": _StubProvider()}),
+            clock=_clock(NOW),
+        )
+    )
+    assert plain.locations[0].wind_blow_threshold_ms is None
+    data["snow"]["wind_blow"] = True
+    config = _config(data)
+    assert config.snow.wind_blow is True
+    blown = _report(
+        run_pipeline(
+            config,
+            config.locations,
+            settings=_settings(),
+            provider_factory=_factory({"senezh": _StubProvider()}),
+            clock=_clock(NOW),
+        )
+    )
+    threshold = config.snow.wind_blow_threshold_ms
+    assert threshold > 0.0
+    assert blown.locations[0].wind_blow_threshold_ms == pytest.approx(threshold)
+
+
 def test_report_window_covers_whole_run_window() -> None:
     """В отчёт попадает окно ``run`` целиком, а разогрев состояния до окна — нет (FR-15, ICE-73).
 

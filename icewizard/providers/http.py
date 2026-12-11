@@ -20,6 +20,7 @@ from typing import Protocol
 
 import requests
 
+from .. import __version__
 from .base import ProviderError
 
 #: Умолчания совпадают с примером конфигурации (``data.request_timeout_s``, ``data.retries``).
@@ -29,11 +30,13 @@ DEFAULT_RETRIES = 3
 #: Пауза между попытками, с: линейная, чтобы не «долбить» источник (R-7).
 DEFAULT_PAUSE_S = 1.0
 
-#: Как клиент представляется источнику. Контакт для met.no задаётся в ``options``.
+#: Как клиент представляется источнику. Число в имени — версия продукта
+#: (:data:`icewizard.__version__`): источникам достаточно видеть, какая сборка к ним ходит,
+#: а обещаний совместимости в номере нет. Контакт для met.no задаётся в ``options``.
 #: Значение — только ASCII: заголовки HTTP передаются в latin-1, и кириллица обрывает
 #: запрос ещё до отправки (``UnicodeEncodeError`` из ``http.client`` — проверено живым
 #: обращением к rp5.ru 2026-11-11). Не-ASCII значение отвергает :class:`Fetcher`.
-DEFAULT_USER_AGENT = "ice-wizard/0.1 (ice forecast; contact in config)"
+DEFAULT_USER_AGENT = f"ice-wizard/{__version__} (ice forecast; contact in config)"
 
 
 class HttpSession(Protocol):

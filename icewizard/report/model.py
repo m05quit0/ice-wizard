@@ -239,6 +239,20 @@ class DailyBreakdown:
     (:attr:`snow_level_m`): два числа об одном слое, и порознь они не читаются.
     """
 
+    h_snow_blown_m: float = 0.0
+    """Толщина слоя, снесённого ветром за сутки, м (1.8.E п.10).
+
+    ``0.0`` — ветра сверх порога в сутках не было либо снег в них не сносился: снос
+    берёт только сухой и рыхлый слой (:meth:`~icewizard.snow.SnowCover.blown_share`).
+    Величина складывается из часов суток: у каждого часа снесённая масса переведена в
+    высоту плотностью слоя того же часа
+    (:meth:`~icewizard.snow.SnowCover.blown_h_m`) — как складываются осадки, а не
+    усредняются. Толщины у снесённого снега в слое уже нет, и живой величиной суток
+    она не является: это то, чего слой лишился (P1). Дорожка снега рисует её заливкой
+    над линией слоя (:attr:`snow_top_level_m`), а рядом с :attr:`h_snow_m` она стоит
+    потому, что отвечает на тот же вопрос — сколько было снега.
+    """
+
     @property
     def gaps(self) -> int:
         """Сколько часов суток в ряду отсутствует."""
@@ -289,6 +303,20 @@ class DailyBreakdown:
         Ноль — сухой слой: заливать нечего, и дорожка остаётся прозрачной.
         """
         return -self.h_slush_m if self.slush_in_water else self.h_slush_m
+
+    @property
+    def snow_top_level_m(self) -> float:
+        """Уровень верха слоя, каким он был бы без сноса, м (1.8.E п.10).
+
+        Та же величина, что :attr:`snow_level_m`, но у слоя с неснесённым снегом:
+        ``snow_level_m + h_snow_blown_m``. Снесённый ветром снег лежал поверх
+        оставшегося, поэтому и высота его прибавляется сверху — заливка дорожки
+        снега встаёт над линией слоя, а не под нею, как заливка снежуры (п.9).
+        Дней без сноса это не касается: там прибавляется ноль, и верх совпадает с
+        линией. Знак берётся у слоя (:attr:`snow_level_m`): снесённый снег слой не
+        переносит, он отвечает на вопрос «сколько было», а не «где лежит».
+        """
+        return self.snow_level_m + self.h_snow_blown_m
 
 
 @dataclass(frozen=True)
@@ -581,6 +609,17 @@ class LocationReport:
     Не то же, что пороги прогона в шапке отчёта: локация может быть строже или
     мягче общей настройки, и график обязан подписать те пороги, по которым она
     получила свой статус (FR-39).
+    """
+
+    wind_blow_threshold_ms: float | None = None
+    """Порог сноса снега ветром, м/с (``snow.wind_blow_threshold_ms``, 1.8.E п.10, ICE-135).
+
+    Скорость, с которой ветер начинает уносить снег: на дорожке ветра по ней стоит
+    линия порога, и по ней же читают, в какие сутки снос возможен (ICE-134). ``None``
+    — снос в прогоне не считается (``snow.enabled``/``snow.wind_blow``): линия порога
+    тогда обещала бы правило, которого прогон не применяет (P7). В ``md``/``csv``/
+    ``json`` его нет, как и суточных границ коридора пресетов (``corridor_daily``):
+    порог нужен только картинке.
     """
 
     daily: tuple[DailyBreakdown, ...] = ()
@@ -1113,7 +1152,12 @@ def _daily_breakdown(
     снежуры (1.8.E п.9): пропитан ли слой водой на тот же час (``slush``). Вместе с
     признаком берётся и толщина пропитанного низа (``h_slush_m``): низ пропитан либо
     на весь слой, либо на названную наблюдением часть (``slush_depth_m``, ICE-132), и
-    по одному признаку этого не видно. Осадки
+    по одному признаку этого не видно. Снос ветром берётся суммой часов (1.8.E п.10):
+    у каждого часа унесённая масса уже переведена в высоту плотностью слоя того же часа
+    (``StatePoint.h_snow_blown_m``), и складывается она как осадки — «сколько слоя
+    ветер снял за сутки». Толщины у унесённого снега в слое нет, поэтому высота часа
+    берётся готовой, а не пересчитывается от конца суток: к нему от слоя могло не
+    остаться ничего. Осадки
     суток — сумма и свёртка видов часов
     (:func:`combine_precip_types`): дождь рядом со снегом дают смешанные осадки
     (ICE-87), а сутки без измеренных осадков остаются ``None``, не нулём (P7).
@@ -1138,6 +1182,10 @@ def _daily_breakdown(
             kind = series.points[index].precip_type
             if kind is not None:
                 kinds.append(kind)
+        # Ветер за сутки: сумма часов, а не величина на конец суток (1.8.E п.10) —
+        # снесённого снега в слое уже нет, и «сколько его сняли» складывается, как
+        # осадки. Высота каждого часа считается по плотности слоя того же часа.
+        blown_m = sum(states.points[index].h_snow_blown_m for index in indexes)
         rows.append(
             DailyBreakdown(
                 day=day,
@@ -1147,6 +1195,7 @@ def _daily_breakdown(
                 h_snow_m=states.points[last].h_snow_m,
                 slush=states.points[last].slush,
                 h_slush_m=states.points[last].h_slush_m,
+                h_snow_blown_m=blown_m,
                 temp_min_c=min(temps) if temps else None,
                 temp_avg_c=sum(temps) / len(temps) if temps else None,
                 temp_max_c=max(temps) if temps else None,
@@ -1210,6 +1259,7 @@ def build_location_report(
     states: StateSeries,
     entry: RankingEntry,
     thresholds: RankingThresholds | None = None,
+    wind_blow_threshold_ms: float | None = None,
     forecast_from: datetime | None = None,
     corridor_states: Mapping[str, StateSeries] | None = None,
     measurements: Sequence[MeasurementRecord] = (),
@@ -1221,6 +1271,9 @@ def build_location_report(
     ``series`` и ``states`` — тот же отрезок времени, что ушёл в ранжирование:
     индексы часов и точек обязаны совпадать, иначе отчёт показал бы чужие числа.
     ``thresholds`` — пороги самой локации (1.6, ICE-34): по умолчанию глобальные.
+    ``wind_blow_threshold_ms`` — порог сноса снега ветром (1.8.E п.10, ICE-135): его
+    ставит конвейер по настройке локации, и по нему вёрстка рисует линию порога на
+    дорожке ветра; ``None`` — снос в прогоне выключен, и порога на картинке нет.
     ``corridor_states`` — ряды пресетов по тому же отрезку (ICE-50): коридор
     берётся из них, а не считается здесь, потому что модели считает конвейер.
     ``measurements`` — полевые замеры локации (1.6, 1.10): их ставил в ряд
@@ -1240,6 +1293,7 @@ def build_location_report(
         entry=entry,
         meta=meta,
         thresholds=thresholds if thresholds is not None else RankingThresholds(),
+        wind_blow_threshold_ms=wind_blow_threshold_ms,
         daily=daily,
         hours=series.hours,
         coverage=series.coverage,

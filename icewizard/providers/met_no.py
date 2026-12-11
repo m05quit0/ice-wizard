@@ -181,8 +181,9 @@ def has_contact(user_agent: str) -> bool:
     """Есть ли в ``User-Agent`` контакт: e-mail или ссылка (требование MET Norway).
 
     Источник просит представляться с контактом и вправе блокировать безличные обращения,
-    поэтому значение по умолчанию (``ice-wizard/0.1 (ice forecast; contact in config)``) для
-    него не подходит: контакт задаётся в ``options.user_agent`` (FR-35).
+    поэтому значение по умолчанию (``ice-wizard/<версия> (ice forecast; contact in config)``,
+    версия — из :data:`icewizard.__version__`) для него не подходит: контакт задаётся в
+    ``options.user_agent`` (FR-35).
     """
     return "@" in user_agent or "://" in user_agent
 

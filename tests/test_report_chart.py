@@ -57,10 +57,13 @@ from icewizard.report.chart import (
     SEAM,
     SLUSH_FILL,
     SNOW,
+    SNOW_BLOWN_BORDER,
+    SNOW_BLOWN_FILL,
     TEMP_BAND,
     THRESHOLD_COMFORT,
     THRESHOLD_MIN,
     THRESHOLD_SNOW,
+    THRESHOLD_WIND,
     TRACK_PAD,
     WEEKEND_BAND,
     WEEKEND_FORECAST_BAND,
@@ -130,6 +133,7 @@ def _point(
     no_temp: bool = False,
     snow_hours: range | None = None,
     snowfall_kg_m2: float = SNOW_HOURLY_KG_M2,
+    wind_ms: float | None = None,
 ) -> HourlyPoint:
     """Час подставленного ряда: мороз с суточным ходом, ветер, облачность и осадки.
 
@@ -139,7 +143,9 @@ def _point(
 
     ``snow_hours`` — часы снегопада: на них выпадает ``snowfall_kg_m2`` кг/м² в час,
     и слой топит лёд, становясь снежурой (1.8.E п.9). Без них ряд несёт только свой
-    снег — 0.5 кг/м² раз в 37 ч (:data:`SNOW_HOURLY_KG_M2`).
+    снег — 0.5 кг/м² раз в 37 ч (:data:`SNOW_HOURLY_KG_M2`). ``wind_ms`` — ветер,
+    один на все часы: им проверка заводит снос снега (1.8.E п.10). Без него ветер
+    ряда идёт прежний, 3…7 м/с, — ниже порога сноса.
 
     Вид осадков привязан к суткам пояса локации (МСК = UTC+3), а не к номеру часа:
     тогда у суток отчёта один вид, и проверка значка говорит о сутках, а не о
@@ -152,7 +158,7 @@ def _point(
     point = HourlyPoint(
         time_utc=START + timedelta(hours=index),
         temp_c=round(-10.0 + 6.0 * math.sin(index / 24 * 2 * math.pi), 1),
-        wind_ms=float(3 + index % 5),
+        wind_ms=float(3 + index % 5) if wind_ms is None else float(wind_ms),
         cloud_fraction=round((index % 10) / 10, 2),
         snowfall_kg_m2=snow,
     )
@@ -183,6 +189,9 @@ def _location(
     measurements: Sequence[MeasurementRecord] = (),
     snow_hours: range | None = None,
     snowfall_kg_m2: float = SNOW_HOURLY_KG_M2,
+    wind_ms: float | None = None,
+    snow: SnowParams | None = None,
+    wind_blow_threshold_ms: float | None = None,
 ) -> LocationReport:
     """Собрать строку отчёта по локации так же, как это делает конвейер (FR-27, FR-32).
 
@@ -202,7 +211,13 @@ def _location(
     часы снегопада ряда (``snowfall_kg_m2`` кг/м² в час): ими проверка заводит
     снежуру, а без них ряд остаётся сухим — своему снегу ряда ноши льда хватает
     впритык (+0.2 кг/м² на 74-м часу), и та вода уходит в лёд тем же морозным часом
-    (1.8.E п.9).
+    (1.8.E п.9). ``wind_ms`` и ``snow`` — ветер ряда и параметры снега: сильным
+    ветром вместе с ``SnowParams(wind_blow=True)`` проверка заводит снос (п.10),
+    а по умолчанию снос выключен, и дорожка снега остаётся прежней (P7).
+    ``wind_blow_threshold_ms`` — порог сноса, который конвейер кладёт в отчёт при
+    включённом сносе (:func:`~icewizard.pipeline._wind_blow_threshold`): вёрстка рисует
+    порог тогда, когда он ей дан, а проверки дают его поимённо — картинка о пороге
+    ничего не решает (P2).
     """
     points = [
         _point(
@@ -211,6 +226,7 @@ def _location(
             no_temp=no_temp is not None and index in no_temp,
             snow_hours=snow_hours,
             snowfall_kg_m2=snowfall_kg_m2,
+            wind_ms=wind_ms,
         )
         for index in range(hours)
         if drop is None or index not in drop
@@ -222,6 +238,7 @@ def _location(
         kind=SeriesKind.MERGED,
         seams=() if forecast_from is None else (forecast_from,),
     )
+    snow_params = SnowParams() if snow is None else snow
     state = IceState(h_ice_m=0.09)
     forcing = series.to_forcing()
     seeds: tuple[StateSeed, ...] = ()
@@ -230,14 +247,16 @@ def _location(
             StateSeed(
                 index=ice_free_hour,
                 h_ice_m=0.0,
-                column=SnowCover(SnowParams()).column_from_depth(OBSERVED_SNOW_M, on_water=True),
+                column=SnowCover(snow_params).column_from_depth(OBSERVED_SNOW_M, on_water=True),
             ),
         )
-    states = integrate(forcing, model="energy", init_state=state, snow=SnowParams(), seeds=seeds)
+    states = integrate(forcing, model="energy", init_state=state, snow=snow_params, seeds=seeds)
     presets: dict[str, StateSeries] = {}
     if corridor:
         presets = {
-            name: integrate(forcing, model=name, init_state=state, snow=SnowParams(), seeds=seeds)
+            name: integrate(
+                forcing, model=name, init_state=state, snow=snow_params, seeds=seeds
+            )
             for name in PRESET_MODELS
         }
     thresholds = RankingThresholds(min_ice_m=0.07, comfortable_ice_m=0.10, snow_max_m=0.05)
@@ -272,6 +291,7 @@ def _location(
         states=states,
         entry=entry,
         thresholds=thresholds,
+        wind_blow_threshold_ms=wind_blow_threshold_ms,
         forecast_from=forecast_from,
         corridor_states=presets,
         measurements=measurements,
@@ -717,6 +737,34 @@ def _slush_fills(chart: Chart) -> list[Polygon]:
     ]
 
 
+def _blown_fills(chart: Chart) -> list[Band]:
+    """Полосы заливки снесённого ветром снега: по одной на отрезок суток со сносом (п.10).
+
+    Полоса, а не многоугольник: у неё две границы — линия слоя и верх, каким слой был бы
+    без сноса, — и обе идут по одним ``x``. Сутки без сноса в полосу не входят, поэтому
+    подряд идущие сутки со сносом дают одну полосу, а разрыв — новую (P7).
+    """
+    return [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Band) and prim.color == SNOW_BLOWN_FILL
+    ]
+
+
+def _blown_borders(chart: Chart) -> list[Line]:
+    """Кромки верха этих полос: тот уровень, каким слой стоял бы без ветра (п.10).
+
+    Кромка — не ряд и не порог: это верх полосы, обведённый своим тоном, поэтому проверки
+    берут её по цвету, как берут заливку. Отрезков столько же, сколько ступеней у верхней
+    границы: кромку рисует та же ломаная, что и верх полосы.
+    """
+    return [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line) and prim.color == SNOW_BLOWN_BORDER
+    ]
+
+
 def _fill_pixels(chart: Chart, item: LocationReport, index: int) -> set[bytes]:
     """Цвета пикселей столбца суток между нулевой линией и верхом заливки — из готового PNG.
 
@@ -953,6 +1001,244 @@ def test_window_without_slush_keeps_the_snow_track_plain() -> None:
         ), row.day
     assert "СНЕЖУРА" not in " ".join(chart.labels)
     assert "СНЕЖУРА" not in " ".join(chart.footer)
+
+
+def test_blown_snow_is_filled_above_the_line() -> None:
+    """Снос ветром виден заливкой **над** линией слоя и назван в подвале (1.8.E п.10).
+
+    Линия о сносе молчит: снесённого снега в слое уже нет, и толщиной его не показать, —
+    поэтому заливка встаёт над линией, от неё самой до верха, каким слой был бы без сноса
+    (``snow_top_level_m``). Высота заливки и есть то, что ветер снял за сутки: у суток с
+    ясным верхом это один-два сантиметра рыхлого снега, и по шкале дорожки они видны
+    полосой, а не ниткой. Верх полосы обведён кромкой своего тона: он и есть уровень, каким
+    слой стоял бы без ветра, — и по кромке этот уровень читают, тогда как по заливке под ней
+    читают, сколько слоя ветер снял. Проверка берёт сутки с самым большим сносом и смотрит
+    на пиксели готового ``png``: внутри полосы стоит краска заливки, а выше её верха и ниже
+    линии слоя — нет; на самом верху стоит кромка. Расшифровка появляется вместе с заливкой:
+    цветное пятно без слов читалось бы как чужая дорожка или как ошибка (P1).
+    """
+    item = _location(
+        hours=ARCHIVE_HOURS + 48,
+        snow_hours=range(24, 48),
+        snowfall_kg_m2=0.2,
+        wind_ms=14.0,
+        snow=SnowParams(wind_blow=True),
+    )
+    blown = [row for row in item.daily if row.h_snow_blown_m > 0.0]
+    assert blown, "ряд с сильным ветром и снегопадом обязан дать сутки со сносом"
+    assert all(row.h_snow_blown_m >= 0.0 for row in item.daily)
+    assert all(
+        row.snow_top_level_m == pytest.approx(row.snow_level_m + row.h_snow_blown_m)
+        for row in item.daily
+    )
+    chart = build_chart(item)
+    assert chart is not None
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    fills = _blown_fills(chart)
+    assert fills
+    # Верх заливки — выше линии слоя: полоса отвечает «сколько унёс ветер», а не «где лёд».
+    for fill in fills:
+        assert all(up[1] <= low[1] for up, low in zip(fill.upper, fill.lower, strict=True))
+        assert any(up[1] < low[1] for up, low in zip(fill.upper, fill.lower, strict=True))
+    # Кромка обводит ровно верх полос: отрезков столько же, сколько сторон у верхней ломаной,
+    # и каждый идёт по её очередной паре точек. Кромки у полосы без верха (все сутки без
+    # сноса) нет. Ровных ступеней столько, сколько суток со сносом: по ним и читают уровень,
+    # каким слой стоял бы без ветра, — каждая держится свои сутки, как ступень ряда.
+    borders = _blown_borders(chart)
+    edges = [
+        (begin, end)
+        for fill in fills
+        for begin, end in zip(fill.upper, fill.upper[1:], strict=False)
+    ]
+    assert len(borders) == len(edges)
+    for border in borders:
+        assert any(
+            border.x0 == pytest.approx(begin[0])
+            and border.y0 == pytest.approx(begin[1])
+            and border.x1 == pytest.approx(end[0])
+            and border.y1 == pytest.approx(end[1])
+            for begin, end in edges
+        ), "кромка обязана идти по верху полосы"
+    flat = [border for border in borders if border.y0 == pytest.approx(border.y1)]
+    assert len(flat) == len(blown)
+    assert all(
+        border.x1 - border.x0 == pytest.approx(chart.x_of(1) - chart.x_of(0)) for border in flat
+    )
+    index = item.daily.index(max(blown, key=lambda row: row.h_snow_blown_m))
+    row = item.daily[index]
+    data = chart_png(item)
+    assert data is not None
+    width, _, pixels = read_png(data)
+    x = int(chart.x_of(index)) + 5
+    line = int(snow.y(row.snow_level_m))
+    top = int(snow.y(row.snow_top_level_m))
+    assert line - top >= 3, "полоса в пиксель ничего не показывает"
+    assert _pixel(pixels, width, x, line - 2) == SNOW_BLOWN_FILL  # внутри полосы
+    assert _pixel(pixels, width, x, top + 2) == SNOW_BLOWN_FILL
+    assert _pixel(pixels, width, x, round(snow.y(row.snow_top_level_m))) == SNOW_BLOWN_BORDER
+    assert _pixel(pixels, width, x, top - 3) != SNOW_BLOWN_FILL  # выше верха полосы
+    assert _pixel(pixels, width, x, line + 3) != SNOW_BLOWN_FILL  # ниже линии слоя
+    assert "СНЕСЁННЫЙ ВЕТРОМ" in " ".join(chart.footer)
+
+
+def test_window_without_blowing_keeps_the_snow_track_plain() -> None:
+    """Окно без сноса: полосы над линией нет и расшифровки о ней нет (P7).
+
+    Снос берётся только при ``snow.wind_blow``: по умолчанию он выключен, и ветреное окно
+    остаётся прежним — заливки нет, верх слоя совпадает с его линией, а подвал молчит о
+    сносе: расшифровка без таких суток обещала бы заливку, которой на дорожке нет (P1).
+    """
+    item = _location(hours=ARCHIVE_HOURS + 24, snow_hours=range(24, 48), wind_ms=15.0)
+    assert not [row for row in item.daily if row.h_snow_blown_m > 0.0]
+    assert all(row.snow_top_level_m == row.snow_level_m for row in item.daily)
+    chart = build_chart(item)
+    assert chart is not None
+    snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
+    assert not _blown_fills(chart)
+    assert not _blown_borders(chart)
+    # Линия слоя стоит там же, где и без сноса: ступень суток — на толщине слоя, а
+    # ненарисованная полоса её не двигает и шкалу за собой не тянет.
+    steps = [prim for prim in chart.primitives if isinstance(prim, Line) and prim.color == SNOW]
+    for index, row in enumerate(item.daily):
+        assert any(
+            prim.y0 == pytest.approx(prim.y1)
+            and prim.x0 == pytest.approx(chart.x_of(index))
+            and prim.y0 == pytest.approx(snow.y(row.snow_level_m))
+            for prim in steps
+        ), row.day
+    assert "СНЕСЁННЫЙ ВЕТРОМ" not in " ".join(chart.footer)
+
+
+def test_blown_level_does_not_compete_with_the_ink_of_its_track() -> None:
+    """Кромка уровня сноса не спорит ни со своей заливкой, ни с чужими чернилами (ICE-87, P1).
+
+    Верх полосы сноса — единственная линия на дорожке снега, у которой нет своего ряда: она
+    обводит верх заливки, и читают её как уровень, каким слой стоял бы без ветра. Слейся она
+    с линией снега — и «как было бы» не отличить от «как есть»; слейся со своей заливкой —
+    уровня не видно вовсе. Мерит это палитра отчёта, а не глаз: от чернил своей дорожки
+    (линия снега, отсечка, нулевая линия) и от дорожки ветра кромка отстоит не меньше чем на
+    :data:`~icewizard.report.palette.DELTA_E_MIN` — худшая пара из четырёх 21.4 (ветер), а от
+    своей заливки — на 21.4, то есть кромку видно полосой по её краю. По контрасту к бумаге
+    кромка стоит между своей заливкой и линией снега (2.32 против 1.39 и 2.56): темнее полосы,
+    но светлее линии — линия слоя остаётся главной, а кромка отвечает только на «докуда».
+    """
+    for name, ink in (
+        ("линией снега", SNOW),
+        ("отсечкой снега", THRESHOLD_SNOW),
+        ("нулевой линией", MUTED),
+        ("дорожкой ветра", WIND),
+    ):
+        apart = delta_e(SNOW_BLOWN_BORDER, ink)
+        assert apart >= DELTA_E_MIN, f"кромка сноса сливается с {name}: ΔE {apart:.1f}"
+    on_fill = delta_e(SNOW_BLOWN_BORDER, SNOW_BLOWN_FILL)
+    assert on_fill >= DELTA_E_MIN, f"кромка не видна на своей полосе: ΔE {on_fill:.1f}"
+    paper = contrast_to_white(SNOW_BLOWN_BORDER)
+    assert contrast_to_white(SNOW_BLOWN_FILL) < paper < contrast_to_white(SNOW)
+    # Чужие подложки кромка не глушит: она идёт по краю своей полосы, и на сетке, осях и
+    # полосах от неё остаётся не меньше различия, чем от любой другой заливки графика.
+    pale = (AXIS, GRID, WEEKEND_BAND, WEEKEND_FORECAST_BAND)
+    assert min(delta_e(SNOW_BLOWN_BORDER, ink) for ink in pale) >= DELTA_E_MIN
+
+
+# --- Дорожка ветра: порог сноса снега (1.8.E п.10, ICE-135) --------------------
+
+
+def _threshold_lines(chart: Chart, color: tuple[int, int, int]) -> list[Line]:
+    """Горизонтальные пунктиры дорожки заданного цвета: по ним берут линию порога.
+
+    Порог — единственная величина картинки, у которой нет своего ряда, но есть своя
+    горизонталь через всю область данных, поэтому проверка берёт его по цвету и по
+    тому, что линия ровная и идёт от левого края области до правого.
+    """
+    return [
+        prim
+        for prim in chart.primitives
+        if isinstance(prim, Line)
+        and prim.color == color
+        and prim.dash
+        and prim.y0 == pytest.approx(prim.y1)
+        and prim.x0 == pytest.approx(chart.x_left)
+        and prim.x1 == pytest.approx(chart.x_right)
+    ]
+
+
+def test_wind_track_carries_the_snow_drift_threshold() -> None:
+    """Порог сноса стоит на дорожке ветра пунктиром с подписью (1.8.E п.10, ICE-135).
+
+    Порог измерен метрами в секунду, поэтому и стоит на дорожке ветра: там его читают
+    по той шкале, по которой он посчитан (P1). По линии видно, в какие сутки ветер
+    вообще способен снять снег, — а сколько он снял, показывает полоса над линией слоя
+    на дорожке снега (ICE-134). Шкала обязана вместить порог и при тихом ряде: полог
+    линии за кадром читался бы обрывом, а не порогом.
+    """
+    value = 6.0
+    wind_ms = 15.0
+    item = _location(
+        snow=SnowParams(wind_blow=True), wind_ms=wind_ms, wind_blow_threshold_ms=value
+    )
+    assert item.wind_blow_threshold_ms == pytest.approx(value)
+    chart = build_chart(item)
+    assert chart is not None
+    wind = _track(chart, "ВЕТЕР, М/С")
+    assert wind.low <= value <= wind.high
+    assert "ПОРОГ СНОСА СНЕГА 6.0 М/С" in {label.upper() for label in chart.labels}
+    lines = _threshold_lines(chart, THRESHOLD_WIND)
+    assert lines, "порога на дорожке ветра нет"
+    assert all(
+        prim.y0 == pytest.approx(wind.y(value)) and wind.plot_top <= prim.y0 <= wind.bottom
+        for prim in lines
+    )
+    # Шкала ветра берёт и сам порог: ряд идёт тише его, а линия всё равно на дорожке.
+    calm = _location(snow=SnowParams(wind_blow=True), wind_ms=4.0, wind_blow_threshold_ms=value)
+    calm_chart = build_chart(calm)
+    assert calm_chart is not None
+    calm_wind = _track(calm_chart, "ВЕТЕР, М/С")
+    assert calm_wind.high >= value
+    assert _threshold_lines(calm_chart, THRESHOLD_WIND)
+    assert all(
+        prim.y0 == pytest.approx(calm_wind.y(value))
+        and prim.y0 >= calm_wind.plot_top
+        for prim in _threshold_lines(calm_chart, THRESHOLD_WIND)
+    )
+
+
+def test_wind_track_without_drift_has_no_threshold_line() -> None:
+    """Прогон без сноса: порога на дорожке ветра нет — ни линии, ни подписи (P7).
+
+    Снос выключен по умолчанию (``snow.wind_blow: false``): порог тогда ничего не
+    решает, и линия обещала бы правило, которого прогон не применяет. Отчёт порога и
+    не отдаёт, а вёрстка о нём молчит — как молчит о заливке сноса (ICE-134).
+    """
+    item = _location()
+    assert item.wind_blow_threshold_ms is None
+    chart = build_chart(item)
+    assert chart is not None
+    assert not _threshold_lines(chart, THRESHOLD_WIND)
+    assert "ПОРОГ СНОСА СНЕГА" not in " ".join(chart.labels).upper()
+
+
+def test_drift_threshold_ink_does_not_compete_with_the_other_marks() -> None:
+    """Цвет порога сноса не спорит ни с одним цветом графика и виден на листе (ICE-87).
+
+    Порогов на картинке четыре, и у каждого свой тон: слейся новый с отсечкой снега или
+    с «катанием» — на листе было бы два одинаковых пунктира, говорящих про разное (P1).
+    Мерит это палитра отчёта, а не глаз: расхождение в CIELAB не меньше
+    :data:`~icewizard.report.palette.DELTA_E_MIN` и контраст к белому листу не меньше
+    :data:`~icewizard.report.palette.CONTRAST_TO_WHITE_MIN`. Цвета берутся у самой
+    вёрстки, как у метки замера: у нового цвета эта проверка и остаётся.
+    """
+    inks = {
+        name: value
+        for name, value in vars(chart_module).items()
+        if name.isupper()
+        and isinstance(value, tuple)
+        and len(value) == 3
+        and name != "THRESHOLD_WIND"
+    }
+    worst, partner = min((delta_e(THRESHOLD_WIND, value), name) for name, value in inks.items())
+    assert worst >= DELTA_E_MIN, f"порог сноса сливается с {partner}: ΔE {worst:.1f}"
+    assert contrast_to_white(THRESHOLD_WIND) >= CONTRAST_TO_WHITE_MIN
+
 
 
 def test_slush_word_follows_the_layer_state() -> None:

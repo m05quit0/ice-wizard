@@ -48,6 +48,12 @@
 ``snow.max_depth_m`` вычисляется по ряду состояний —
 :meth:`icewizard.state.StateSeries.snow_blocked` (FR-23).
 
+**Ветер** уносит рыхлый сухой снег (``snow.wind_blow``, 1.8.E п.10): выше порога
+``snow.wind_blow_threshold_ms`` слой за час теряет долю массы — тем большую, чем
+сильнее ветер и рыхлее снег (``snow.wind_blow_rate_per_ms``,
+``snow.wind_blow_density_kg_m3``). Слежавшийся (уплотнённый) и пропитанный водой снег
+ветер не трогает: мокрый низ слоя «якорит» его.
+
 Модуль не ходит в сеть и не читает файлы (P2): на вход идут готовые
 :class:`~icewizard.models.base.Forcing`.
 """
@@ -72,6 +78,9 @@ __all__ = [
     "DEFAULT_SMOTHER_ICE_M",
     "DEFAULT_STORM_FRESH_KG_M2",
     "DEFAULT_STORM_WINDOW_H",
+    "DEFAULT_WIND_BLOW_DENSITY_KG_M3",
+    "DEFAULT_WIND_BLOW_RATE_PER_MS",
+    "DEFAULT_WIND_BLOW_THRESHOLD_MS",
     "FLOODING_LOAD_KG_M2_PER_M",
     "SNOW_DENSITY_REFERENCE_KG_M3",
     "SNOW_MISMATCH_FACTOR",
@@ -185,6 +194,26 @@ DEFAULT_SMOTHER_ICE_M: float = 0.05
    калибруемое по наблюдениям владельца (Q9, ICE-48).
 """
 
+DEFAULT_WIND_BLOW_THRESHOLD_MS: float = 6.0
+"""Скорость ветра, ниже которой снег держится, м/с (``snow.wind_blow_threshold_ms``).
+
+.. note::
+   ``[!]`` Оценка: сухой свежий снег начинает переноситься ветром при 5…8 м/с (на
+   высоте 10 м). Калибруется по наблюдённой ``sss`` вместе с ``wind_blow_rate_per_ms``
+   (Q9).
+"""
+
+DEFAULT_WIND_BLOW_RATE_PER_MS: float = 0.1
+"""``[!]`` Доля массы слоя, уносимая за час на каждый м/с сверх порога (1.8.E п.10)."""
+
+DEFAULT_WIND_BLOW_DENSITY_KG_M3: float = 250.0
+"""``[!]`` Плотность, до которой снег ещё сдувается, кг/м³ (1.8.E п.10).
+
+Рыхлость слоя ``loose = max(0, 1 − ρ_snow/ρ_blow)``: свежий снег (100 кг/м³)
+уносится, а слежавшийся к ``density_max_kg_m3`` (400 кг/м³) держится — при плотности
+не ниже ``ρ_blow`` унос нулевой.
+"""
+
 
 @dataclass(frozen=True)
 class SnowParams:
@@ -228,6 +257,23 @@ class SnowParams:
 
     smother_ice_m: float = DEFAULT_SMOTHER_ICE_M
     """Толщина, ниже которой лёд не переживает затопления снегом, м."""
+
+    wind_blow: bool = False
+    """Сдувание рыхлого сухого снега ветром (``snow.wind_blow``); по умолчанию выключено.
+
+    Выключенное — прежнее поведение: слой не теряет массу от ветра, а сам ветер
+    влияет только на коэффициент роста (``h_eff(V)``, 1.8.C). Нужен для сверки двух
+    картин и для отладки, как ``snow.slush`` и ``melt.model: none``.
+    """
+
+    wind_blow_threshold_ms: float = DEFAULT_WIND_BLOW_THRESHOLD_MS
+    """Порог ветра, ниже которого снег держится, м/с (1.8.E п.10, ``[!]``)."""
+
+    wind_blow_rate_per_ms: float = DEFAULT_WIND_BLOW_RATE_PER_MS
+    """Доля массы, уносимая за час на каждый м/с сверх порога (1.8.E п.10, ``[!]``)."""
+
+    wind_blow_density_kg_m3: float = DEFAULT_WIND_BLOW_DENSITY_KG_M3
+    """Плотность, выше которой слой слежался и ветром не уносится, кг/м³ (1.8.E п.10)."""
 
     k_snow_w_mk: float = K_SNOW_W_MK_DEFAULT
     """Опорная теплопроводность снега при :data:`SNOW_DENSITY_REFERENCE_KG_M3`, Вт/(м·К).
@@ -316,6 +362,16 @@ class SnowStep:
     Снег, попавший в открытую воду, пока та теплее нуля, не ложится снежурой, а
     тает за её счёт; теплота, ушедшая на это плавление, охлаждает воду
     (``WaterColumn.step``).
+    """
+
+    blown_kg_m2: float = 0.0
+    """Сколько снега унёс ветер за час, кг/м² (1.8.E п.10).
+
+    Снос — потеря массы, как и таяние (п.5), но снег уходит не в талую воду, а в
+    ветер: валовой книги у прихода и расхода слоя нет, поэтому снесённая масса
+    видна итогом шага и уходит в отчёт — «сколько слоя ветер снял». Толщины у неё
+    уже нет (слой её лишился), и в высоту она переводится плотностью слоя того же
+    часа (:meth:`SnowCover.blown_h_m`).
     """
 
 
@@ -751,6 +807,68 @@ class SnowCover:
         if water_temp_c is None or float(water_temp_c) <= 0.0:
             return False
         return self.floods(column, h_ice_m)
+
+    # --- сдувание снега ветром (1.8.E п.10) -----------------------------------
+
+    def blown_share(self, column: SnowColumn, wind_ms: float, dt_s: float) -> float:
+        """Доля массы слоя, которую ветер уносит за час, 0…1 (1.8.E п.10).
+
+        Сдувается только **сухой и рыхлый** снег: пропуск ``wind_blow``, пустой
+        слой, мокрый (снежура) или слежавшийся не уносится вовсе. Доля за час:
+        ``min(1, rate·(V − порог)·dt_ч) · loose``, где ``loose = max(0, 1 −
+        ρ_snow/wind_blow_density_kg_m3)`` — рыхлость слоя. Свежий снег (100 кг/м³)
+        уносится, а слой, уплотнившийся к ``density_max_kg_m3`` (400 кг/м³), держится:
+        ``loose`` падает до нуля. Плотность берётся у упаковки слоя (п.2).
+        """
+        if not self.params.wind_blow or column.is_empty or column.is_wet:
+            return 0.0
+        excess = float(wind_ms) - self.params.wind_blow_threshold_ms
+        rate = self.params.wind_blow_rate_per_ms
+        anchor = self.params.wind_blow_density_kg_m3
+        if excess <= 0.0 or rate <= 0.0 or anchor <= 0.0:
+            return 0.0
+        loose = max(0.0, 1.0 - self._packing_density_kg_m3(column) / anchor)
+        return min(1.0, rate * excess * (float(dt_s) / SECONDS_PER_HOUR)) * loose
+
+    def wind_blow(self, column: SnowColumn, forcing: Forcing, dt_s: float) -> SnowStep:
+        """Снести ветром рыхлый сухой снег за час (1.8.E п.10); иначе слой не тронут.
+
+        Масса падает долей :meth:`blown_share`, а возраст не меняется: однослойная
+        модель не разводит «сносимый верх» и «остаток», и сверх порога снимается доля
+        всей массы. Механика — та же потеря массы, что у таяния (п.5), только снег
+        уходит не в талую воду, а в ветер. Снежура ветром не уносится вовсе
+        (``column.is_wet``): мокрый низ слоя «якорит» его, а однослойная модель не
+        отделяет сухой верх от мокрого низа. Пропуск ветра (``None``) читается штилём
+        (``Forcing.wind_or_calm``): снос не срабатывает, и слой остаётся — как и при
+        выключенном ``snow.wind_blow``.
+
+        Итог шага тот же, что у прочих правил часа: слой после сноса и унесённая масса
+        (:attr:`SnowStep.blown_kg_m2`). Масса нужна читателю: по ней видно, сколько
+        слоя ветер снял, — и она же переводится в высоту (:meth:`blown_h_m`), чтобы
+        дорожка снега показала снос сантиметрами (FR-30).
+        """
+        share = self.blown_share(column, forcing.wind_or_calm(), dt_s)
+        if share <= 0.0:
+            return SnowStep(column=column)
+        blown_kg_m2 = column.m_snow_kg_m2 * share
+        return SnowStep(
+            column=replace(column, m_snow_kg_m2=column.m_snow_kg_m2 - blown_kg_m2),
+            blown_kg_m2=blown_kg_m2,
+        )
+
+    def blown_h_m(self, column: SnowColumn, blown_kg_m2: float) -> float:
+        """Толщина, которую заняла бы снесённая ветром масса, м (1.8.E п.10).
+
+        Снесённый снег измерен массой, а дорожка снега — сантиметрами, и перевод один:
+        та же плотность упаковки, по которой считается толщина слоя (:meth:`h_snow_m`,
+        п.2). Возраст сносом не меняется, поэтому унесённый снег упакован так же, как
+        оставшийся, — высота считается по нему, и слой остаётся читаемым, даже когда к
+        концу суток от него ничего не осталось. Ноль массы — ноль высоты: ветра в часе
+        не было, и показывать нечего.
+        """
+        if float(blown_kg_m2) <= 0.0:
+            return 0.0
+        return float(blown_kg_m2) / self._packing_density_kg_m3(column)
 
     def accumulate(
         self,

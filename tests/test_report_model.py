@@ -119,16 +119,18 @@ def _hour(
     snowfall_kg_m2: float = 0.0,
     precip_kg_m2: float | None = None,
     precip_type: PrecipType | None = None,
+    wind_ms: float = 3.0,
 ) -> HourlyPoint:
     """Час ряда от :data:`START` с шагом 1 ч: 3 м/с и половина неба, как в 1.8.D.
 
     Осадки часа задаются парой «масса и вид» (ICE-87): каждую можно не задавать
     вовсе — тогда час просто не участвует ни в сумме, ни в свёртке видов суток.
+    Ветер задаётся числом: он нужен тем проверкам, что заводят снос снега (1.8.E п.10).
     """
     return HourlyPoint(
         time_utc=START + timedelta(hours=index),
         temp_c=temp_c,
-        wind_ms=3.0,
+        wind_ms=wind_ms,
         cloud_fraction=0.5,
         snowfall_kg_m2=snowfall_kg_m2 if snowfall_kg_m2 > 0.0 else None,
         precip_kg_m2=precip_kg_m2,
@@ -146,6 +148,12 @@ class _Case:
     temp_c: float = -10.0
     temps: Sequence[float | None] | None = None
     snow_kg_m2: float = 0.0
+    #: Ветер ряда, м/с: им проверяется снос снега (1.8.E п.10), а по умолчанию он тише
+    #: порога сноса, и снег лежит как лежал.
+    wind_ms: float = 3.0
+    #: Ведётся ли снос ветром (``snow.wind_blow``): пара к ветру ряда — сильный ветер при
+    #: выключенном сносе не трогает снег, и это разные случаи, а не один (P7).
+    wind_blow: bool = False
     #: Осадки всех часов локации одной парой: масса и вид (ICE-87). ``None`` —
     #: источник осадков не даёт вовсе, и сутки отчёта остаются без суммы (P7).
     precip_kg_m2: float | None = None
@@ -176,13 +184,24 @@ class _Case:
         values = list(self.temps) if self.temps is not None else [self.temp_c] * self.hours
         return HourlySeries.from_points(
             [
-                _hour(index, temp, self.snow_kg_m2, self.precip_kg_m2, self.precip_type)
+                _hour(
+                    index,
+                    temp,
+                    self.snow_kg_m2,
+                    self.precip_kg_m2,
+                    self.precip_type,
+                    wind_ms=self.wind_ms,
+                )
                 for index, temp in enumerate(values)
             ],
             source=ATTRIBUTION,
             kind=SeriesKind.MERGED,
             seams=(START + timedelta(hours=ARCHIVE_HOURS),),
         )
+
+    def snow_params(self) -> SnowParams:
+        """Параметры снега локации — те же, что у конвейера (1.8.E): снос включён по слову."""
+        return SnowParams(wind_blow=self.wind_blow)
 
     def rank_input(self) -> RankingInput:
         """Прогон локации так, как его собирает конвейер: ряд → интегратор → пороги."""
@@ -191,7 +210,7 @@ class _Case:
             series.to_forcing(),
             model="energy",
             init_state=IceState(h_ice_m=self.h_ice_m),
-            snow=SnowParams(),
+            snow=self.snow_params(),
         )
         return RankingInput(
             location_id=self.location_id,
@@ -244,7 +263,7 @@ def _presets(case: _Case) -> dict[str, StateSeries]:
             series.to_forcing(),
             model=name,
             init_state=IceState(h_ice_m=case.h_ice_m),
-            snow=SnowParams(),
+            snow=case.snow_params(),
         )
         for name in PRESET_MODELS
     }
@@ -620,6 +639,40 @@ def test_daily_snow_level_takes_its_sign_from_the_place_of_the_layer() -> None:
     payload = json.loads(render_json(report))["locations"][0]["daily"]
     day = next(row for row in payload if row["day"] == slush[0].day.isoformat())
     assert day["h_snow_m"] == pytest.approx(slush[0].h_snow_m)
+
+
+def test_daily_blown_snow_sums_the_hours_the_wind_took() -> None:
+    """Снос ветром суток — сумма часов, а его верх стоит над линией слоя (1.8.E п.10).
+
+    В слое снесённого снега уже нет, и толщиной его не показать: сутки несут то, чего
+    слой лишился, — сумму часов (``StatePoint.h_snow_blown_m``), как осадки, а не среднюю
+    величину. Проверка сверяет её с тем же рядом состояний, что видит отчёт: сумма суток
+    обязана равняться сумме часов, а не последнему часу суток (P2, 1.8.E п.10). Верх слоя
+    без сноса (``snow_top_level_m``) стоит над линией ровно на эту высоту — по нему
+    дорожка снега и рисует заливку, — а у суток без сноса совпадает с линией.
+    """
+    case = _Case(hours=ARCHIVE_HOURS, snow_kg_m2=0.2, wind_ms=12.0, wind_blow=True)
+    item = _report([case]).locations[0]
+    blown = [row for row in item.daily if row.h_snow_blown_m > 0.0]
+    assert blown, "в ряду с сильным ветром и снегопадом снос есть"
+    for row in item.daily:
+        assert row.h_snow_blown_m >= 0.0
+        assert row.snow_top_level_m == pytest.approx(row.snow_level_m + row.h_snow_blown_m)
+        if row.h_snow_blown_m == 0.0:
+            assert row.snow_top_level_m == pytest.approx(row.snow_level_m)
+    states = integrate(
+        case.series().to_forcing(),
+        model="energy",
+        init_state=IceState(h_ice_m=case.h_ice_m),
+        snow=case.snow_params(),
+    )
+    assert sum(row.h_snow_blown_m for row in item.daily) == pytest.approx(
+        sum(point.h_snow_blown_m for point in states.points)
+    )
+    # Снос забирает массу слоя: со сносом снега к концу ряда меньше, чем без него.
+    kept = _report([replace(case, wind_blow=False)]).locations[0]
+    assert all(row.h_snow_blown_m == 0.0 for row in kept.daily)
+    assert item.daily[-1].h_snow_m < kept.daily[-1].h_snow_m
 
 
 def test_daily_temperature_keeps_gaps_visible() -> None:

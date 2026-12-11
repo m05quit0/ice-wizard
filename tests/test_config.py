@@ -26,6 +26,9 @@ from icewizard.snow import (
     DEFAULT_SMOTHER_ICE_M,
     DEFAULT_STORM_FRESH_KG_M2,
     DEFAULT_STORM_WINDOW_H,
+    DEFAULT_WIND_BLOW_DENSITY_KG_M3,
+    DEFAULT_WIND_BLOW_RATE_PER_MS,
+    DEFAULT_WIND_BLOW_THRESHOLD_MS,
 )
 from icewizard.units import RHO_W_KG_M3
 
@@ -594,6 +597,43 @@ def test_storm_smothering_settings_are_validated() -> None:
         data = _example()
         data["snow"][key] = -1.0
         _rejects(data, key)
+
+
+def test_wind_blow_settings_are_validated() -> None:
+    """Сдувание снега ветром: порог, скорость уноса и плотность (1.8.E п.10, ICE-133)."""
+    config = _parse(_example())
+    assert config.snow.wind_blow is False  # по умолчанию выключено: прежние числа (P7)
+    assert config.snow.wind_blow_threshold_ms == pytest.approx(DEFAULT_WIND_BLOW_THRESHOLD_MS)
+    assert config.snow.wind_blow_rate_per_ms == pytest.approx(DEFAULT_WIND_BLOW_RATE_PER_MS)
+    assert config.snow.wind_blow_density_kg_m3 == pytest.approx(DEFAULT_WIND_BLOW_DENSITY_KG_M3)
+    # Параметры доезжают до модели снега: по ним считается снос (SnowParams, 1.8.E п.10).
+    params = config.snow_params(config.locations[0])
+    assert params.wind_blow is False
+    assert params.wind_blow_threshold_ms == pytest.approx(DEFAULT_WIND_BLOW_THRESHOLD_MS)
+    data = _example()
+    data["snow"]["wind_blow"] = True
+    data["snow"]["wind_blow_threshold_ms"] = 7.0
+    data["snow"]["wind_blow_rate_per_ms"] = 0.2
+    data["snow"]["wind_blow_density_kg_m3"] = 300.0
+    tuned = _parse(data)
+    tuned_params = tuned.snow_params(tuned.locations[0])
+    assert tuned_params.wind_blow is True
+    assert tuned_params.wind_blow_threshold_ms == pytest.approx(7.0)
+    assert tuned_params.wind_blow_rate_per_ms == pytest.approx(0.2)
+    assert tuned_params.wind_blow_density_kg_m3 == pytest.approx(300.0)
+    # Порог и скорость уноса не бывают минусом.
+    for key in ("wind_blow_threshold_ms", "wind_blow_rate_per_ms"):
+        bad = _example()
+        bad["snow"][key] = -1.0
+        _rejects(bad, key)
+    # Плотность сноса — строго больше плотности свежего снега: иначе рыхлость нулевая.
+    shallow = _example()
+    shallow["snow"]["wind_blow_density_kg_m3"] = 100.0  # = density_new
+    _rejects(shallow, "wind_blow_density_kg_m3")
+    # Флаг — только true/false, как у остальных булевых ключей.
+    wrong = _example()
+    wrong["snow"]["wind_blow"] = "да"
+    _rejects(wrong, "ожидался true или false")
 
 
 def test_observed_snow_density_is_validated() -> None:

@@ -634,6 +634,7 @@ def _assemble(
             states=item.states,
             entry=entries[item.location.id],
             thresholds=item.ranking_input.thresholds,
+            wind_blow_threshold_ms=_wind_blow_threshold(config, item.location),
             forecast_from=item.forecast_from,
             corridor_states=item.corridor,
             measurements=item.measurements,
@@ -1446,6 +1447,21 @@ def _global_thresholds(config: Config) -> RankingThresholds:
         comfortable_ice_m=config.safety.comfortable_ice_m,
         snow_max_m=config.snow.max_depth_m,
     )
+
+
+def _wind_blow_threshold(config: Config, location: LocationConfig) -> float | None:
+    """Порог сноса снега ветром для дорожки ветра (1.8.E п.10, ICE-135).
+
+    Порог берётся у параметров снега локации — той же настройкой, по которой считает
+    модель (:meth:`Config.snow_params`), — и уходит в отчёт, чтобы вёрстка подписала
+    его на дорожке ветра. ``None`` — снос в этом прогоне не считается вовсе
+    (``snow.enabled`` или ``snow.wind_blow`` выключены): порог, по которому ничего не
+    решается, на картинке обещал бы правило, которого прогон не применяет (P7).
+    """
+    params = config.snow_params(location)
+    if not params.enabled or not params.wind_blow:
+        return None
+    return params.wind_blow_threshold_ms
 
 
 def _model_params(config: Config) -> dict[str, float]:
