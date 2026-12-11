@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from icewizard import __version__
 from icewizard.models import PRESET_MODELS
 from icewizard.models.base import IceState
 from icewizard.providers import HourlyPoint, HourlySeries, SeriesKind
@@ -428,6 +429,19 @@ def test_pages_hold_the_same_report_as_markdown() -> None:
     assert headings
     for heading in headings:
         assert heading in text
+
+
+def test_head_names_the_build() -> None:
+    """Шапка называет сборку и на странице: PDF верстает тот же ``md`` (FR-32, P2).
+
+    Число приходит из ``__version__`` — того же, что печатает ``--version``, — и стоит
+    пунктом возле модели: отпечатанный и пересланный документ говорит, чем он посчитан.
+    Байт в байт при этом ничего не теряется: число — константа сборки, а не время её
+    сборки, и два прогона одной сборки по-прежнему совпадают (NFR-8).
+    """
+    report = _report(places=1)
+    assert f"Сборка: {__version__}" in _unmarked(render_markdown(report))
+    assert f"Сборка: {__version__}" in stream_text(render_pdf(report))
 
 
 def test_pdf_prints_locations_that_did_not_get_data() -> None:

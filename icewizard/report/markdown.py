@@ -45,6 +45,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
+from .. import __version__
 from .model import (
     DASH,
     DailyBreakdown,
@@ -133,7 +134,12 @@ def render_markdown(report: Report, *, images: Mapping[str, str] | None = None) 
 
 
 def _title(report: Report) -> str:
-    """Шапка отчёта: что посчитано, чем и по каким порогам (FR-32, FR-39).
+    """Шапка отчёта: что посчитано, чем, по какой сборке и по каким порогам (FR-32, FR-39).
+
+    Сборка — пункт, а не число в самом заголовке: заголовок PDF рисуется одной
+    строкой без переноса (ICE-128), а номер растёт на каждом коммите и однажды
+    вышел бы за ширину набора. Число берётся из :data:`icewizard.__version__` —
+    то же, что печатает ``icewizard --version``, — а не из настроек прогона (P2).
 
     Целевого дня здесь нет: цель — полдень ближайших суток (FR-24), и день называть нечего.
     """
@@ -143,6 +149,7 @@ def _title(report: Report) -> str:
         "",
         _bullet("Расчёт", moment_pair(report.generated_at, tz_name)),
         _bullet("Модель", f"{report.model}, шаг {report.step_hours:g} ч"),
+        _bullet("Сборка", __version__),
         _bullet("Пороги", thresholds_line(report.thresholds)),
     ]
     window = report.window_text()

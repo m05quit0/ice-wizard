@@ -15,8 +15,11 @@ __all__ = ["__version__"]
 #: Версия продукта — одно целое число: оно растёт на каждом коммите, поэтому называет рабочую
 #: сборку, а не обещание совместимости (семантических ``major.minor.patch`` проект не ведёт).
 #: Число одно на весь проект: его печатает ``icewizard --version``, пишет в файл блокировки
-#: (:meth:`icewizard.cli.Lock.take`) и подставляет в ``User-Agent`` источников погоды
-#: (:data:`icewizard.providers.http.DEFAULT_USER_AGENT`). Версия схемы конфигурации
+#: (:meth:`icewizard.cli.Lock.take`), подставляет в ``User-Agent`` источников погоды
+#: (:data:`icewizard.providers.http.DEFAULT_USER_AGENT`) и называет в шапке отчёта — строкой
+#: «ice-wizard <число>» в консоли и пунктом «Сборка» в ``md``, вслед за которым ту же
+#: шапку верстает и первая страница ``pdf``
+#: (:func:`icewizard.report.markdown.render_markdown`). Версия схемы конфигурации
 #: (:data:`icewizard.config.CONFIG_VERSION`) — другое число и другой предмет: она называет
 #: формат файла, а не сборку. Схема ведения — `README.md`, «Разработка».
-__version__ = "1"
+__version__ = "2"

@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from datetime import date
 
+from .. import __version__
 from .model import DASH, LocationReport, Report, cm_text, cm_value, moment_pair, thresholds_line
 from .texts import DISCLAIMER, status_label
 
@@ -143,17 +144,21 @@ def render_console(report: Report) -> str:
 
 
 def _header(report: Report) -> str:
-    """Шапка прогона: момент расчёта, модель, шаг и пороги (FR-32).
+    """Шапка прогона: сборка, момент расчёта, модель, шаг и пороги (FR-32).
 
-    Источников здесь нет: их называет подвал, и по одному разу (ICE-91) — сводка
-    с точками данных прогона. Целевого дня в шапке тоже нет: цель — полдень ближайших
-    суток (FR-24), и называть нечего.
+    Сборка стоит при имени продукта («ice-wizard 1 | …»): отчёт отчуждают —
+    печатают, пересылают и хранят, — и по шапке видно, какой сборкой он посчитан.
+    Число берётся из :data:`icewizard.__version__`, а не из настроек прогона: это
+    не факт локации и не ключ конфига, а имя самой сборки, а настроек вёрстка не
+    знает (P2). Источников здесь нет: их называет подвал, и по одному разу
+    (ICE-91) — сводка с точками данных прогона. Целевого дня в шапке тоже нет:
+    цель — полдень ближайших суток (FR-24), и называть нечего.
     """
     tz_name = report.common_timezone()
     lines = [
         " | ".join(
             (
-                "ice-wizard",
+                f"ice-wizard {__version__}",
                 f"расчёт: {moment_pair(report.generated_at, tz_name)}",
                 f"модель: {report.model}",
                 f"шаг: {_step_text(report)}",

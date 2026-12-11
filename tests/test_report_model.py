@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+from icewizard import __version__
 from icewizard.config import tz_database_available
 from icewizard.models import PRESET_MODELS
 from icewizard.models.base import IceState, PrecipType
@@ -1097,7 +1098,8 @@ def test_console_report_has_header_table_and_footer() -> None:
     lines = text.splitlines()
 
     head = lines[0]
-    assert head.startswith("ice-wizard | расчёт: 2025-01-04 06:00 UTC")
+    # Сборка стоит при имени продукта: по шапке видно, чем посчитан отчёт (FR-32).
+    assert head.startswith(f"ice-wizard {__version__} | расчёт: 2025-01-04 06:00 UTC")
     assert f"модель: {report.model}" in head
     assert "шаг: 1 ч" in head
     assert head.endswith("шаг: 1 ч")  # целевого дня в шапке нет: цель всегда завтра (FR-24)
@@ -1205,6 +1207,8 @@ def test_markdown_carries_details_and_sources() -> None:
     assert text.endswith("\n")
     assert text.startswith("# Бюллетень ледовой обстановки Ice Wizard (2025-01-04)\n")
     assert f"- **Модель:** {report.model}, шаг 1 ч" in text
+    # Сборка — пункт шапки, а не число в заголовке: заголовок рисуется одной строкой (ICE-128).
+    assert f"- **Сборка:** {__version__}\n" in text
     assert "- **Целевой день:**" not in text  # цель — полдень: день называть нечего (FR-24)
     assert f"- **Пороги:** {thresholds_line(report.thresholds)}" in text
     assert f"- **Начальное состояние:** {INITIAL}" in text
