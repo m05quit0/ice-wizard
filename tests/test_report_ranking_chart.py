@@ -9,8 +9,9 @@
 Поэтому проверки читают :class:`~icewizard.report.ranking_chart.RankingChart`:
 места по суткам, числа в клетке строки своего места (ICE-99), вершины ломаной в
 центрах этих же клеток, перенесённые величины серым числом, свой цвет ломаной у
-каждой строки (ICE-85), заливку клетки по пригодности её суток (ICE-104) с более
-тёмной ступенью того же тона в субботу и воскресенье (ICE-105) и два
+каждой строки (ICE-85), заливку клетки по причине непригодности её суток (ICE-104) —
+голубая «можно», розовая тонкий лёд, жёлтая снег глубже отсечки — с более тёмной
+ступенью того же тона в субботу и воскресенье (ICE-105) и два
 списка имён — рейтинги первой и последней колонок
 (ICE-100). Данные — подставленные: ряд, состояния, ранжирование и
 отчёт собираются теми же функциями, что в конвейере, поэтому картинка получается
@@ -55,9 +56,11 @@ from icewizard.report.chart import (
     INK,
     MUTED,
     SEAM,
+    SNOW_BLOCKED_CELL,
     SUITABLE_CELL,
     TABLE_GRID,
     UNSUITABLE_CELL,
+    WEEKEND_SNOW_BLOCKED_CELL,
     WEEKEND_SUITABLE_CELL,
     WEEKEND_UNSUITABLE_CELL,
 )
@@ -73,6 +76,8 @@ from icewizard.report.palette import (
 from icewizard.report.png import PNG_SIGNATURE, read_png
 from icewizard.report.ranking_chart import (
     BOTTOM_PAD,
+    CELL_BLOCK_ICE,
+    CELL_BLOCK_SNOW,
     DEEP_KEY,
     DEPTH_GROUP_TITLES,
     HALF_HEIGHT,
@@ -96,7 +101,7 @@ from icewizard.report.ranking_chart import (
     ranking_png,
     ranking_tables,
 )
-from icewizard.report.raster import WHITE, Line, Rect, Text
+from icewizard.report.raster import WHITE, Color, Line, Rect, Text
 from icewizard.report.texts import CHART_NOTE
 from icewizard.snow import SnowParams
 from icewizard.state import integrate
@@ -1084,12 +1089,28 @@ def test_history_run_has_no_today_column_or_seam() -> None:
     assert "СЛЕВА — МЕСТА НА 01.01.2025, СПРАВА — НА 07.01.2025" in " ".join(early.subtitle)
 
 
-#: То́на клетки: два ответа про пригодность, у каждого — своя ступень для выходных
-#: (ICE-104, ICE-105). Семейство тона отвечает про пригодность, ступень внутри семейства —
-#: про день недели.
+#: То́на клетки: три ответа про её сутки — можно кататься, лёд тоньше порога локации,
+#: снег глубже её отсечки (ICE-104), — и у каждого своя ступень для выходных (ICE-105).
+#: Семейство тона отвечает за состояние клетки, ступень внутри семейства — за день недели,
+#: и первым в семействе идёт будний тон, вторым — выходной.
 SUITABLE_TONES = (SUITABLE_CELL, WEEKEND_SUITABLE_CELL)
 UNSUITABLE_TONES = (UNSUITABLE_CELL, WEEKEND_UNSUITABLE_CELL)
-CELL_TONES = SUITABLE_TONES + UNSUITABLE_TONES
+SNOW_BLOCKED_TONES = (SNOW_BLOCKED_CELL, WEEKEND_SNOW_BLOCKED_CELL)
+CELL_FAMILIES = (SUITABLE_TONES, UNSUITABLE_TONES, SNOW_BLOCKED_TONES)
+CELL_TONES = SUITABLE_TONES + UNSUITABLE_TONES + SNOW_BLOCKED_TONES
+
+
+def _tones_of(block: str | None) -> tuple[Color, ...]:
+    """Семейство тонов клетки по причине её непригодности (ICE-104).
+
+    ``None`` — годна, :data:`CELL_BLOCK_SNOW` — снег глубже отсечки, а прочее — тонкий лёд
+    (или его нет): иных причин у клетки нет, и каждая читается своим семейством тонов.
+    """
+    if block is None:
+        return SUITABLE_TONES
+    if block == CELL_BLOCK_SNOW:
+        return SNOW_BLOCKED_TONES
+    return UNSUITABLE_TONES
 
 
 def test_grid_frames_the_table() -> None:
@@ -1155,21 +1176,22 @@ def _fill_at(chart: RankingChart, row: RankingRow, index: int) -> Rect:
 
 
 def test_cell_is_filled_by_the_suitability_of_its_day() -> None:
-    """Клетка залита по пригодности своих суток: голубая — можно, розовая — нельзя (ICE-104).
+    """Клетка залита по причине непригодности своих суток (ICE-104).
 
-    Пригодность считается по порогам той локации, чьи числа в клетке стоят, — и по тем
-    же признакам, что отсекают локацию из рейтинга (FR-25). В наборе проверки лёд
-    «Озера Глубокое» (15–24 см) не дотягивает до её порога 50 см, и все её клетки
-    розовые, хотя такой же лёд у остальных по общим порогам пригоден: заливка отвечает
-    про локацию этих чисел, а не про водоём вообще. И отвечает она за каждые сутки
-    отдельно: у «Озера Дальнее» первые сутки без данных — клетки нет вовсе, и заливать
-    нечего (P7), а клетка, перенёсшая величину с прошлых суток, залита по той самой
-    величине, что в ней стоит (Q19).
+    Причин две, и тон клетки отвечает про каждую: голубая — можно кататься, розовая — лёд
+    тоньше порога локации или его нет, жёлтая — снег на льду глубже отсечки. Пригодность
+    считается по порогам той локации, чьи числа в клетке стоят, — и по тем же признакам, что
+    отсекают локацию из рейтинга (FR-25). В наборе проверки лёд «Озера Глубокое» (15–24 см)
+    не дотягивает до её порога 50 см, и все её клетки розовые, хотя такой же лёд у остальных
+    по общим порогам пригоден: заливка отвечает про локацию этих чисел, а не про водоём
+    вообще. И отвечает она за каждые сутки отдельно: у «Озера Дальнее» первые сутки без
+    данных — клетки нет вовсе, и заливать нечего (P7), а клетка, перенёсшая величину с
+    прошлых суток, залита по той самой величине, что в ней стоит (Q19).
 
     Заливка накрывает ровно свою клетку и лежит первой — под решёткой, ломаной, числами и
     датами (ICE-99): тон задаёт фон, а нарисованное на нём остаётся на виду. Ступень
     выходного здесь не проверяется: за неё отвечает своя проверка (ICE-105), а эта читает
-    семейство тона — ответ про пригодность.
+    семейство тона — состояние клетки.
     """
     chart = _chart()
     fills = [
@@ -1186,7 +1208,7 @@ def test_cell_is_filled_by_the_suitability_of_its_day() -> None:
         fill = _fill_at(chart, row, index)
         assert fill.x1 - fill.x0 == pytest.approx(chart.day_width)
         assert fill.y1 - fill.y0 == pytest.approx(chart.cell_height)
-        family = SUITABLE_TONES if row.is_suitable(index) else UNSUITABLE_TONES
+        family = _tones_of(row.cell_block(index))
         assert fill.color in family
     # Направление правила: решает порог самой локации, а не общий порог прогона.
     assert all(
@@ -1215,10 +1237,10 @@ def test_weekend_columns_are_shaded_darker() -> None:
 
     Выходные читают по всей таблице, а не по подписи даты: подписи ``ДД.ММ`` стоят в
     каждой шапке, и без ступени два дня недели из семи по таблице не найти — тот же довод,
-    каким выходные подсвечены на графике водоёма. Ступень идёт тем же тоном, что и у
-    будней, поэтому подсветка пригодности не теряется: в выходные есть и голубые клетки,
-    и розовые, и между собой они расходятся не меньше порога палитры. День недели берётся
-    у самих суток столбца: у столбца одна дата и на шапку, и на числа.
+    каким выходные подсвечены на графике водоёма. Ступень идёт тем же семейством тонов, что
+    и у будней, поэтому ответ клетки не теряется: в выходные есть и голубые клетки, и
+    розовые, и жёлтые, и между собой они расходятся не меньше порога палитры. День
+    недели берётся у самих суток столбца: у столбца одна дата и на шапку, и на числа.
     """
     chart = _chart()
     weekend = [index for index, day in enumerate(chart.days) if day.weekday() >= 5]
@@ -1228,17 +1250,14 @@ def test_weekend_columns_are_shaded_darker() -> None:
             if row.cell_row(index) is None:
                 continue
             tone = _fill_at(chart, row, index).color
-            if day.weekday() >= 5:
-                expected = (
-                    WEEKEND_SUITABLE_CELL if row.is_suitable(index) else WEEKEND_UNSUITABLE_CELL
-                )
-            else:
-                expected = SUITABLE_CELL if row.is_suitable(index) else UNSUITABLE_CELL
+            family = _tones_of(row.cell_block(index))
+            expected = family[1] if day.weekday() >= 5 else family[0]
             assert tone == expected, f"сутки {day} в клетке {row.location_id}: {tone}"
-    # Ступень — тот же ответ, а не третий: она мельче порога палитры и глубже будней.
+    # Ступень — то же состояние, а не третье: она мельче порога палитры и глубже будней.
     for weekday_tone, weekend_tone in (
         (SUITABLE_CELL, WEEKEND_SUITABLE_CELL),
         (UNSUITABLE_CELL, WEEKEND_UNSUITABLE_CELL),
+        (SNOW_BLOCKED_CELL, WEEKEND_SNOW_BLOCKED_CELL),
     ):
         assert contrast_to_white(weekend_tone) > contrast_to_white(weekday_tone)
         assert delta_e(weekday_tone, weekend_tone) < DELTA_E_MIN
@@ -1250,33 +1269,44 @@ def test_weekend_columns_are_shaded_darker() -> None:
         assert _fill_at(chart, glubokoe, index).color == WEEKEND_UNSUITABLE_CELL
         assert _fill_at(chart, senezh, index).color == WEEKEND_SUITABLE_CELL
     assert delta_e(WEEKEND_SUITABLE_CELL, WEEKEND_UNSUITABLE_CELL) >= DELTA_E_MIN
+    assert delta_e(WEEKEND_SUITABLE_CELL, WEEKEND_SNOW_BLOCKED_CELL) >= DELTA_E_MIN
+    assert delta_e(WEEKEND_UNSUITABLE_CELL, WEEKEND_SNOW_BLOCKED_CELL) >= DELTA_E_MIN
 
 
 def test_cell_fills_differ_between_themselves_and_leave_the_ink_readable() -> None:
     """То́на клеток расходятся между собой, а нарисованное читается поверх них (ICE-87).
 
-    Заливка — ответ картинки на вопрос «можно ли кататься в эти сутки», и носитель
-    ответа один: цвет. Отвечать за два состояния он может, только если сами состояния
-    различимы: между заливками ΔE 21.0 при пороге
-    :data:`~icewizard.report.palette.DELTA_E_MIN` 20. «Нельзя» глубже «можно» — запрет
-    читается первым, — а обе заливки светлее чернил клетки и отстоят от каждого цвета
-    палитры ломаных: числа и линии на заливке не пропадают (ΔE к чернилам 84.8 и 78.5,
-    к ближайшему цвету ломаной 49.9 и 42.4). Ступень выходного (ICE-105) ответ не
-    добавляет, а повторяет его глубже: любая голубая клетка от любой розовой отстоит не
-    меньше порога (худшая пара — будни «нельзя» и выходной «можно», ΔE 20.7), а сама
-    ступень мельче порога — иначе выходной читался бы третьим состоянием. Обе выходные
-    заливки тоже светлее чернил и не спорят с ломаными (ΔE 80.6 и 74.7, 44.9 и 38.0).
+    Заливка — ответ картинки на вопрос, можно ли кататься в эти сутки и чем именно сутки не
+    годны, и носитель ответа один: цвет. Отвечать за три состояния он может, только если сами
+    состояния различимы: между семействами ΔE не меньше 20.7 при пороге
+    :data:`~icewizard.report.palette.DELTA_E_MIN` 20 (в будни: голубая с розовой 21.0, голубая
+    с жёлтой 48.0, розовая с жёлтой 52.1). Запретные тона глубже голубого — запрет
+    читается первым, — а все заливки светлее чернил клетки и отстоят от каждого цвета палитры
+    ломаных: числа и линии на заливке не пропадают (ΔE к чернилам 84.8, 78.5 и 95.1, к
+    ближайшему цвету ломаной 49.9, 42.4 и 42.5). Ступень выходного (ICE-105) ответ не
+    добавляет, а повторяет его глубже: заливка любого семейства от заливки другого отстоит не
+    меньше порога и в выходные (худшая пара — будни «нельзя» и выходной «можно», ΔE 20.7), а
+    сама ступень мельче порога — иначе выходной читался бы третьим состоянием. Выходные
+    заливки тоже светлее чернил и не спорят с ломаными (ΔE 80.6, 74.7 и 94.2 к чернилам,
+    44.9, 38.0 и 38.3 к ближайшей ломаной).
     """
-    for blue in SUITABLE_TONES:
-        for pink in UNSUITABLE_TONES:
-            apart = delta_e(blue, pink)
-            assert apart >= DELTA_E_MIN, f"клетки {blue} и {pink} не различить: ΔE {apart:.1f}"
-    assert contrast_to_white(UNSUITABLE_CELL) > contrast_to_white(SUITABLE_CELL) > 1.0
+    for index, left in enumerate(CELL_FAMILIES):
+        for right in CELL_FAMILIES[index + 1 :]:
+            for tone in left:
+                for other in right:
+                    apart = delta_e(tone, other)
+                    assert apart >= DELTA_E_MIN, (
+                        f"клетки {tone} и {other} не различить: ΔE {apart:.1f}"
+                    )
+    for forbidden in (UNSUITABLE_CELL, SNOW_BLOCKED_CELL):
+        assert contrast_to_white(forbidden) > contrast_to_white(SUITABLE_CELL) > 1.0
     for name, fill in (
         ("голубая", SUITABLE_CELL),
         ("розовая", UNSUITABLE_CELL),
+        ("жёлтая", SNOW_BLOCKED_CELL),
         ("голубая выходного", WEEKEND_SUITABLE_CELL),
         ("розовая выходного", WEEKEND_UNSUITABLE_CELL),
+        ("жёлтая выходного", WEEKEND_SNOW_BLOCKED_CELL),
     ):
         assert delta_e(fill, INK) >= DELTA_E_MIN, f"{name} заливка спорит с числами клетки"
         worst = min(delta_e(fill, color) for color in line_colors(DISTINCT_LINES))
@@ -1325,22 +1355,24 @@ def test_forecast_part_of_the_window_is_not_shaded() -> None:
 
 
 def test_suitability_needs_both_the_ice_and_the_snow_of_the_day() -> None:
-    """Пригодность суток — лёд не тоньше порога локации и снег не глубже её отсечки (FR-25).
+    """Непригодность суток — тонкий лёд или глубокий снег, и у каждой причины свой тон (FR-25).
 
     Правило то же, которым ранжирование отсекает локацию из рейтинга (``ice_below_min``,
     ``snow_blocked``), но применённое к величинам одной клетки: клетка отвечает за свои
     сутки, а не за водоём, и снег в ней не украшение, а препятствие — по нему катание и
-    не считается. Судить не о чем, когда величин этих суток нет: ``ValueError``, а не
-    пригодность по умолчанию (P7) — клетки без данных на картинке не бывает, и молчаливая
-    заливка была бы ошибкой вёрстки, а не ответом.
+    не считается. Причины две, и клетка называет их разным цветом (ICE-104): тонкий лёд —
+    розовым, глубокий снег — жёлтым, а обе сразу — льдом. Судить не о чем, когда
+    величин этих суток нет: ``ValueError``, а не пригодность по умолчанию (P7) — клетки
+    без данных на картинке не бывает, и молчаливая заливка была бы ошибкой вёрстки, а не
+    ответом.
     """
     row = RankingRow(
         location_id="probe",
         name="Проба",
-        place=(1, 2, 3, 4, 5),
-        ice_m=(0.10, 0.04, 0.10, 0.0, None),
-        snow_m=(0.01, 0.01, 0.20, 0.01, 0.01),
-        carried=(False,) * 5,
+        place=(1, 2, 3, 4, 5, 6),
+        ice_m=(0.10, 0.04, 0.10, 0.0, None, 0.04),
+        snow_m=(0.01, 0.01, 0.20, 0.01, 0.01, 0.30),
+        carried=(False,) * 6,
         color=line_color(0),
         thresholds=RankingThresholds(min_ice_m=0.07, snow_max_m=0.05),
     )
@@ -1350,6 +1382,16 @@ def test_suitability_needs_both_the_ice_and_the_snow_of_the_day() -> None:
     assert not row.is_suitable(3)  # льда нет: кататься не по чему
     with pytest.raises(ValueError, match="величин суток 4"):
         row.is_suitable(4)
+    # Причина непригодности названа семейством тонов, и у каждой клетки она своя: тонкий лёд
+    # отдаёт розовую, снег — жёлтую, а обе причины сразу отдают лёд вперёд — по тонкому
+    # льду кататься небезопасно и не по чему, и тон клетки рассказывает про самое важное.
+    assert row.cell_block(0) is None
+    assert row.cell_block(1) == CELL_BLOCK_ICE
+    assert row.cell_block(2) == CELL_BLOCK_SNOW
+    assert row.cell_block(3) == CELL_BLOCK_ICE  # льда нет — та же причина, что у тонкого
+    assert row.cell_block(5) == CELL_BLOCK_ICE  # лёд 4 см и снег 30 см: лёд вперёд
+    with pytest.raises(ValueError, match="величин суток 4"):
+        row.cell_block(4)
 
 
 
