@@ -24,6 +24,8 @@ from icewizard.models import PRESET_MODELS, EnergyModel, StefanModel, UnknownMod
 from icewizard.snow import (
     DEFAULT_SLUSH_DENSITY_KG_M3,
     DEFAULT_SMOTHER_ICE_M,
+    DEFAULT_SOAK_CAPILLARY_M,
+    DEFAULT_SOAK_SETTLE_DENSITY_KG_M3,
     DEFAULT_STORM_FRESH_KG_M2,
     DEFAULT_STORM_WINDOW_H,
     DEFAULT_WIND_BLOW_DENSITY_KG_M3,
@@ -556,6 +558,10 @@ def test_slush_settings_are_validated() -> None:
     assert off.snow_params(off.locations[0]).slush is False
     data = _example()
     data["snow"]["slush_density_kg_m3"] = 500.0
+    # Плотность снежуры и садка осевшего низа — пара: ниже плотности снежуры низ садиться
+    # не может, поэтому за поднятой плотностью снежуры идёт и садка (иначе — ошибка).
+    _rejects(data, "soak_settle_density_kg_m3")
+    data["snow"]["soak_settle_density_kg_m3"] = 520.0
     assert _parse(data).snow_params(config.locations[0]).slush_density_kg_m3 == pytest.approx(500.0)
     # Сухой слой уплотняется до density_max и воду берёт, только пока легче её: ниже
     # этой плотности снежура была бы суше сухого снега, а с плотностью воды она — вода.
@@ -568,6 +574,55 @@ def test_slush_settings_are_validated() -> None:
     data = _example()
     data["snow"]["slush"] = "да"
     _rejects(data, "ожидался true или false")
+
+
+def test_soak_settings_are_validated() -> None:
+    """Степень смачиваемости: капиллярный подъём и садка мокрого низа (1.8.E п.9, ICE-140).
+
+    ``soak_capillary_m`` — насколько выше уровня воды снег тянет её порами, а
+    ``soak_settle_density_kg_m3`` — до какой плотности садится пропитанный низ: вместе
+    они задают, докуда слой намокнет и насколько короче станет. По умолчанию прежнее
+    поведение: капилляра нет, а садка равна плотности снежуры, поэтому пропитывание
+    толщины не меняет. Садка идёт парой с ``slush_density_kg_m3``: её ключа нет —
+    садка берётся по плотности снежуры, а названная сама ниже неё или на плотности
+    воды — ошибка (FR-05).
+    """
+    config = _parse(_example())
+    assert config.snow.soak_capillary_m == pytest.approx(DEFAULT_SOAK_CAPILLARY_M)
+    assert config.snow.soak_settle_density_kg_m3 == pytest.approx(DEFAULT_SOAK_SETTLE_DENSITY_KG_M3)
+    params = config.snow_params(config.locations[0])
+    assert params.soak_capillary_m == pytest.approx(DEFAULT_SOAK_CAPILLARY_M)
+    assert params.soak_settle_density_kg_m3 == pytest.approx(DEFAULT_SOAK_SETTLE_DENSITY_KG_M3)
+    # Настроенные числа доезжают до модели снега.
+    data = _example()
+    data["snow"]["soak_capillary_m"] = 0.03
+    data["snow"]["soak_settle_density_kg_m3"] = 600.0
+    tuned = _parse(data)
+    assert tuned.snow_params(tuned.locations[0]).soak_capillary_m == pytest.approx(0.03)
+    assert tuned.snow_params(tuned.locations[0]).soak_settle_density_kg_m3 == pytest.approx(600.0)
+    # Ключа садки нет — она не отстаёт от снежуры: поднятая плотность снежуры второго
+    # числа не требует, и слой остаётся прежним.
+    data = _example()
+    del data["snow"]["soak_settle_density_kg_m3"]
+    data["snow"]["slush_density_kg_m3"] = 520.0
+    followed = _parse(data)
+    assert followed.snow_params(followed.locations[0]).soak_settle_density_kg_m3 == pytest.approx(
+        520.0
+    )
+    # Капилляр — толщина: минус и больше метра не настройка, а опечатка (P7).
+    for capillary in (-0.01, 1.5):
+        data = _example()
+        data["snow"]["soak_capillary_m"] = capillary
+        _rejects(data, "soak_capillary_m")
+    data = _example()
+    data["snow"]["soak_capillary_m"] = "много"
+    _rejects(data, "ожидалось число")
+    # Садка ниже плотности снежуры или на плотности воды — уже не снег со водой, а вода
+    # со снегом: низ «садиться» ниже снежуры не может, а на воде снега не остаётся.
+    for density in (400.0, RHO_W_KG_M3):
+        data = _example()
+        data["snow"]["soak_settle_density_kg_m3"] = density
+        _rejects(data, "soak_settle_density_kg_m3")
 
 
 def test_storm_smothering_settings_are_validated() -> None:

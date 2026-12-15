@@ -60,6 +60,8 @@ from .snow import (
     DEFAULT_RAIN_SNOW_THRESHOLD_C,
     DEFAULT_SLUSH_DENSITY_KG_M3,
     DEFAULT_SMOTHER_ICE_M,
+    DEFAULT_SOAK_CAPILLARY_M,
+    DEFAULT_SOAK_SETTLE_DENSITY_KG_M3,
     DEFAULT_STORM_FRESH_KG_M2,
     DEFAULT_STORM_WINDOW_H,
     DEFAULT_WIND_BLOW_DENSITY_KG_M3,
@@ -491,6 +493,8 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "observed_density_kg_m3",
         "slush",
         "slush_density_kg_m3",
+        "soak_capillary_m",
+        "soak_settle_density_kg_m3",
         "rain_snow_threshold_c",
         "max_depth_m",
         "storm_fresh_kg_m2",
@@ -524,6 +528,21 @@ class SnowConfig:
 
     slush_density_kg_m3: float = DEFAULT_SLUSH_DENSITY_KG_M3
     """Плотность пропитанного водой слоя, кг/м³ (1.8.E п.9, ``[!]`` — Q20)."""
+
+    soak_capillary_m: float = DEFAULT_SOAK_CAPILLARY_M
+    """Насколько вода поднимается выше уровня затопления, м (1.8.E п.9, ``[!]`` — Q9).
+
+    Мокрым становится низ слоя толщиной ``d + soak_capillary_m``
+    (:meth:`~icewizard.snow.SnowCover.soak_depth_m`).
+    """
+
+    soak_settle_density_kg_m3: float = DEFAULT_SOAK_SETTLE_DENSITY_KG_M3
+    """Плотность, до которой садится пропитанный водой низ слоя, кг/м³ (1.8.E п.9).
+
+    ``[!]`` Ключа в конфиге нет — садка равна плотности снежуры (``slush_density_kg_m3``),
+    то есть прежнее поведение: пропитывание толщины не меняет. Явно названное число
+    должно быть не меньше плотности снежуры и меньше плотности воды.
+    """
 
     rain_snow_threshold_c: float = DEFAULT_RAIN_SNOW_THRESHOLD_C
     max_depth_m: float = DEFAULT_MAX_DEPTH_M
@@ -566,6 +585,8 @@ class SnowConfig:
             observed_density_kg_m3=self.observed_density_kg_m3,
             slush=self.slush,
             slush_density_kg_m3=self.slush_density_kg_m3,
+            soak_capillary_m=self.soak_capillary_m,
+            soak_settle_density_kg_m3=self.soak_settle_density_kg_m3,
             rain_snow_threshold_c=self.rain_snow_threshold_c,
             max_depth_m=self.max_depth_m,
             storm_fresh_kg_m2=self.storm_fresh_kg_m2,
@@ -626,6 +647,27 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
             f" {density_max:g} кг/м³ и воду берёт, только пока легче её, а с плотностью"
             f" воды вода в порах уже не «в снегу», а вместо него (1.8.E п.9)",
         )
+    if "soak_settle_density_kg_m3" in section:
+        soak_settle_density = _number_field(
+            section,
+            "soak_settle_density_kg_m3",
+            where,
+            DEFAULT_SOAK_SETTLE_DENSITY_KG_M3,
+            exclusive_min=0.0,
+        )
+    else:
+        # Ключа нет — пропитанный низ не садится: садка равна плотности снежуры. Так
+        # поднятая плотность снежуры второго числа не требует, и прежнее поведение
+        # остаётся прежним (1.8.E п.9).
+        soak_settle_density = slush_density
+    if not slush_density <= soak_settle_density < RHO_W_KG_M3:
+        _fail(
+            f"{where}.soak_settle_density_kg_m3",
+            f"плотность осевшего пропитанного низа ({soak_settle_density:g} кг/м³) должна быть"
+            f" в диапазоне [{slush_density:g}, {RHO_W_KG_M3:g}) кг/м³: ниже плотности снежуры"
+            f" низ «садиться» не может, а плотность воды — предел, при котором в порах уже не"
+            f" снег со водой, а вода со снегом (1.8.E п.9)",
+        )
     wind_blow_density = _number_field(
         section,
         "wind_blow_density_kg_m3",
@@ -650,6 +692,15 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
         observed_density_kg_m3=observed_density,
         slush=_bool_field(section, "slush", where, True),
         slush_density_kg_m3=slush_density,
+        soak_capillary_m=_number_field(
+            section,
+            "soak_capillary_m",
+            where,
+            DEFAULT_SOAK_CAPILLARY_M,
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        soak_settle_density_kg_m3=soak_settle_density,
         rain_snow_threshold_c=_number_field(
             section,
             "rain_snow_threshold_c",

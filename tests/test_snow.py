@@ -21,6 +21,8 @@ from icewizard.snow import (
     DEFAULT_OBSERVED_DENSITY_KG_M3,
     DEFAULT_SLUSH_DENSITY_KG_M3,
     DEFAULT_SMOTHER_ICE_M,
+    DEFAULT_SOAK_CAPILLARY_M,
+    DEFAULT_SOAK_SETTLE_DENSITY_KG_M3,
     DEFAULT_STORM_FRESH_KG_M2,
     DEFAULT_WIND_BLOW_DENSITY_KG_M3,
     DEFAULT_WIND_BLOW_RATE_PER_MS,
@@ -392,6 +394,85 @@ def test_flood_soaks_only_the_lower_part_of_the_layer() -> None:
     in_water = cover.soaked(column, 0.0)
     assert in_water.m_water_kg_m2 == pytest.approx(cover.saturation_water_kg_m2(column))
     assert cover.soaked_h_m(in_water) == pytest.approx(cover.h_snow_m(in_water))
+
+
+def test_capillary_wets_the_bottom_deeper_than_the_flood_level() -> None:
+    """Капилляр тянет воду выше её уровня: мокр низ толщиной ``d + h_cap`` (1.8.E п.9).
+
+    Вода встаёт над льдом на высоту осадки ``d``, но порами дело не кончается: выше
+    уровня снег подсасывает её ещё на ``soak_capillary_m`` — тем сильнее, чем мельче
+    поры (``h ≈ 2σ/(ρ_w·g·r)``, для снега это сантиметры). Пропитан поэтому не низ
+    толщиной ``d``, а низ толщиной ``min(h_dry, d + h_cap)``
+    (:meth:`SnowCover.soak_depth_m`): воды в порах ровно ``(ρ_slush − ρ_snow)·(d + h_cap)``,
+    и с ней в лёд уходит снег всей этой части (п.9). Ноль — прежнее поведение: вода
+    занимает поры только до своего уровня.
+    """
+    cover = SnowCover()
+    age_s = cover.age_for_density(DEFAULT_OBSERVED_DENSITY_KG_M3)
+    column = SnowColumn(m_snow_kg_m2=0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3, age_s=age_s)
+    h_ice_m = 0.10
+    depth_m = cover.flood_depth_m(column, h_ice_m)
+    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
+    assert SnowParams().soak_capillary_m == DEFAULT_SOAK_CAPILLARY_M == 0.0  # прежнее
+    dry = cover.soaked(column, h_ice_m)
+    cap_m = 0.02
+    capillary = SnowCover(SnowParams(soak_capillary_m=cap_m))
+    soaked = capillary.soaked(column, h_ice_m)
+    # Уровень воды тот же: его задают масса снега и лёд, а не поры.
+    assert capillary.flood_depth_m(soaked, h_ice_m) == pytest.approx(depth_m)
+    assert dry.m_water_kg_m2 == pytest.approx(pore_kg_m3 * depth_m)
+    assert capillary.soak_depth_m(soaked, h_ice_m) == pytest.approx(depth_m + cap_m)
+    assert soaked.m_water_kg_m2 == pytest.approx(pore_kg_m3 * (depth_m + cap_m))
+    assert soaked.m_water_kg_m2 > dry.m_water_kg_m2  # воды пришло больше
+    # Мокрого низа стало больше, и снега в нём — потому и в лёд уходит больше (п.9).
+    assert capillary.soaked_h_m(soaked) == pytest.approx(depth_m + cap_m)  # садка = снежуре
+    assert capillary.soaked_h_m(soaked) > cover.soaked_h_m(dry)
+    assert capillary.soaked_snow_kg_m2(soaked) > cover.soaked_snow_kg_m2(dry)
+    assert capillary.soaked_h_m(soaked) < capillary.h_snow_m(soaked)  # сухой верх остался
+    # Выше кромки слоя капилляр не тянет: больше слоя не намокнуть — только целиком.
+    deep = SnowCover(SnowParams(soak_capillary_m=1.0))
+    whole = deep.soaked(column, h_ice_m)
+    assert deep.soak_depth_m(whole, h_ice_m) == pytest.approx(deep.h_snow_m(column))
+    assert whole.m_water_kg_m2 == pytest.approx(cover.saturation_water_kg_m2(column))
+    assert deep.soaked_h_m(whole) == pytest.approx(deep.h_snow_m(whole))
+
+
+def test_soaked_bottom_settles_and_the_layer_loses_thickness() -> None:
+    """Пропитанный низ садится: воды столько же, а слой короче (1.8.E п.9).
+
+    Намокший снег уминается водой: чем плотнее садится низ (``soak_settle_density_kg_m3``),
+    тем меньше места занимают те же снег и вода — ``t = (снег + вода низа)/ρ_set``
+    (:meth:`SnowCover.soaked_h_m`) вместо ``t_wet`` до осадки. Толщину слой теряет, а
+    массу — нет: книга массы та же, ``h = (h_dry − t_wet) + t``. Садка, равная плотности
+    снежуры, — прежнее поведение: низ занимает тот же объём, и пропитывание толщины не
+    меняет.
+    """
+    settled_kg_m3 = 600.0
+    assert DEFAULT_SOAK_SETTLE_DENSITY_KG_M3 == DEFAULT_SLUSH_DENSITY_KG_M3  # прежнее число
+    fresh = SnowCover()
+    settled = SnowCover(SnowParams(soak_settle_density_kg_m3=settled_kg_m3))
+    column = SnowColumn(m_snow_kg_m2=15.0, age_s=0.0)  # свежий снег 100 кг/м³ → 15 см
+    h_ice_m = 0.04
+    dry = fresh.soaked(column, h_ice_m)
+    wet = settled.soaked(column, h_ice_m)
+    assert wet.m_water_kg_m2 == pytest.approx(dry.m_water_kg_m2)  # воды столько же
+    assert wet.m_snow_kg_m2 == pytest.approx(dry.m_snow_kg_m2)  # и снега
+    assert fresh.soaked_snow_kg_m2(dry) == pytest.approx(settled.soaked_snow_kg_m2(wet))
+    assert settled.h_snow_m(wet) < fresh.h_snow_m(dry)  # а слой короче
+    # Сел ровно мокрый низ: сухой верх над ним записан прежней упаковкой, фронт тот же.
+    dry_wet_h = fresh.soaked_h_m(dry)
+    wet_h = settled.soaked_h_m(wet)
+    assert dry_wet_h == pytest.approx(fresh.soak_depth_m(dry, h_ice_m))
+    assert settled.soak_depth_m(wet, h_ice_m) == pytest.approx(dry_wet_h)
+    assert wet_h == pytest.approx(dry_wet_h * DEFAULT_SLUSH_DENSITY_KG_M3 / settled_kg_m3)
+    assert fresh.h_snow_m(dry) - settled.h_snow_m(wet) == pytest.approx(dry_wet_h - wet_h)
+    # Тепло идёт и через севший низ: путь короче, а кубометр его проводит лучше — R падает.
+    assert settled.r_snow_m2k_w(wet) < fresh.r_snow_m2k_w(dry)
+    # В лёд уходит вода пор вместе со своим снегом: воды столько же — и льда столько же.
+    half_kg_m2 = wet.m_water_kg_m2 / 2.0
+    assert settled.freeze(wet, half_kg_m2 / RHO_ICE_KG_M3).dh_ice_m == pytest.approx(
+        fresh.freeze(dry, half_kg_m2 / RHO_ICE_KG_M3).dh_ice_m
+    )
 
 
 def test_column_from_water_measurement_comes_soaked() -> None:
