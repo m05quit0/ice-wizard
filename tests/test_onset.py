@@ -480,6 +480,60 @@ def test_measurement_returns_the_water_column_to_zero() -> None:
     assert series.end_state.h_ice_m > series.points[1].h_ice_m
 
 
+def test_air_above_zero_does_not_warm_the_water_under_the_ice() -> None:
+    """Оттепель на воздухе не греет воду под стоящим льдом (1.8.B, ICE-139).
+
+    Лёд стоит между водой и воздухом: до воды воздух не доходит, и поверхность, которой
+    она отдаёт теплоту, не теплее нуля. Поэтому столб подо льдом считает по ``min(T_air,
+    0)``: оттепель его не греет, а мороз остужает ровно как прежде. По открытой воде
+    (``WaterColumn.step``) та же оттепель воду греет — там между ними ничего не стоит.
+    """
+    under_ice = WaterColumn(depth_m=2.0)
+    open_water = WaterColumn(depth_m=2.0)
+    assert under_ice.step_under_ice(0.0, 3.0) == pytest.approx(0.0)  # +3 °C, а вода у нуля
+    assert open_water.step(0.0, 3.0) > 0.0  # по открытой воде теплота берётся
+    # Мороз лёд не задерживает: подо льдом он остужает столб так же, как по воде.
+    assert under_ice.step_under_ice(0.5, -10.0) == pytest.approx(open_water.step(0.5, -10.0))
+    # Отданная льду теплота вычитается и подо льдом: столб остывает и от неё.
+    assert under_ice.step_under_ice(0.4, 2.0, sink_j_m2=1.0e6) < 0.4
+
+
+def test_thaw_does_not_drown_the_ice_with_heat_the_water_never_got() -> None:
+    """Стоящий лёд оттепель не топит: теплоты, которой его съесть, у воды нет (1.8.E п.9).
+
+    Снегопад идёт (5.5 кг/м² за сутки — выше ``storm_fresh_kg_m2``), лёд тоньше
+    ``smother_ice_m``, слой лёд утопил — три условия затопления выполнены. Четвёртого
+    нет: вода под стоящим льдом у нуля, и взяться теплоте у неё неоткуда (ICE-139) —
+    воздух до неё не доходит. Раньше столб грелся воздухом оттепели, и одной своей
+    теплоты ему хватало, чтобы съесть лёд целиком: сутки выходили «льда нет, снежура в
+    воде» при +0.5 °C у воздуха, чего и в природе не бывает (лёд не толще сантиметров
+    не растворяется от оттепели за час). Со льдом на месте слой остаётся на нём:
+    снежура на льду, а не в воде.
+    """
+    forcing = [Forcing(temp_c=0.5, snowfall_kg_m2=5.5 / 24) for _ in range(24)]
+    with_ice = integrate(
+        forcing,
+        model="energy",
+        init_state=IceState(h_ice_m=0.045),
+        snow=SnowParams(),
+        water=WaterColumn(depth_m=5.0, temp_start_c=0.0),
+    )
+    assert with_ice.smothered_hours == 0
+    assert with_ice.h_ice_m > 0.0  # лёд на месте
+    assert with_ice.points[-1].slush is True  # слой пропитан — снежура
+    assert with_ice.water_temp_c == pytest.approx(0.0)  # воды оттепель не коснулась
+    # Толстому льду то же самое и до ICE-139 не грозило: он выше порога затопления.
+    thicker = integrate(
+        forcing,
+        model="energy",
+        init_state=IceState(h_ice_m=0.12),
+        snow=SnowParams(),
+        water=WaterColumn(depth_m=5.0, temp_start_c=0.0),
+    )
+    assert thicker.smothered_hours == 0
+    assert thicker.h_ice_m > 0.0
+
+
 def test_water_warming_switch_opens_the_growth_gate() -> None:
     """``onset.water_warming: false``: лёд слушается одного мороза, вода его не держит (ICE-112).
 
