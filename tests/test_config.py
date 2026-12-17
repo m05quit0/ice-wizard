@@ -692,10 +692,10 @@ def test_wind_blow_settings_are_validated() -> None:
 
 
 def test_observed_snow_density_is_validated() -> None:
-    """Плотность наблюдённого слоя снега: умолчание — справочные 300 кг/м³ (1.6, 1.8.E)."""
+    """Плотность наблюдённого слоя снега: умолчание — свежий снег, 100 кг/м³ (1.6, 1.8.E)."""
     config = _parse(_example())
-    assert config.snow.observed_density_kg_m3 == pytest.approx(300.0)
-    assert config.snow_params(config.locations[0]).observed_density_kg_m3 == pytest.approx(300.0)
+    assert config.snow.observed_density_kg_m3 == pytest.approx(100.0)
+    assert config.snow_params(config.locations[0]).observed_density_kg_m3 == pytest.approx(100.0)
     data = _example()
     data["snow"]["observed_density_kg_m3"] = 250.0
     assert _parse(data).snow.observed_density_kg_m3 == pytest.approx(250.0)
@@ -869,11 +869,13 @@ def test_snow_params_from_config() -> None:
     """``snow_params()`` отдаёт параметры раздела ``snow`` для модуля снега (1.8.E)."""
     data = _example()
     data["snow"]["density_new_kg_m3"] = 120.0
+    data["snow"]["observed_density_kg_m3"] = 250.0
     data["snow"]["max_depth_m"] = 0.04
     config = _parse(data)
     params = config.snow_params(config.locations[0])
     assert params.enabled is True
     assert params.density_new_kg_m3 == pytest.approx(120.0)
+    assert params.observed_density_kg_m3 == pytest.approx(250.0)
     assert params.density_max_kg_m3 == pytest.approx(400.0)
     assert params.compaction_tau_h == pytest.approx(120.0)
     assert params.rain_snow_threshold_c == pytest.approx(0.5)

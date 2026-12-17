@@ -1123,14 +1123,17 @@ def test_console_report_has_header_table_and_footer() -> None:
     assert row.endswith(status_label(entry))
     assert f"{cm_value(start)} см" in row  # «Лёд сегодня» — последний час архива (FR-27)
     assert f"{cm_text(entry.h_snow_m)}" in row
-    # Столбцы суток несут толщину на их конец, а цель — полдень: величины цели в
-    # строке нет, и это не пропуск в таблице, а её правило (FR-24, FR-27). Число,
-    # по которому расставлены места, называет карточка `md` (там же момент).
+    # Столбцы суток несут толщину на их полдень, и цель — полдень целевых суток:
+    # столбец целевых суток и есть число, по которому расставлены места (FR-24, FR-27).
+    # От «Льда сегодня» (последний час архива) величина цели отличается.
     assert cm_value(entry.h_ice_m) != cm_value(start)
-    assert cm_value(entry.h_ice_m) not in row
+    assert entry.target_day in days
     for day in days:
         value = entry.ice_on(day)
         assert value is not None and cm_value(value) in row
+    target_value = entry.ice_on(entry.target_day)
+    assert target_value is not None
+    assert cm_value(entry.h_ice_m) == cm_value(target_value)
 
     assert "ИСКЛЮЧЕНЫ:" not in text
     assert "НЕТ ДАННЫХ:" not in text
@@ -1248,8 +1251,8 @@ def test_markdown_card_carries_coordinates_depth_and_the_target_moment() -> None
     этом не сами по себе: рядом с ними стоят ссылки на Яндекс.Карты и OpenStreetMap
     (FR-02) — по ним место и проверяют глазами, а видно это только в готовом ``md``.
     Момент цели и толщина в нём вернулись в карточку (ICE-106 их убирал, и они были
-    задвоены разбивкой): цель — полдень, а разбивка по суткам показывает конец суток,
-    поэтому её величина там больше не читается (FR-24, P1).
+    задвоены разбивкой): карточка называет **момент** цели, а разбивка — сутки полднем
+    (FR-24, P1).
     """
     report = _single()
     item = report.locations[0]
@@ -1262,9 +1265,11 @@ def test_markdown_card_carries_coordinates_depth_and_the_target_moment() -> None
     assert f"- **Глубина:** {DEPTH_M:g} м" in text
     assert f"- **Целевой момент:** {item.target_text}" in text
     assert f"- **Лёд в целевом моменте:** {cm_text(entry.h_ice_m)}" in text
-    # Сутки в разбивке — свои, и величина цели с их концом не совпадает.
+    # Сутки в разбивке представлены полднем, и цель — тоже полдень целевых суток:
+    # столбец целевых суток и есть величина цели. Карточка её всё равно называет —
+    # она зовёт момент цели, а не сутки разбивки (FR-24).
     day = next(row for row in item.daily if row.day == entry.target_day)
-    assert cm_text(day.h_ice_m) != cm_text(entry.h_ice_m)
+    assert cm_text(day.h_ice_m) == cm_text(entry.h_ice_m)
 
 
 def test_map_links_keep_the_order_of_each_service() -> None:
@@ -1503,9 +1508,9 @@ def test_json_carries_structure_and_nulls() -> None:
     assert days["2025-01-05"]["cloud_fraction"] == pytest.approx(0.5)
     # Сутки цели — сутки её полудня (04.01 по МСК), а не крайние сутки окна: окно
     # кончается позже цели, и сутки за ней целевыми не становятся (FR-24, P1). Толщина
-    # суток в разбивке — их конец, поэтому с величиной полудня она не совпадает.
+    # суток в разбивке — тоже полдень, поэтому столбец целевых суток и есть цель.
     assert item.entry.target_day == date(2025, 1, 4)
-    assert days["2025-01-04"]["h_ice_m"] != pytest.approx(item.entry.h_ice_m)
+    assert days["2025-01-04"]["h_ice_m"] == pytest.approx(item.entry.h_ice_m)
 
     assert blank["rank"] is None and blank["is_ranked"] is False
     assert blank["status"] == "EXCLUDED"

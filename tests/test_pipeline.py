@@ -916,7 +916,8 @@ def test_auto_start_counts_the_days_before_onset() -> None:
     ледостава тепло (+3 °C), поэтому лёд в тех сутках нулевой, а в мороз он идёт за
     водой (ICE-112): «деревенская» стратегия ``air_temp_negative`` называет дату по
     одному морозу и воду не спрашивает, а лёд её слушается — столб 1.8.B доходит до
-    нуля 05.11, с того часа рост и начинается.
+    нуля 05.11, рост начинается с того часа. Сутки читаются полднем, поэтому в полдень
+    05.11 льда ещё нет, а с полудня 06.11 он виден.
     """
     data = _data()
     data["locations"][0]["initial_state"] = "auto"
@@ -950,7 +951,10 @@ def test_auto_start_counts_the_days_before_onset() -> None:
     # дошла до нуля позже — и с её часа лёд пошёл.
     assert "ледостав 2024-11-04" in run.initial_note
     assert days[date(2024, 11, 4)].h_ice_m == pytest.approx(0.0)
-    assert days[date(2024, 11, 5)].h_ice_m > 0.0
+    # Сутки читаются полднем: вода доходит до нуля 05.11 днём, и в полдень 05.11 льда
+    # ещё нет — рост виден с полудня 06.11.
+    assert days[date(2024, 11, 5)].h_ice_m == pytest.approx(0.0)
+    assert days[date(2024, 11, 6)].h_ice_m > 0.0
     # Снизу лёд в этих данных не теряет: как только он встал, столб уже у нуля (1.8.D).
     assert run.states.ice_melted_in_water_m == pytest.approx(0.0)
 
@@ -1338,8 +1342,8 @@ def test_observation_without_thickness_keeps_start_and_seeds_snow() -> None:
     assert "замер 2024-12-20 00:00 MSK: снег 3.0 см, толщина льда не измерена" in run.initial_note
     assert "авто: поиск ледостава" in run.initial_note
     assert "снег наблюдения" not in run.initial_note  # слой встал на свой час — молча
-    # Масса 0.03 м × 300 кг/м³ (наблюдённая плотность, 1.8.E п.3).
-    assert run.states.m_snow_kg_m2 == pytest.approx(9.0)
+    # Масса 0.03 м × 100 кг/м³ (плотность свежего снега — умолчание наблюдения, 1.6).
+    assert run.states.m_snow_kg_m2 == pytest.approx(3.0)
     assert run.states.h_snow_m < 0.03
     assert run.entry.h_ice_m > 0.0
     assert run.start_estimated is True  # лёд оценён авто-стартом, а не измерен
@@ -1363,7 +1367,8 @@ def test_observation_without_thickness_keeps_configured_start() -> None:
     assert run.state_start == datetime(2024, 12, 1, tzinfo=UTC)
     assert "замер 2024-12-20 00:00 MSK: снег 5.0 см, толщина льда не измерена" in run.initial_note
     assert "начальное состояние из конфига: лёд 8.0 см" in run.initial_note
-    assert run.states.m_snow_kg_m2 == pytest.approx(15.0)
+    # 0.05 м × 100 кг/м³ — слой лёгкий, но масса та же, что в наблюдении (1.6).
+    assert run.states.m_snow_kg_m2 == pytest.approx(5.0)
     assert run.start_estimated is False  # лёд из конфига, как и без наблюдения
 
 

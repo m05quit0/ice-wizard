@@ -22,4 +22,4 @@ __all__ = ["__version__"]
 #: (:func:`icewizard.report.markdown.render_markdown`). Версия схемы конфигурации
 #: (:data:`icewizard.config.CONFIG_VERSION`) — другое число и другой предмет: она называет
 #: формат файла, а не сборку. Схема ведения — `README.md`, «Разработка».
-__version__ = "5"
+__version__ = "6"

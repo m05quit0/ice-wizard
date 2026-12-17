@@ -55,6 +55,7 @@ from .state import StatePoint, StateSeries
 from .units import SECONDS_PER_HOUR, atdd_k_s, k_s_to_c_day, m_to_cm, m_to_mm
 
 __all__ = [
+    "DAILY_NOON_HOUR",
     "DEFAULT_COMFORTABLE_ICE_M",
     "DEFAULT_MIN_COVERAGE",
     "DEFAULT_MIN_ICE_M",
@@ -77,6 +78,8 @@ __all__ = [
     "RankingParams",
     "RankingStatus",
     "RankingThresholds",
+    "daily_representative_index",
+    "hours_by_day",
     "local_zone",
     "rank_locations",
     "sort_key",
@@ -88,6 +91,12 @@ __all__ = [
 #: Час цели по часам локации (FR-24): полдень — время, к которому владелец
 #: выезжает на лёд, поэтому отчёт и отвечает на вопрос «каким лёд будет к полудню».
 TARGET_NOON_HOUR = 12
+
+#: Час, которым представлены сутки отчёта по часам локации (FR-27): полдень — тот же
+#: час, к которому владелец выезжает на лёд. Величину суток в разбивке, столбцах ``+N``
+#: и на графике несёт он, а не последний час: поздний вечер воспринимается владельцем
+#: как следующие сутки, а катание идёт днём.
+DAILY_NOON_HOUR = TARGET_NOON_HOUR
 
 #: Длина ночи по часам локации (FR-24), ч. Отчёт, собранный ночью (до этого часа),
 #: целится в **сегодняшний** полдень: поехать ещё успевают сегодня. Собранный днём
@@ -188,6 +197,47 @@ def local_zone(name: str | None) -> tzinfo:
         return timezone.utc
 
 
+# --- Сутки отчёта: разбивка по часам и полдень как представитель ---------------
+
+
+def hours_by_day(hours: Sequence[HourlyPoint], *, timezone: str = "UTC") -> dict[date, list[int]]:
+    """Индексы часов ряда по суткам пояса локации: сутки календарные (FR-32, ICE-90).
+
+    Общий разбор и для суточной разбивки отчёта, и для столбцов ``+N``
+    ранжирования: ряды обязаны считаться по одним суткам, иначе шкала суток
+    разъедется (:func:`icewizard.report.model._check_daily_scale`). Часы идут по
+    возрастанию времени, поэтому индексы суток тоже.
+    """
+    zone = local_zone(timezone)
+    by_day: dict[date, list[int]] = {}
+    for index, hour in enumerate(hours):
+        by_day.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
+    return by_day
+
+
+def daily_representative_index(
+    hours: Sequence[HourlyPoint], indexes: Sequence[int], *, timezone: str = "UTC"
+) -> int:
+    """Индекс часа, которым представлены сутки: полдень по часам локации (FR-27).
+
+    Владелец выезжает на лёд днём, а поздний вечер воспринимает как следующие
+    сутки, поэтому величину суток несёт полдень (:data:`DAILY_NOON_HOUR`), а не
+    последний час. Берётся последний час суток не позже полудня; если сутки
+    целиком после полудня (крайние сутки окна бывают неполными), берётся первый
+    час суток — ближайший к полудню. Правило одно на разбивку отчёта и столбцы
+    ``+N``: разойдись они — :func:`icewizard.report.model._check_daily_scale` упал
+    бы, а глазами расхождение заметить нельзя.
+    """
+    zone = local_zone(timezone)
+    chosen = indexes[0]
+    for index in indexes:
+        if hours[index].time_utc.astimezone(zone).hour <= DAILY_NOON_HOUR:
+            chosen = index
+        else:
+            break
+    return chosen
+
+
 # --- Параметры, пороги и вход ранжирования ------------------------------------
 
 
@@ -273,7 +323,7 @@ class RankingInput:
     """Пояс локации (``locations[].timezone``): в нём считаются сутки разбивки.
 
     Сутки — календарные в поясе водоёма, а не UTC: в поясе владельца сутки
-    кончаются в его полночь, и «лёд на конец суток» — это про неё (FR-24…FR-27).
+    кончаются в его полночь, а величину суток несёт их полдень (FR-24…FR-27).
     """
 
     def __post_init__(self) -> None:
@@ -306,11 +356,12 @@ class RankingEntry:
     """Момент целевого часа, UTC; ``None`` — данных нет и момента тоже."""
 
     h_ice_daily_m: tuple[tuple[date, float], ...] = ()
-    """Толщина льда на конец каждых суток целевого окна (FR-27: «по суткам прогноза»).
+    """Толщина льда на полдень каждых суток целевого окна (FR-27: «по суткам прогноза»).
 
     Сутки — календарные в поясе локации (:attr:`timezone`), а не UTC: ровно те же,
     что в суточной разбивке отчёта и на графике, поэтому столбцы ``+N`` и сутки
-    отчёта не разъезжаются даже у водоёма с поясом, отличным от UTC. Суток без
+    отчёта не разъезжаются даже у водоёма с поясом, отличным от UTC. Величину
+    суток несёт полдень (``DAILY_NOON_HOUR``), а не последний час. Суток без
     единого часа с температурой здесь нет (ICE-90): расчёт по ним не шёл, и
     величина суток была бы перенесённой с прошлых суток.
     """
@@ -400,7 +451,7 @@ class RankingEntry:
         return m_to_mm(self.h_ice_m)
 
     def ice_on(self, day: date) -> float | None:
-        """Толщина льда на конец суток ``day`` в поясе локации; ``None`` — таких суток нет."""
+        """Толщина льда на полдень суток ``day`` в поясе локации; ``None`` — таких суток нет."""
         for item, value in self.h_ice_daily_m:
             if item == day:
                 return value
@@ -613,28 +664,31 @@ def _daily_ice(
     *,
     timezone: str = "UTC",
 ) -> tuple[tuple[date, float], ...]:
-    """Толщина льда на конец каждых суток целевого окна (FR-27, колонки «+1 … +7»).
+    """Толщина льда на полдень каждых суток целевого окна (FR-27, колонки «+1 … +7»).
 
     Сутки — календарные в поясе локации (``timezone``), как и вся суточная
     разбивка отчёта: столбцы таблицы, сутки ``md``/``csv``/``json`` и график
-    обязаны говорить про одни и те же сутки. Часы идут по возрастанию времени,
-    поэтому последнее значение суток и есть итог суток. Часов без данных в списке
-    нет вовсе: у пропуска берётся соседний час, а не выдуманный ноль (P7). Суток,
-    в которых не нашлось ни одного часа с температурой, в списке тоже нет
-    (ICE-90): расчёт по ним не шёл, величина суток была бы перенесённой, и отчёт
-    показывал бы сутки прогноза, которых в ряду не было. Правило то же, что у
-    разбивки отчёта (:func:`icewizard.report.model._daily_breakdown`), поэтому
-    сутки ``+N`` и сутки отчёта не разъезжаются (``_check_daily_scale``).
+    обязаны говорить про одни и те же сутки. Величину суток несёт полдень
+    (:func:`daily_representative_index`), а не последний час: поздний вечер
+    воспринимается как следующие сутки. Часов без данных в списке нет вовсе: у
+    пропуска берётся соседний час, а не выдуманный ноль (P7). Суток, в которых не
+    нашлось ни одного часа с температурой, в списке тоже нет (ICE-90): расчёт по
+    ним не шёл, величина суток была бы перенесённой, и отчёт показывал бы сутки
+    прогноза, которых в ряду не было. Правило суток то же, что у разбивки отчёта
+    (:func:`icewizard.report.model._daily_breakdown`), поэтому сутки ``+N`` и сутки
+    отчёта не разъезжаются (``_check_daily_scale``).
     """
-    zone = local_zone(timezone)
+    by_day = hours_by_day(hours, timezone=timezone)
     daily: dict[date, float] = {}
-    computed: set[date] = set()
-    for index in range(start, len(points)):
-        day = hours[index].time_utc.astimezone(zone).date()
-        daily[day] = points[index].h_ice_m
-        if hours[index].has_temp:
-            computed.add(day)
-    return tuple((day, value) for day, value in daily.items() if day in computed)
+    for day in sorted(by_day):
+        indexes = by_day[day]
+        if indexes[-1] < start:
+            continue  # сутки целиком до окна: их в столбцах нет
+        if not any(hours[index].has_temp for index in indexes):
+            continue  # суток без единого часа расчёта нет (ICE-90)
+        chosen = daily_representative_index(hours, indexes, timezone=timezone)
+        daily[day] = points[chosen].h_ice_m
+    return tuple(daily.items())
 
 
 def _cm(value_m: float) -> str:

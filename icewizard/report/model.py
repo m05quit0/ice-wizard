@@ -37,7 +37,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ..models import PRESET_MODELS
 from ..models.base import PrecipType
 from ..providers.base import HourlySeries, combine_precip_types
-from ..ranking import Ranking, RankingEntry, RankingThresholds, local_zone
+from ..ranking import (
+    Ranking,
+    RankingEntry,
+    RankingThresholds,
+    daily_representative_index,
+    hours_by_day,
+    local_zone,
+)
 from ..state import StateSeries
 from ..units import SECONDS_PER_HOUR, atdd_k_s, k_s_to_c_day, m_to_cm
 
@@ -168,7 +175,7 @@ class DailyBreakdown:
 
     day: date
     h_ice_m: float
-    """Толщина льда на конец суток, м — то же значение, что в ``h_ice_daily_m``."""
+    """Толщина льда на полдень суток, м — то же значение, что в ``h_ice_daily_m``."""
 
     dh_m: float | None
     """Прирост за сутки, м; ``None`` — предыдущей толщины в ряду нет."""
@@ -209,7 +216,7 @@ class DailyBreakdown:
     """Сколько часов суток нашлось в ряду: меньше 24 — были пропуски (FR-10)."""
 
     slush: bool = False
-    """Слой на конец суток был снежурой — пропитан водой (1.8.E п.9).
+    """Слой на полдень суток был снежурой — пропитан водой (1.8.E п.9).
 
     Снежура — снег, утопивший лёд (или лёгший в воду, если льда нет): поры заняты
     водой, и она держит тот же объём, что занимал сухой слой, поэтому толщина слоя
@@ -229,7 +236,7 @@ class DailyBreakdown:
     """
 
     h_slush_m: float = 0.0
-    """Толщина пропитанного водой низа слоя на конец суток, м (1.8.E п.9, ICE-131).
+    """Толщина пропитанного водой низа слоя на полдень суток, м (1.8.E п.9, ICE-131).
 
     ``0.0`` — слой сухой. Низ пропитан либо на всю толщину (``h_slush_m == h_snow_m``,
     ``slush: true`` без названной толщины), либо на названную наблюдением часть
@@ -325,7 +332,7 @@ class DailyCorridor:
 
     Коридор в отчёте — толщина пресетов в целевом моменте (FR-40); на графике он
     растёт во времени, поэтому нужны границы каждых суток. ``low_m``/``high_m`` —
-    минимум и максимум пресетов на конец суток в поясе локации. Сутки — те же, что
+    минимум и максимум пресетов на полдень суток в поясе локации. Сутки — те же, что
     у разбивки отчёта (:class:`DailyBreakdown`): полоса идёт по суткам картинки, а
     не по часам ряда, поэтому она кончается там же, где дорожки (ICE-90).
     """
@@ -1108,15 +1115,6 @@ def _days_between(start: date, end: date) -> tuple[date, ...]:
     return tuple(start + timedelta(days=offset) for offset in range((end - start).days + 1))
 
 
-def _hours_by_day(series: HourlySeries, timezone: str) -> dict[date, list[int]]:
-    """Индексы часов ряда по суткам пояса локации: сутки календарные (FR-32)."""
-    zone = local_zone(timezone)
-    by_day: dict[date, list[int]] = {}
-    for index, hour in enumerate(series.points):
-        by_day.setdefault(hour.time_utc.astimezone(zone).date(), []).append(index)
-    return by_day
-
-
 def _computed_day(series: HourlySeries, indexes: Sequence[int]) -> bool:
     """Состоялся ли в сутках расчёт: нужен хоть один час с температурой (ICE-90, P7).
 
@@ -1147,8 +1145,10 @@ def _daily_breakdown(
     расчёта (лёд, снег, полоса коридора) тянулись бы на сутки дальше дорожек
     погоды. Температура, ветер и облачность суток считаются по часам, что есть в
     ряду: пропуски не подменяются нулём (P7), а ``hours < 24`` показывает, что
-    сутки неполные. Толщина и снег берутся на последний час суток — он и есть итог
-    суток, как в ``h_ice_daily_m``, — и вместе с толщиной слоя берётся признак
+    сутки неполные. Толщина и снег берутся на **полдень** суток — тот же час, к
+    которому владелец выезжает на лёд (``DAILY_NOON_HOUR``): поздний вечер
+    воспринимается как следующие сутки, поэтому величину суток несёт полдень, как в
+    ``h_ice_daily_m``, — и вместе с толщиной слоя берётся признак
     снежуры (1.8.E п.9): пропитан ли слой водой на тот же час (``slush``). Вместе с
     признаком берётся и толщина пропитанного низа (``h_slush_m``): низ пропитан либо
     на весь слой, либо на названную наблюдением часть (``slush_depth_m``, ICE-132), и
@@ -1162,17 +1162,17 @@ def _daily_breakdown(
     (:func:`combine_precip_types`): дождь рядом со снегом дают смешанные осадки
     (ICE-87), а сутки без измеренных осадков остаются ``None``, не нулём (P7).
     """
-    by_day = _hours_by_day(series, timezone)
+    by_day = hours_by_day(series.points, timezone=timezone)
     rows: list[DailyBreakdown] = []
     previous: float | None = None
     for day in sorted(by_day):
         indexes = by_day[day]
-        last = indexes[-1]
-        h_ice_m = states.points[last].h_ice_m
         if not _computed_day(series, indexes):
             # Суток без расчёта в разбивке нет: состояние на пропущенных часах не
             # меняется, поэтому прирост следующих суток остаётся приростом за сутки.
             continue
+        hour = daily_representative_index(series.points, indexes, timezone=timezone)
+        h_ice_m = states.points[hour].h_ice_m
         temps = _values(series.points[index].temp_c for index in indexes)
         winds = _values(series.points[index].wind_ms for index in indexes)
         clouds = _values(series.points[index].cloud_fraction for index in indexes)
@@ -1191,10 +1191,10 @@ def _daily_breakdown(
                 day=day,
                 h_ice_m=h_ice_m,
                 dh_m=None if previous is None else h_ice_m - previous,
-                m_snow_kg_m2=states.points[last].m_snow_kg_m2,
-                h_snow_m=states.points[last].h_snow_m,
-                slush=states.points[last].slush,
-                h_slush_m=states.points[last].h_slush_m,
+                m_snow_kg_m2=states.points[hour].m_snow_kg_m2,
+                h_snow_m=states.points[hour].h_snow_m,
+                slush=states.points[hour].slush,
+                h_slush_m=states.points[hour].h_slush_m,
                 h_snow_blown_m=blown_m,
                 temp_min_c=min(temps) if temps else None,
                 temp_avg_c=sum(temps) / len(temps) if temps else None,
@@ -1239,14 +1239,14 @@ def _daily_corridor(
                 f"ряд пресета {name} — {preset.steps} шагов, у прогона {len(series.points)}: "
                 "коридор обязан считаться по тому же ряду"
             )
-    by_day = _hours_by_day(series, timezone)
+    by_day = hours_by_day(series.points, timezone=timezone)
     rows: list[DailyCorridor] = []
     for day in sorted(by_day):
         indexes = by_day[day]
         if not _computed_day(series, indexes):
             continue  # суток без расчёта нет и у полосы: она идёт по суткам отчёта
-        last = indexes[-1]
-        values = [preset.points[last].h_ice_m for preset in preset_states.values()]
+        hour = daily_representative_index(series.points, indexes, timezone=timezone)
+        values = [preset.points[hour].h_ice_m for preset in preset_states.values()]
         rows.append(DailyCorridor(day=day, low_m=min(values), high_m=max(values)))
     return tuple(rows)
 
@@ -1359,7 +1359,7 @@ def _check_daily_scale(
             )
         if row.h_ice_m != value:
             raise ReportError(
-                f"{meta.location_id}: толщина на конец суток {day.isoformat()} — "
+                f"{meta.location_id}: толщина на полдень суток {day.isoformat()} — "
                 f"{row.h_ice_m!r} в отчёте и {value!r} в ранжировании: "
                 "шкала суток разошлась"
             )

@@ -38,6 +38,11 @@ from icewizard.units import RHO_ICE_KG_M3, RHO_W_KG_M3, SECONDS_PER_HOUR
 HOUR = SECONDS_PER_HOUR
 TAU_S = 120.0 * HOUR
 ICE_10CM = IceState(h_ice_m=0.10)
+#: Плотность плотного наблюдённого слоя для проверок затопления: 5 см такого слоя —
+#: 15 кг/м², и он топит 10 см льда (тот держит ≈ 8.3 кг/м²). Умолчание
+#: ``snow.observed_density_kg_m3`` — свежий снег (100 кг/м³): тот же 5-см слой лёгкий,
+#: и лёд его держит, поэтому сценарий затопления задаётся плотностью явно.
+SETTLED_DENSITY_KG_M3 = 300.0
 
 
 def _hour(
@@ -123,8 +128,9 @@ def test_column_from_depth_keeps_observed_thickness() -> None:
     column = cover.column_from_depth(0.05)
     assert cover.h_snow_m(column) == pytest.approx(0.05)
     assert cover.density_kg_m3(column.age_s) == pytest.approx(DEFAULT_OBSERVED_DENSITY_KG_M3)
-    # 5 см наблюдения дают ориентир 1.8.E п.4: R ≈ 0.25 м²·К/Вт, как 0.56 м льда.
-    assert cover.r_snow_m2k_w(column) == pytest.approx(0.25, rel=0.05)
+    # 5 см свежего наблюдения дают R ≈ 0.75 м²·К/Вт (k = 0.20 при 100 кг/м³): лёгкий
+    # слой изолирует сильнее уплотнённого, у которого те же 5 см дают 0.25 (1.8.E п.4).
+    assert cover.r_snow_m2k_w(column) == pytest.approx(0.75, rel=0.05)
     assert cover.column_from_depth(0.0).is_empty  # «снега на льду нет» — пустой слой
     # Плотнее наблюдённый слой — та же толщина, но больше массы и меньше изоляции.
     dense = SnowCover(SnowParams(observed_density_kg_m3=350.0)).column_from_depth(0.05)
@@ -144,9 +150,14 @@ def test_age_for_density_inverts_compaction() -> None:
         cover.age_for_density(DEFAULT_DENSITY_MAX_KG_M3)
 
 
-def _observed_seed(index: int, depth_m: float = 0.05) -> StateSeed:
+def _observed_seed(
+    index: int,
+    depth_m: float = 0.05,
+    density_kg_m3: float = DEFAULT_OBSERVED_DENSITY_KG_M3,
+) -> StateSeed:
     """Наблюдённый слой для интегратора: тот же перевод, что делает конвейер (1.6)."""
-    return StateSeed(index=index, column=SnowCover().column_from_depth(depth_m))
+    cover = SnowCover(SnowParams(observed_density_kg_m3=density_kg_m3))
+    return StateSeed(index=index, column=cover.column_from_depth(depth_m))
 
 
 def test_state_seed_replaces_layer_at_its_hour() -> None:
@@ -154,43 +165,44 @@ def test_state_seed_replaces_layer_at_its_hour() -> None:
 
     Вода встаёт над льдом лишь на высоту осадки, поэтому мокрой выходит нижняя часть
     слоя, а верх остаётся сухим снегом: пропитанный низ мороз забирает в лёд вместе с
-    его снегом (п.9).
+    его снегом (п.9). Слой здесь плотный (:data:`SETTLED_DENSITY_KG_M3`): лёгкий свежий
+    снег лёд бы удержал, и затопления не вышло.
     """
     series = integrate(
         _hours(48, -10.0, snowfall=0.0),
         model="energy",
         init_state=ICE_10CM,
         snow=SnowParams(),
-        seeds=(_observed_seed(24),),
+        seeds=(_observed_seed(24, density_kg_m3=SETTLED_DENSITY_KG_M3),),
     )
     assert all(point.m_snow_kg_m2 == pytest.approx(0.0) for point in series.points[:24])
     assert series.points[23].h_snow_m == pytest.approx(0.0)
     seeded = series.points[24]
-    # 5 см наблюдения — это 15 кг/м² (плотность замера), а 10 см льда держит над водой
-    # лишь (ρ_w − ρ_ice)·h ≈ 8.3 кг/м²: слой топит лёд, и вода встаёт в его порах снизу
+    # 5 см плотного наблюдения — это 15 кг/м², а 10 см льда держит над водой лишь
+    # (ρ_w − ρ_ice)·h ≈ 8.3 кг/м²: слой топит лёд, и вода встаёт в его порах снизу
     # на высоту осадки d ≈ 6.7 мм. Пропитан низ, а не весь слой, и в тот же час мороз
     # забирает в лёд долю воды пор вместе с её снегом — оттого снега в слое меньше
     # пятнадцати, и он уже не сухой снег, а снежура (1.8.E п.9).
     assert seeded.slush is True
     assert seeded.m_water_kg_m2 > 0.0
-    assert seeded.m_snow_kg_m2 == pytest.approx(0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3, rel=0.08)
-    assert seeded.m_snow_kg_m2 < 0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3
+    assert seeded.m_snow_kg_m2 == pytest.approx(0.05 * SETTLED_DENSITY_KG_M3, rel=0.08)
+    assert seeded.m_snow_kg_m2 < 0.05 * SETTLED_DENSITY_KG_M3
     assert seeded.h_snow_m < 0.05
     # Пропитывание толщины замера не меняет — воду держат поры, а не место снега (п.9):
     # слой тоньше 5 см ровно настолько, насколько меньше в нём осталось снега.
     assert 0.04 < seeded.h_snow_m < 0.05
     assert seeded.h_snow_m == pytest.approx(
-        seeded.m_snow_kg_m2 / DEFAULT_OBSERVED_DENSITY_KG_M3, rel=0.02
+        seeded.m_snow_kg_m2 / SETTLED_DENSITY_KG_M3, rel=0.02
     )
     # Мокрым вышел только низ: по воде в порах видно, что пропитана часть толщины
     # (d = m_water/(ρ_slush − ρ_snow), п.9), а в среднем по слою плотность выходит
     # между сухой упаковкой и снежурой — ровно то, что читает отчёт.
     moist_h_m = seeded.m_water_kg_m2 / (
-        DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
+        DEFAULT_SLUSH_DENSITY_KG_M3 - SETTLED_DENSITY_KG_M3
     )
     assert 0.0 < moist_h_m < seeded.h_snow_m
     assert (
-        DEFAULT_OBSERVED_DENSITY_KG_M3
+        SETTLED_DENSITY_KG_M3
         < (seeded.m_snow_kg_m2 + seeded.m_water_kg_m2) / seeded.h_snow_m
         < DEFAULT_SLUSH_DENSITY_KG_M3
     )
@@ -205,6 +217,32 @@ def test_state_seed_replaces_layer_at_its_hour() -> None:
     assert 0.0 < last.m_snow_kg_m2 < seeded.m_snow_kg_m2
     assert series.h_ice_m > series.points[23].h_ice_m
     assert series.max_h_snow_m == pytest.approx(seeded.h_snow_m)  # толще наблюдения слой не был
+
+
+def test_fresh_observation_stays_dry_on_thin_ice() -> None:
+    """Свежий слой наблюдения лёд держит: 5 см при 100 кг/м³ не топят 10 см (1.6, 1.8.E п.9).
+
+    10 см льда держат над водой ≈ 8.3 кг/м², а 5 см свежего снега — 5 кг/м²: затопления
+    нет, и слой остаётся сухим. Прежняя умолчательная плотность (300 кг/м³) давала те же
+    5 см как 15 кг/м², топила лёд и уводила сухой снег в снежуру — наблюдение «снежуры
+    нет» расходилось с расчётом.
+    """
+    series = integrate(
+        _hours(48, -10.0, snowfall=0.0),
+        model="energy",
+        init_state=ICE_10CM,
+        snow=SnowParams(),
+        seeds=(_observed_seed(24),),
+    )
+    seeded = series.points[24]
+    assert seeded.m_snow_kg_m2 == pytest.approx(0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3)  # 5 кг/м²
+    assert seeded.slush is False
+    assert seeded.m_water_kg_m2 == pytest.approx(0.0)
+    assert seeded.h_snow_m == pytest.approx(0.05, abs=0.002)  # толщина почти как в замере
+    # Слой сухой — значит и в лёд из него ничего не уходит: масса та же к концу ряда.
+    assert series.points[47].m_snow_kg_m2 == pytest.approx(
+        0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3
+    )
 
 
 def test_state_seed_changes_growth_from_its_hour() -> None:
@@ -242,20 +280,18 @@ def test_state_seed_without_ice_does_not_hold() -> None:
 
 
 def test_slush_holds_snow_on_open_water() -> None:
-    """Снежура: снег над открытой водой не сходит, а мёрзнет в лёд (1.8.E п.9).
+    """Снежура: свежий снег над открытой водой не сходит, а мёрзнет в лёд (1.8.E п.9).
 
     Замер «льда нет» (``ice_thickness_m: 0``) — это не пропуск, а измерение: под
     снегом открытая вода, то есть снежура (п.9). Такой слой не сходит и не копится,
-    а отдаёт рост: первой мёрзнет вода пор, унося с собой долю снега, — и за сутки от
+    а отдаёт рост: мёрзнет вода пор вместе с унесённым ею снегом, — и за сутки от
     слоя не остаётся ничего, весь он стал льдом.
 
-    Сначала лёд под снежурой тоньше голого: снег изолирует воду от мороза (п.4). К
-    концу суток мокрый слой не отстал — наоборот: домёрзшая вода пор и унесённый ею
-    снег стали **белым льдом** поверх того, что тот же мороз дал голой воде (п.9),
-    поэтому снег на воде не отнимает рост, а добавляет к толщине свой (п.9, ICE-129).
-    Энергия часа при этом тратится одинаково: пока слой мокрый, она останавливается в
-    его порах и толщиной становится там же, а вниз, на рост снизу, идёт только
-    остаток (ANALYSIS §5.5).
+    Свежий слой (умолчание, 100 кг/м³) держит много воды пор и воду изолирует
+    сильно, поэтому за сутки лёд под ним выходит **тоньше** голого: белого льда
+    прибавляется, но морозу до воды изоляция не даёт дойти. У плотного слоя, по
+    которому считались ICE-129 и ``ANALYSIS §5.5``, итог обратный —
+    :func:`test_dense_slush_adds_growth_on_open_water`.
     """
     hours = _hours(24, -10.0)
     water_only = integrate(hours, model="energy", init_state=IceState())
@@ -271,11 +307,33 @@ def test_slush_holds_snow_on_open_water() -> None:
     assert first.m_water_kg_m2 > 0.0
     assert first.m_snow_kg_m2 > 0.0
     assert first.h_ice_m > 0.0  # домёрзшая снежура — уже лёд
-    assert series.slush_hours == 8  # вода в порах держится часы 0…7
+    assert series.slush_hours == 17  # свежий слой держит больше воды пор — мёрзнет дольше
     assert series.m_snow_kg_m2 == pytest.approx(0.0)  # слой домёрз весь: не сходит и не копится
     assert series.m_water_kg_m2 == pytest.approx(0.0)
     assert series.points[5].h_ice_m < water_only.points[5].h_ice_m  # снег изолирует воду (п.4)
-    assert series.h_ice_m > water_only.h_ice_m  # но белый лёд сверх роста часа остался (п.9)
+    assert series.h_ice_m < water_only.h_ice_m  # изоляция свежего слоя перевешивает белый лёд
+
+
+def test_dense_slush_adds_growth_on_open_water() -> None:
+    """Плотный слой на открытой воде белого льда даёт больше, чем отнимает изоляция (ICE-129).
+
+    Тот же опыт, но слой плотный (:data:`SETTLED_DENSITY_KG_M3`): воды пор меньше, и
+    белого льда из неё и из снега пропитанной части хватает, чтобы к суткам обогнать
+    голую воду. По такому слою и считались ICE-129 и ``ANALYSIS §5.5``; умолчание —
+    свежий снег, и у него итог обратный (:func:`test_slush_holds_snow_on_open_water`).
+    """
+    hours = _hours(24, -10.0)
+    water_only = integrate(hours, model="energy", init_state=IceState())
+    series = integrate(
+        hours,
+        model="energy",
+        init_state=IceState(),
+        snow=SnowParams(),
+        seeds=(_observed_seed(0, density_kg_m3=SETTLED_DENSITY_KG_M3),),
+    )
+    assert series.slush_hours == 8
+    assert series.m_snow_kg_m2 == pytest.approx(0.0)
+    assert series.h_ice_m > water_only.h_ice_m
 
 
 def test_state_seed_without_snow_module_is_an_error() -> None:
@@ -362,15 +420,15 @@ def test_flood_soaks_only_the_lower_part_of_the_layer() -> None:
     на все поры, — на открытой воде (``h_ice_m`` = 0) её хватает всегда.
     """
     cover = SnowCover()
-    age_s = cover.age_for_density(DEFAULT_OBSERVED_DENSITY_KG_M3)
-    column = SnowColumn(m_snow_kg_m2=0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3, age_s=age_s)
+    age_s = cover.age_for_density(SETTLED_DENSITY_KG_M3)
+    column = SnowColumn(m_snow_kg_m2=0.05 * SETTLED_DENSITY_KG_M3, age_s=age_s)
     h_ice_m = 0.10  # 10 см держат над водой (ρ_w − ρ_ice)·h ≈ 8.3 кг/м²: пятнадцать — перебор
     assert cover.floods(column, h_ice_m) is True
     load_kg_m2 = FLOODING_LOAD_KG_M2_PER_M * h_ice_m
     depth_m = (column.m_snow_kg_m2 - load_kg_m2) / RHO_W_KG_M3
     assert cover.flood_depth_m(column, h_ice_m) == pytest.approx(depth_m)
     # Вода заняла поры нижней части: по ней и считается пропитанная толщина.
-    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
+    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - SETTLED_DENSITY_KG_M3
     wet = cover.soaked(column, h_ice_m)
     assert wet.m_water_kg_m2 == pytest.approx(pore_kg_m3 * depth_m)
     assert wet.m_water_kg_m2 < cover.saturation_water_kg_m2(wet)  # весь слой воды не взял
@@ -408,11 +466,11 @@ def test_capillary_wets_the_bottom_deeper_than_the_flood_level() -> None:
     занимает поры только до своего уровня.
     """
     cover = SnowCover()
-    age_s = cover.age_for_density(DEFAULT_OBSERVED_DENSITY_KG_M3)
-    column = SnowColumn(m_snow_kg_m2=0.05 * DEFAULT_OBSERVED_DENSITY_KG_M3, age_s=age_s)
+    age_s = cover.age_for_density(SETTLED_DENSITY_KG_M3)
+    column = SnowColumn(m_snow_kg_m2=0.05 * SETTLED_DENSITY_KG_M3, age_s=age_s)
     h_ice_m = 0.10
     depth_m = cover.flood_depth_m(column, h_ice_m)
-    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - DEFAULT_OBSERVED_DENSITY_KG_M3
+    pore_kg_m3 = DEFAULT_SLUSH_DENSITY_KG_M3 - SETTLED_DENSITY_KG_M3
     assert SnowParams().soak_capillary_m == DEFAULT_SOAK_CAPILLARY_M == 0.0  # прежнее
     dry = cover.soaked(column, h_ice_m)
     cap_m = 0.02
@@ -1067,7 +1125,7 @@ def test_wind_blow_leaves_settled_snow() -> None:
 
 def test_wind_blow_ignores_wet_snow() -> None:
     """Снежуру ветер не сносит: мокрый низ слоя «якорит» его (1.8.E п.10)."""
-    cover = SnowCover(SnowParams(wind_blow=True))
+    cover = SnowCover(SnowParams(wind_blow=True, observed_density_kg_m3=SETTLED_DENSITY_KG_M3))
     wet = cover.soaked(cover.column_from_depth(0.03), 0.10)
     assert wet.is_wet is True
     assert cover.blown_share(wet, 20.0, HOUR) == 0.0

@@ -836,7 +836,9 @@ def test_slush_is_filled_to_zero_on_both_sides() -> None:
     читается заливкой, место — знаком, а величина у обоих состояний одна, поэтому ни
     того, ни другого по одной линии не прочитать (P1, P2).
     """
-    item = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(90, 93), ice_free_hour=92)
+    # Замер «льда нет» сеется в полдень 04.01 (81-й час) и держится пропуском часов:
+    # сутки читаются полднем, и мокрый слой обязан стоять именно в нём.
+    item = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(81, 93), ice_free_hour=81)
     chart = build_chart(item)
     assert chart is not None
     snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
@@ -941,7 +943,8 @@ def test_slush_does_not_break_the_snow_line() -> None:
     столько, сколько у ряда смен «в воде — на льду»: лишний переход значил бы, что вёрстка
     дорисовала смену, которой в расчёте нет (P2), а пропавший — что часть ряда потерялась.
     """
-    item = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(90, 93), ice_free_hour=92)
+    # Как и выше: замер «льда нет» сеется в полдень 04.01 — сутки читаются полднем.
+    item = _location(hours=ARCHIVE_HOURS + 48, no_temp=range(81, 93), ice_free_hour=81)
     chart = build_chart(item)
     assert chart is not None
     snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
@@ -1376,11 +1379,12 @@ def test_tick_labels_keep_the_digits_of_their_step() -> None:
     """Подпись деления читается обратно в своё число — и у дробного шага (ICE-98, P1).
 
     Шаг шкалы бывает 2.5 см (``_nice_step`` даёт 1, 2, 2.5, 5…), и у шкалы снега он такой:
-    ряд доходит до 7.5 см, а целыми делениями такая шкала не читается — подписи «0 2 5 8»
-    разошлись бы с делениями, по которым читают величину. Знаки подпись берёт у своего
-    шага, а не у дорожки, поэтому у целых шагов подписи остаются целыми.
+    ряд с добавкой снега на 20-м часу доходит до 7.5 см, а целыми делениями такая шкала не
+    читается — подписи «0 2 5 8» разошлись бы с делениями, по которым читают величину. Знаки
+    подпись берёт у своего шага, а не у дорожки, поэтому у целых шагов подписи остаются
+    целыми.
     """
-    item = _location(hours=ARCHIVE_HOURS + 48)  # снег доходит до 7.5 см: шаг шкалы 2.5 см
+    item = _location(hours=ARCHIVE_HOURS + 48, snow_hours=range(20, 21), snowfall_kg_m2=1.5)
     chart = build_chart(item)
     assert chart is not None
     snow = _track(chart, "ТОЛЩИНА СНЕГА, СМ")
