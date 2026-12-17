@@ -13,6 +13,10 @@
    (``models.energy.k_snow_w_mk``), вместе с остальными коэффициентами цепи. У слоя,
    пропитанного водой снизу, зон две — сухой снег и снежура, — и сопротивление
    складывается по толщине (п.9): пропитывание снизу изоляцию ухудшает.
+   ``ρ_new`` — плотность свежевыпавшего снега: со ``snow.density_from_weather`` она
+   берётся по температуре часа (``ρ = 67.92 + 51.52·e^{T/2.59}``, Hedstrom & Pomeroy,
+   1998), и слой помнит, каким лёг его снег (``SnowColumn.density_new_kg_m3``, п.2), —
+   холодный снегопад даёт более лёгкий и толстый слой при той же массе.
 2. **После шага модели** — если поток направлен вниз (таяние), снег тает **первым**
    (1.8.E п.5): в талую воду уходит снег, а лёд утоньшает только остаток энергии.
    Если поток направлен вверх (мороз), первым мёрзнет **снежура** (п.9): вода в её
@@ -96,6 +100,9 @@ __all__ = [
     "DEFAULT_WIND_BLOW_RATE_PER_MS",
     "DEFAULT_WIND_BLOW_THRESHOLD_MS",
     "FLOODING_LOAD_KG_M2_PER_M",
+    "HEDSTROM_POMEROY_A_KG_M3",
+    "HEDSTROM_POMEROY_B_KG_M3",
+    "HEDSTROM_POMEROY_C_C",
     "SNOW_DENSITY_REFERENCE_KG_M3",
     "SNOW_MISMATCH_FACTOR",
     "SNOW_MISMATCH_FLOOR_M",
@@ -108,6 +115,14 @@ __all__ = [
 # --- Значения по умолчанию (раздел ``snow`` конфига, 1.6) ---------------------
 DEFAULT_DENSITY_NEW_KG_M3: float = 100.0
 """Плотность свежевыпавшего снега, кг/м³."""
+
+#: Плотность свежевыпавшего снега по температуре воздуха, ``ρ = A + B·e^{T/C}``, кг/м³.
+#: Коэффициенты Hedstrom and Pomeroy (1998) — приведены у Helfricht et al. (2018, табл. 3),
+#: T — температура воздуха часа, °C. Включаются ключом ``snow.density_from_weather``
+#: (:meth:`SnowCover.fresh_density_kg_m3`).
+HEDSTROM_POMEROY_A_KG_M3: float = 67.92
+HEDSTROM_POMEROY_B_KG_M3: float = 51.52
+HEDSTROM_POMEROY_C_C: float = 2.59
 
 DEFAULT_DENSITY_MAX_KG_M3: float = 400.0
 """Предел уплотнения: старше этого плотность не растёт, кг/м³."""
@@ -273,6 +288,18 @@ class SnowParams:
     density_new_kg_m3: float = DEFAULT_DENSITY_NEW_KG_M3
     density_max_kg_m3: float = DEFAULT_DENSITY_MAX_KG_M3
     compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
+
+    density_from_weather: bool = False
+    """Считать плотность свежевыпавшего снега по температуре часа, а не постоянной (1.8.E п.2).
+
+    Включённый (``snow.density_from_weather: true``) — свежий снег ложится тем легче,
+    чем холоднее час, в который он выпал: ``ρ = 67.92 + 51.52·e^{T/2.59}``
+    (Hedstrom and Pomeroy, 1998). Плотность помнит сам слой
+    (``SnowColumn.density_new_kg_m3``), поэтому уплотнение каждого слоя идёт от своего
+    свежего снега. Выключенный — прежняя постоянная ``density_new_kg_m3`` (P7), и это
+    умолчание: включают ключ, когда плотность снега нужна по погоде (Q9).
+    """
+
     observed_density_kg_m3: float = DEFAULT_OBSERVED_DENSITY_KG_M3
     """Плотность слоя из полевого замера — наблюдение даёт толщину, а не массу (1.6).
 
@@ -357,6 +384,17 @@ class SnowColumn:
 
     m_snow_kg_m2: float = 0.0
     age_s: float = 0.0
+    density_new_kg_m3: float | None = None
+    """Плотность, с которой лёг снег этого слоя, кг/м³ (``snow.density_from_weather``).
+
+    Слой помнит опорную плотность свежевыпавшего снега (1.8.E п.2): она — нижняя
+    граница закона уплотнения (:meth:`SnowCover.density_kg_m3`), поэтому холодный
+    снегопад даёт более лёгкий и толстый слой при той же массе. Возраст и плотность
+    связаны парой (``age_for_density``): ``None`` — у слоя памяти нет (замер,
+    начальный лёд), и плотность берётся из параметров, как прежде (P7); снежура
+    (:meth:`SnowCover.soaked`) память сохраняет — вода снег не переселяет.
+    """
+
     m_water_kg_m2: float = 0.0
     """Сколько воды держат поры слоя, кг/м² (снежура, 1.8.E п.9).
 
@@ -459,26 +497,85 @@ class SnowCover:
             raise ValueError(f"compaction_tau_h должно быть положительным, получено {tau_h}")
         return tau_h * SECONDS_PER_HOUR
 
-    def density_kg_m3(self, age_s: float) -> float:
+    def fresh_density_kg_m3(self, temp_c: float | None) -> float:
+        """Плотность свежевыпавшего снега по температуре воздуха, кг/м³ (1.8.E п.2).
+
+        ``snow.density_from_weather`` включает вычисление: свежий снег ложится тем
+        легче, чем холоднее час, в который он выпал, — ``ρ = 67.92 + 51.52·e^{T/2.59}``
+        (Hedstrom and Pomeroy, 1998, приведено у Helfricht et al., 2018, табл. 3;
+        та же зависимость — у Judson and Doesken, 2000). Тёплый снег подходит к пределу
+        уплотнения, поэтому сверху число ограничено ``density_max_kg_m3`` (выше
+        ≈ +5 °C формула даёт больше предела — там снег уже мокрый). Без ключа или без
+        температуры часа — постоянная ``density_new_kg_m3``: отсутствие погоды массу не
+        домысливает (P7).
+        """
+        fallback = self.params.density_new_kg_m3
+        if not self.params.density_from_weather or temp_c is None:
+            return fallback
+        computed = HEDSTROM_POMEROY_A_KG_M3 + HEDSTROM_POMEROY_B_KG_M3 * math.exp(
+            float(temp_c) / HEDSTROM_POMEROY_C_C
+        )
+        return min(computed, self.params.density_max_kg_m3)
+
+    def _seed_density_kg_m3(self, column: SnowColumn) -> float:
+        """Плотность, от которой считает уплотнение слой ``column``, кг/м³ (1.8.E п.2).
+
+        Слой помнит плотность, с которой лёг его снег (``SnowColumn.density_new_kg_m3``,
+        ``snow.density_from_weather``); у слоя без памяти — постоянная ``density_new_kg_m3``
+        (прежнее поведение, P7).
+        """
+        if column.density_new_kg_m3 is None:
+            return self.params.density_new_kg_m3
+        return column.density_new_kg_m3
+
+    def _grown_seed_density_kg_m3(
+        self, column: SnowColumn, fresh_kg_m2: float, temp_c: float | None
+    ) -> float | None:
+        """Опорная плотность слоя после часа накопления, кг/м³ или ``None`` (1.8.E п.2).
+
+        Свежий снег приходит со своей плотностью (:meth:`fresh_density_kg_m3`) и нулевым
+        возрастом — как возраст, плотность смешивается по массе: снегопад из часов
+        разной температуры даёт усреднённую опорную плотность слоя. Без ключа
+        ``snow.density_from_weather`` или когда снега не выпало, память слоя не трогаем
+        (``None`` — прежнее поведение, P7).
+        """
+        if not self.params.density_from_weather or fresh_kg_m2 <= 0.0:
+            return column.density_new_kg_m3
+        total = column.m_snow_kg_m2 + fresh_kg_m2
+        if total <= 0.0:
+            return column.density_new_kg_m3
+        old_seed = self._seed_density_kg_m3(column)
+        fresh_seed = self.fresh_density_kg_m3(temp_c)
+        return (column.m_snow_kg_m2 * old_seed + fresh_kg_m2 * fresh_seed) / total
+
+    def density_kg_m3(self, age_s: float, *, density_new_kg_m3: float | None = None) -> float:
         """Плотность слоя возраста ``age_s``: ``ρ_new + (ρ_max − ρ_new)·(1 − e^{−t/τ})``.
 
         Уплотнение — «старение»: слой сам тяжелеет, масса при этом сохраняется
-        (FR-22), поэтому толщина падает.
+        (FR-22), поэтому толщина падает. ``ρ_new`` — либо плотность свежевыпавшего
+        снега из параметров, либо (``density_new_kg_m3``) та, с которой лёг снег слоя
+        (``snow.density_from_weather``): холодный снегопад даёт более лёгкий слой и
+        большую толщину при той же массе (п.2).
         """
-        spread = self.params.density_max_kg_m3 - self.params.density_new_kg_m3
-        return self.params.density_new_kg_m3 + spread * (
+        fresh = self.params.density_new_kg_m3 if density_new_kg_m3 is None else density_new_kg_m3
+        spread = self.params.density_max_kg_m3 - fresh
+        return fresh + spread * (
             1.0 - math.exp(-max(0.0, float(age_s)) / self._tau_seconds())
         )
 
-    def age_for_density(self, density_kg_m3: float) -> float:
+    def age_for_density(
+        self, density_kg_m3: float, *, density_new_kg_m3: float | None = None
+    ) -> float:
         """Возраст слоя, при котором закон уплотнения даёт эту плотность, с (1.8.E п.2).
 
         Обратная задача к :meth:`density_kg_m3`: нужна полевому наблюдению, которое
         сообщает толщину слоя и его плотность, а модель хранит массу и возраст.
         Свежий слой (или более лёгкий) — возраст ``0``; плотность предела
         уплотнения законом не достигается, и это ошибка входа, а не ``inf``.
+        ``density_new_kg_m3`` — та же опорная плотность слоя, что и в прямом счёте
+        (``snow.density_from_weather``).
         """
-        fresh = self.params.density_new_kg_m3
+        fresh = self.params.density_new_kg_m3 if density_new_kg_m3 is None else density_new_kg_m3
         spread = self.params.density_max_kg_m3 - fresh
         if density_kg_m3 <= fresh:
             return 0.0
@@ -555,7 +652,7 @@ class SnowCover:
         (:meth:`_dry_thickness_m`), — а садится намокший низ уже поверх неё
         (``soak_settle_density_kg_m3``, :meth:`h_snow_m`).
         """
-        return self.density_kg_m3(column.age_s)
+        return self.density_kg_m3(column.age_s, density_new_kg_m3=self._seed_density_kg_m3(column))
 
     def _dry_thickness_m(self, column: SnowColumn) -> float:
         """Толщина сухой упаковки слоя ``h_dry = m_snow/ρ_snow``, м (1.8.E п.2).
@@ -1080,7 +1177,12 @@ class SnowCover:
             return SnowStep(column=SnowColumn(), uncertain=uncertain, fresh_kg_m2=fresh)
         age_s = column.age_s + dt_s
         mixed_age_s = column.m_snow_kg_m2 * age_s / total
-        grown = replace(column, m_snow_kg_m2=total, age_s=mixed_age_s)
+        grown = replace(
+            column,
+            m_snow_kg_m2=total,
+            age_s=mixed_age_s,
+            density_new_kg_m3=self._grown_seed_density_kg_m3(column, fresh, forcing.temp_c),
+        )
         if h_ice_m is not None and self.floods(grown, h_ice_m):
             grown = self.soaked(grown, h_ice_m)
         if (
@@ -1098,6 +1200,7 @@ class SnowCover:
                 thinned = SnowColumn(
                     m_snow_kg_m2=rest_kg_m2,
                     age_s=grown.age_s,
+                    density_new_kg_m3=grown.density_new_kg_m3,
                     m_water_kg_m2=grown.m_water_kg_m2 * share,
                 )
             return SnowStep(
@@ -1136,6 +1239,7 @@ class SnowCover:
             rest = SnowColumn(
                 m_snow_kg_m2=rest_kg_m2,
                 age_s=column.age_s,
+                density_new_kg_m3=column.density_new_kg_m3,
                 m_water_kg_m2=column.m_water_kg_m2 * share,
             )
         rest_dh_ice_m = (
@@ -1190,6 +1294,7 @@ class SnowCover:
             rest = SnowColumn(
                 m_snow_kg_m2=rest_kg_m2,
                 age_s=column.age_s,
+                density_new_kg_m3=column.density_new_kg_m3,
                 m_water_kg_m2=column.m_water_kg_m2 - frozen_kg_m2,
             )
         # Вода пор, снег при ней и остаток энергии — всё это лёд часа: белый лёд

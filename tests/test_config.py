@@ -709,6 +709,21 @@ def test_observed_snow_density_is_validated() -> None:
     _rejects(data, "observed_density_kg_m3")
 
 
+def test_density_from_weather_is_validated() -> None:
+    """Плотность свежего снега по погоде: ключ-флаг, доходит до параметров снега (1.8.E п.2)."""
+    config = _parse(_example())
+    assert config.snow.density_from_weather is False  # умолчание — прежние числа (P7)
+    assert config.snow_params(config.locations[0]).density_from_weather is False
+    data = _example()
+    data["snow"]["density_from_weather"] = True
+    tuned = _parse(data)
+    assert tuned.snow.density_from_weather is True
+    assert tuned.snow_params(tuned.locations[0]).density_from_weather is True
+    wrong = _example()
+    wrong["snow"]["density_from_weather"] = "да"
+    _rejects(wrong, "ожидался true или false")
+
+
 # --- Наследование порогов «глобальное → локальное» (ICE-34) --------------------
 
 

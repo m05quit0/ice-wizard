@@ -489,6 +489,7 @@ _SNOW_KEYS: frozenset[str] = frozenset(
         "enabled",
         "density_new_kg_m3",
         "density_max_kg_m3",
+        "density_from_weather",
         "compaction_tau_h",
         "observed_density_kg_m3",
         "slush",
@@ -520,6 +521,15 @@ class SnowConfig:
     density_new_kg_m3: float = DEFAULT_DENSITY_NEW_KG_M3
     density_max_kg_m3: float = DEFAULT_DENSITY_MAX_KG_M3
     compaction_tau_h: float = DEFAULT_COMPACTION_TAU_H
+
+    density_from_weather: bool = False
+    """Плотность свежевыпавшего снега считать по температуре часа, а не постоянной (1.8.E п.2).
+
+    ``true`` включает оценку Hedstrom and Pomeroy (1998) —
+    ``ρ = 67.92 + 51.52·e^{T/2.59}``: холодный снегопад ложится легче и держит больше
+    толщины при той же массе. ``false`` (умолчание) — прежняя ``density_new_kg_m3`` (P7).
+    """
+
     observed_density_kg_m3: float = DEFAULT_OBSERVED_DENSITY_KG_M3
     """Плотность слоя из полевого замера снега, кг/м³ (1.6, ``[!]`` — Q20)."""
 
@@ -582,6 +592,7 @@ class SnowConfig:
             density_new_kg_m3=self.density_new_kg_m3,
             density_max_kg_m3=self.density_max_kg_m3,
             compaction_tau_h=self.compaction_tau_h,
+            density_from_weather=self.density_from_weather,
             observed_density_kg_m3=self.observed_density_kg_m3,
             slush=self.slush,
             slush_density_kg_m3=self.slush_density_kg_m3,
@@ -686,6 +697,7 @@ def _parse_snow(root: Mapping[str, Any]) -> SnowConfig:
         enabled=_bool_field(section, "enabled", where, True),
         density_new_kg_m3=density_new,
         density_max_kg_m3=density_max,
+        density_from_weather=_bool_field(section, "density_from_weather", where, False),
         compaction_tau_h=_number_field(
             section, "compaction_tau_h", where, DEFAULT_COMPACTION_TAU_H, exclusive_min=0.0
         ),

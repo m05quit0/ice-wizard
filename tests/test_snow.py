@@ -28,6 +28,9 @@ from icewizard.snow import (
     DEFAULT_WIND_BLOW_RATE_PER_MS,
     DEFAULT_WIND_BLOW_THRESHOLD_MS,
     FLOODING_LOAD_KG_M2_PER_M,
+    HEDSTROM_POMEROY_A_KG_M3,
+    HEDSTROM_POMEROY_B_KG_M3,
+    HEDSTROM_POMEROY_C_C,
     SnowColumn,
     SnowCover,
     SnowParams,
@@ -117,6 +120,48 @@ def test_five_centimetres_of_snow_equal_half_metre_of_ice() -> None:
     assert cover.r_snow_m2k_w(column) == pytest.approx(0.25, rel=0.05)
     assert cover.r_snow_m2k_w(column) == pytest.approx(0.56 / 2.24, rel=0.05)
     assert cover.r_snow_m2k_w(SnowColumn()) == pytest.approx(0.0)
+
+
+# --- Плотность свежего снега по погоде (snow.density_from_weather, 1.8.E п.2) --
+
+
+def test_fresh_density_follows_air_temperature() -> None:
+    """Плотность свежего снега по температуре часа — Hedstrom & Pomeroy 1998 (1.8.E п.2)."""
+    weather = SnowCover(SnowParams(density_from_weather=True))
+    assert weather.fresh_density_kg_m3(0.0) == pytest.approx(
+        HEDSTROM_POMEROY_A_KG_M3 + HEDSTROM_POMEROY_B_KG_M3  # 0 °C → 119.44 кг/м³
+    )
+    assert weather.fresh_density_kg_m3(-10.0) == pytest.approx(
+        HEDSTROM_POMEROY_A_KG_M3
+        + HEDSTROM_POMEROY_B_KG_M3 * math.exp(-10.0 / HEDSTROM_POMEROY_C_C)
+    )
+    # Чем холоднее час, тем легче ложится снег.
+    assert weather.fresh_density_kg_m3(-20.0) < weather.fresh_density_kg_m3(-5.0)
+    assert weather.fresh_density_kg_m3(-20.0) < weather.fresh_density_kg_m3(0.0)
+    # Тёплый снег подходит к пределу уплотнения: выше предела формула его не даёт.
+    assert weather.fresh_density_kg_m3(10.0) == pytest.approx(DEFAULT_DENSITY_MAX_KG_M3)
+    # Без ключа — прежняя постоянная; без температуры часа — тоже (P7).
+    assert SnowCover().fresh_density_kg_m3(-20.0) == pytest.approx(DEFAULT_DENSITY_NEW_KG_M3)
+    assert weather.fresh_density_kg_m3(None) == pytest.approx(DEFAULT_DENSITY_NEW_KG_M3)
+
+
+def test_layer_keeps_its_own_fresh_density() -> None:
+    """Слой уплотняется от плотности своего снегопада: холодный снег толще (1.8.E п.2)."""
+    cover = SnowCover(SnowParams(density_from_weather=True))
+    light = SnowColumn(m_snow_kg_m2=1.0, density_new_kg_m3=70.0)
+    heavy = SnowColumn(m_snow_kg_m2=1.0, density_new_kg_m3=120.0)
+    assert cover.h_snow_m(light) == pytest.approx(1.0 / 70.0)
+    assert cover.h_snow_m(heavy) == pytest.approx(1.0 / 120.0)
+    assert cover.h_snow_m(light) > cover.h_snow_m(heavy)
+    # Уплотнение идёт от опорной плотности слоя: тот же возраст — лёгкий слой легче.
+    assert cover.density_kg_m3(HOUR, density_new_kg_m3=70.0) < cover.density_kg_m3(
+        HOUR, density_new_kg_m3=120.0
+    )
+    # Слой без памяти ведётся как прежде — по параметрам (P7).
+    assert cover.density_kg_m3(0.0) == pytest.approx(DEFAULT_DENSITY_NEW_KG_M3)
+    assert cover.h_snow_m(SnowColumn(m_snow_kg_m2=1.0)) == pytest.approx(
+        1.0 / DEFAULT_DENSITY_NEW_KG_M3
+    )
 
 
 # --- Наблюдение снега из полевого замера (1.6, Q20) ---------------------------
@@ -806,6 +851,31 @@ def test_snow_accumulates_from_snowfall() -> None:
     heights = [point.h_snow_m for point in series.points]
     assert all(later > earlier for earlier, later in pairwise(heights))
     assert series.h_snow_m < series.m_snow_kg_m2 / DEFAULT_DENSITY_NEW_KG_M3
+
+
+def test_cold_snowfall_lays_a_looser_layer() -> None:
+    """Тот же снегопад: холодный час даёт более лёгкий и толстый слой (density_from_weather)."""
+    weather = SnowParams(density_from_weather=True)
+    cold = integrate(
+        _hours(6, -20.0, snowfall=1.0), model="energy", init_state=ICE_10CM, snow=weather
+    )
+    mild = integrate(
+        _hours(6, -1.0, snowfall=1.0), model="energy", init_state=ICE_10CM, snow=weather
+    )
+    assert cold.m_snow_kg_m2 == pytest.approx(6.0)
+    assert mild.m_snow_kg_m2 == pytest.approx(6.0)
+    # −20 °C ложится при ≈68 кг/м³, −1 °C — при ≈103 кг/м³: холодный слой держит больше толщины.
+    assert cold.h_snow_m > mild.h_snow_m
+    assert cold.h_snow_m / mild.h_snow_m > 1.3
+    # Без ключа оба снегопада дают один и тот же слой — прежние числа (P7).
+    plain = SnowParams()
+    cold_plain = integrate(
+        _hours(6, -20.0, snowfall=1.0), model="energy", init_state=ICE_10CM, snow=plain
+    )
+    mild_plain = integrate(
+        _hours(6, -1.0, snowfall=1.0), model="energy", init_state=ICE_10CM, snow=plain
+    )
+    assert cold_plain.h_snow_m == pytest.approx(mild_plain.h_snow_m)
 
 
 @pytest.mark.parametrize(
